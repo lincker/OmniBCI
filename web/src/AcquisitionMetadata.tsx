@@ -10,10 +10,10 @@ import "./AcquisitionMetadata.css";
 const displayValue = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value);
 const observedFields = new Set(["sample_rate", "channel_count", "channel_labels"]);
 
-export const connectionParameters = (parameters: Record<string, unknown>) => Object.fromEntries(
+const connectionParameters = (parameters: Record<string, unknown>) => Object.fromEntries(
   Object.entries(parameters).filter(([key]) => !observedFields.has(key)));
 
-export function isReportedSourceSchema(schema: ConfigurationSchema | null | undefined): boolean {
+function isReportedSourceSchema(schema: ConfigurationSchema | null | undefined): boolean {
   const properties = schema?.properties;
   if (!properties) return false;
   const required = new Set(schema.required ?? []);

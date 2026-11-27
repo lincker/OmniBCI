@@ -1,37 +1,9 @@
 /** Zero-dependency accessible UI primitives for the OmniBCI workbench. */
-import { useEffect, useId, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode } from "react";
 import { WorkbenchIcon as Icon } from "../../WorkbenchIcon";
-
-export function Button({
-  variant = "secondary",
-  className = "",
-  ...props
-}: ButtonHTMLAttributes<HTMLButtonElement> & {
-  variant?: "primary" | "secondary" | "danger" | "text";
-}) {
-  const variantClass =
-    variant === "primary" ? "primary"
-      : variant === "danger" ? "danger"
-        : variant === "text" ? "text-button" : "";
-  return <button {...props} className={[variantClass, className].filter(Boolean).join(" ")} />;
-}
 
 export function StatusRing({ tone }: { tone: "ok" | "partial" | "busy" | "err" | "warn" | "empty" | "idle" }) {
   return <span aria-hidden="true" className={`ui-ring ${tone === "idle" ? "" : `ui-ring-${tone}`}`.trim()} />;
-}
-
-export function Badge({
-  tone = "neutral",
-  children,
-}: {
-  tone?: "neutral" | "ok" | "warn" | "err";
-  children: ReactNode;
-}) {
-  return (
-    <span className={`ui-pill ${tone === "neutral" ? "" : `ui-pill-${tone}`}`.trim()}>
-      {children}
-    </span>
-  );
 }
 
 export function Popover({
@@ -129,17 +101,23 @@ export function Disclosure({
   title,
   count,
   defaultOpen = false,
+  onToggle,
   children,
   className = "",
 }: {
   title: string;
   count?: number;
   defaultOpen?: boolean;
+  onToggle?: (open: boolean) => void;
   children: ReactNode;
   className?: string;
 }) {
   return (
-    <details className={`ui-disclosure ${className}`.trim()} open={defaultOpen}>
+    <details
+      className={`ui-disclosure ${className}`.trim()}
+      open={defaultOpen || undefined}
+      onToggle={onToggle ? (event) => onToggle(event.currentTarget.open) : undefined}
+    >
       <summary>
         <Icon name="chevron" />
         <span>{title}</span>
@@ -147,15 +125,5 @@ export function Disclosure({
       </summary>
       <div className="ui-disclosure-body">{children}</div>
     </details>
-  );
-}
-
-export function EmptyState({ title, description }: { title: string; description?: string }) {
-  return (
-    <div className="empty-state">
-      <Icon name="results" />
-      <h2>{title}</h2>
-      {description && <p className="meta">{description}</p>}
-    </div>
   );
 }

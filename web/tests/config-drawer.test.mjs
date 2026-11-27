@@ -558,3 +558,84 @@ test("ConfigDrawer surfaces conflict recovery, schema errors, single mapping ale
   const procInput = all.find((e) => e.type?.name === "ProcessingInput");
   assert.equal(procInput.props.configurationRevision, "acq-a:acq-b:proc-a:proc-b:src-rev-42");
 });
+
+test("ConfigDrawer exposes Retry loading configuration when module configuration loading fails", () => {
+  const modConfig = moduleConfiguration();
+  const runtime = runtimeController({
+    status: { running: false, accepted: revisionMap(null), applied: null, operations: {}, recovery: {}, errors: {} },
+  });
+  const stubAction = { pending: false, error: null, label: "Start", reason: null, run: async () => {} };
+  const reloaded = [];
+  const consoleVal = {
+    connected: true,
+    engine: { data: { running: false }, error: null, refresh: async () => {} },
+    runtime,
+    current: {
+      entries: {},
+      filterOrder: [],
+      settings: {},
+      modules: Object.fromEntries(
+        ["acquisition", "processing", "stimulation", "actuation"].map((m) => [
+          m,
+          { activation: modConfig.modules[m], ready: m !== "acquisition", error: m === "acquisition" ? "Network timeout" : null, conflicted: false },
+        ]),
+      ),
+      dirty: false,
+      get: () => undefined,
+      set: () => {},
+      setFilterOrder: () => {},
+      setSetting: () => {},
+      acknowledge: () => {},
+      request: () => ({ settings: {}, bindings: [], expected_revision: null }),
+      hasChanges: () => false,
+      validationError: () => null,
+      reload: async (m) => { reloaded.push(m); },
+      loadAccepted: async () => {},
+    },
+    acquisition: {
+      data: { connected: false, streaming: false }, error: null, metadata: null, pending: false,
+      refresh: async () => {}, connect: stubAction, disconnect: stubAction, read: stubAction, stopRead: stubAction, inspect: stubAction,
+    },
+    runtimeControls: {
+      signal: { data: null, error: null, refresh: async () => {} },
+      module: () => ({
+        status: "Not running", parameters: "", active: false, available: true,
+        connected: false, engineLinked: false, waitingForEngine: false, restartNeeded: false,
+        start: stubAction, stop: stubAction, read: stubAction, stopRead: stubAction, notice: null,
+        reading: false, readingLabel: "Not reading", progress: null, heading: "Module status",
+      }),
+      readyFor: () => false, matches: () => false, currentReason: () => "Network timeout", operationReason: () => null,
+    },
+    feed: { connection: "open", generation: null, trials: [], acks: [], stimulationStatus: null, error: null },
+  };
+
+  let cursor = 0;
+  let ctxCall = 0;
+  const hooks = [];
+  const english = { language: "en", t: (key, params) => translate("en", key, params) };
+  const dispatcher = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
+  const previous = dispatcher.current;
+  dispatcher.current = {
+    useContext: () => (++ctxCall === 2 ? consoleVal : english),
+    useId: () => `id-${cursor++}`,
+    useState(initial) {
+      const i = cursor++;
+      hooks[i] ??= { value: typeof initial === "function" ? initial() : initial };
+      return [hooks[i].value, () => {}];
+    },
+    useRef: (initial) => ({ current: initial }),
+    useCallback: (cb) => cb,
+    useEffect: () => {},
+  };
+  let tree;
+  try { tree = ConfigDrawer({ module: "acquisition", onClose: () => {} }); }
+  finally { dispatcher.current = previous; }
+
+  const all = walkElements(tree);
+  assert.match(textOf(tree), /Network timeout/);
+  const retryBtn = all.find((e) => e.type === "button" && textOf(e) === "Retry loading configuration");
+  assert.ok(retryBtn, "Retry loading configuration button must render on module load error");
+  assert.equal(retryBtn.props.disabled, false);
+  retryBtn.props.onClick();
+  assert.deepEqual(reloaded, ["acquisition"]);
+});

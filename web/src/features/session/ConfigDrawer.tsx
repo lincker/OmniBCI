@@ -112,7 +112,21 @@ export function ConfigDrawer({
           </div>
         )}
 
-        {(error || currentState.error) && <p className="inline-message error" role="alert">{error || currentState.error}</p>}
+        {(error || currentState.error) && (
+          <div className="inline-message error" role="alert">
+            <p>{error || currentState.error}</p>
+            <button
+              type="button"
+              disabled={localBusy || loadingAccepted}
+              onClick={() => {
+                if (currentState.error) void current.reload(module);
+                if (error) void reload();
+              }}
+            >
+              {t("run.retryConfiguration")}
+            </button>
+          </div>
+        )}
         {notice && <p className="inline-message success" role="status">{t(notice)}</p>}
         {currentState.conflicted && (
           <div className="inline-message" role="status">
@@ -227,7 +241,7 @@ export function ConfigDrawer({
 
         <section className="drawer-section">
           <h3>{t("drawer.runtimeControl")}</h3>
-          <ModuleRuntime module={module} controls={runtimeControls} disabled={busy} actions="all" />
+          <ModuleRuntime module={module} controls={runtimeControls} disabled={busy} />
         </section>
 
         {dialog && <ConfigDialog {...dialog} onCancel={() => setDialog(null)} />}

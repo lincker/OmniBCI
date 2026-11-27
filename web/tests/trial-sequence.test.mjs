@@ -4,7 +4,7 @@ import { createServer } from "vite";
 
 const server = await createServer({ server: { middlewareMode: true, hmr: false, ws: false, watch: null } });
 after(() => server.close());
-const { MAX_TRIALS, parseTrialSequence, readTrialControls } = await server.ssrLoadModule("/src/plugin-controls.ts");
+const { MAX_TRIALS, parseTrialSequence, readTrialControls } = await server.ssrLoadModule("/src/domain/trial-plan.ts");
 const targetControl = { field: "trial_params", payload_key: "event_id", type: "int", min: 0, max: 40, default: 1 };
 
 test("the default full-target range includes each target once and excludes uncued target zero", () => {

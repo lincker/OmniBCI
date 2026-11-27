@@ -9,8 +9,10 @@ const server = await createServer({ server: { middlewareMode: true, hmr: false, 
 after(() => server.close());
 
 const { parseHashRoute, formatHashRoute } = await server.ssrLoadModule("/src/app/routes.ts");
-const { I18nProvider } = await server.ssrLoadModule("/src/i18n.tsx");
+const { I18nProvider, translate } = await server.ssrLoadModule("/src/i18n.tsx");
 const { default: App } = await server.ssrLoadModule("/src/App.tsx");
+const { SignalPreviewCard } = await server.ssrLoadModule("/src/features/session/SignalPreviewCard.tsx");
+const { api } = await server.ssrLoadModule("/src/api/client.ts");
 
 test("hash router maps legacy Setup and Run bookmarks into Session workspace and drawer", () => {
   assert.deepEqual(parseHashRoute(""), { space: "session", drawer: null, settingsPage: "general" });
@@ -54,4 +56,90 @@ test("Session workspace renders Engine group, independent nodes, and live result
   assert.match(zhDrawerHtml, /实验流程/);
   assert.match(zhDrawerHtml, /class="ui-drawer"/);
   assert.match(zhDrawerHtml, /采集数据源/);
+});
+
+test("SignalPreviewCard does not mount AcquisitionPreview or poll until expanded and cleans up on collapse", async () => {
+  const originalPreview = api.acqPreview;
+  const originalChunk = api.acqPreviewChunk;
+  const calls = [];
+  api.acqPreview = async (gen) => {
+    calls.push(`preview:${gen}`);
+    return { capture_id: "cap-1", generation: gen, chunks: [{ sequence_id: 7, sample_count: 16 }] };
+  };
+  api.acqPreviewChunk = async (gen, cap, seq) => {
+    calls.push(`chunk:${gen}:${cap}:${seq}`);
+    return { generation: gen, capture_id: cap, sequence_id: seq, sample_count: 16, row_indices: [0], values: [[1, 2, 3]] };
+  };
+
+  const english = { language: "en", t: (key, params) => translate("en", key, params) };
+  const consoleVal = {
+    engine: { data: { running: true }, error: null },
+    runtime: { status: { generation: "gen-1", applied: { acquisition: "rev-1" } } },
+    acquisition: { data: { connected: true, streaming: true, connection_id: "conn-1" } },
+    runtimeControls: { operationReason: () => null },
+  };
+  const sameDeps = (a, b) => !!a && !!b && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+  const hooks = [];
+  let dirty = true;
+  let effects = [];
+  let tree;
+
+  const settle = async () => {
+    for (let round = 0; round < 10; round += 1) {
+      if (dirty) {
+        let cursor = 0;
+        let ctxCall = 0;
+        dirty = false;
+        const dispatcher = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
+        const previous = dispatcher.current;
+        dispatcher.current = {
+          useContext: () => (++ctxCall === 1 ? english : consoleVal),
+          useState(initial) {
+            const i = cursor++;
+            hooks[i] ??= { value: typeof initial === "function" ? initial() : initial };
+            return [hooks[i].value, (next) => {
+              const value = typeof next === "function" ? next(hooks[i].value) : next;
+              if (!Object.is(value, hooks[i].value)) { hooks[i].value = value; dirty = true; }
+            }];
+          },
+          useEffect(effect, deps) {
+            const i = cursor++;
+            if (!sameDeps(hooks[i]?.deps, deps)) {
+              const prev = hooks[i];
+              hooks[i] = { deps };
+              effects.push(() => { prev?.cleanup?.(); hooks[i].cleanup = effect(); });
+            }
+          },
+        };
+        try { tree = SignalPreviewCard(); }
+        finally { dispatcher.current = previous; }
+        const queued = effects;
+        effects = [];
+        queued.forEach((fn) => fn());
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+  };
+
+  try {
+    await settle();
+    assert.deepEqual(calls, [], "Collapsed preview card must not poll the backend");
+    assert.equal(tree.props.children, false, "Collapsed preview card must not mount AcquisitionPreview");
+
+    // Expand disclosure -> mounts AcquisitionPreview and fetches once immediately.
+    tree.props.onToggle(true);
+    await settle();
+    assert.ok(tree.props.children, "Expanded preview card mounts preview children");
+    assert.deepEqual(calls, ["preview:gen-1", "chunk:gen-1:cap-1:7"]);
+
+    // Collapse disclosure -> cleans up polling timer and unmounts preview children.
+    tree.props.onToggle(false);
+    await settle();
+    assert.equal(tree.props.children, false);
+  } finally {
+    hooks.forEach((h) => h?.cleanup?.());
+    api.acqPreview = originalPreview;
+    api.acqPreviewChunk = originalChunk;
+  }
 });

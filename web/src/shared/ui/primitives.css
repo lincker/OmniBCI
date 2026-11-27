@@ -176,7 +176,6 @@
 @media (max-width: 680px) {
   .title-bar { height: auto; min-height: 40px; padding: 6px 10px; gap: 8px; flex-wrap: wrap; }
   .topbar-server-pill .desktop-server-address { display: none; }
-  .topbar-brand .wordmark { width: auto; }
 }
 .preflight-checklist {
   list-style: none;

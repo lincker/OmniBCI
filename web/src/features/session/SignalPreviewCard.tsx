@@ -74,10 +74,11 @@ export function SignalPreviewCard() {
   const generation = running ? runtime.status?.generation : null;
   const revision = runtime.status?.applied?.acquisition;
   const streaming = !!acquisition.data?.streaming;
+  const [expanded, setExpanded] = useState(false);
   const [latestChunk, setLatestChunk] = useState<AcquisitionPreviewChunk | null>(null);
 
   useEffect(() => {
-    if (!generation || !streaming) {
+    if (!expanded || !generation || !streaming) {
       if (!running) setLatestChunk(null);
       return;
     }
@@ -96,18 +97,22 @@ export function SignalPreviewCard() {
     void poll();
     const timer = setInterval(() => { void poll(); }, 1500);
     return () => { alive = false; clearInterval(timer); };
-  }, [generation, streaming, running]);
+  }, [expanded, generation, streaming, running]);
 
   return (
-    <Disclosure title={t("preview.title")}>
-      {latestChunk && latestChunk.generation === generation && <ChunkSparkline chunk={latestChunk} />}
-      <AcquisitionPreview
-        generation={generation}
-        revision={revision}
-        connectionId={acquisition.data?.connection_id ?? null}
-        streaming={streaming}
-        disabled={!!runtimeControls.operationReason("acquisition")}
-      />
+    <Disclosure title={t("preview.title")} onToggle={setExpanded}>
+      {expanded && (
+        <>
+          {latestChunk && latestChunk.generation === generation && <ChunkSparkline chunk={latestChunk} />}
+          <AcquisitionPreview
+            generation={generation}
+            revision={revision}
+            connectionId={acquisition.data?.connection_id ?? null}
+            streaming={streaming}
+            disabled={!!runtimeControls.operationReason("acquisition")}
+          />
+        </>
+      )}
     </Disclosure>
   );
 }

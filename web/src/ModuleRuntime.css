@@ -16,7 +16,3 @@
 .module-runtime .action-reasons { margin-top: 8px; }
 .module-runtime > :last-child,
 .module-runtime .action-reasons > :last-child { margin-bottom: 0; }
-
-/* Setup pages show module state only; lifecycle actions live on Run. */
-.setup-runtime-status { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 12px 0 20px; padding: 10px 16px; border: 1px solid var(--border-soft); border-radius: var(--card-radius); background: var(--tint); }
-.setup-runtime-status .meta { flex: 1 1 240px; margin: 0; }

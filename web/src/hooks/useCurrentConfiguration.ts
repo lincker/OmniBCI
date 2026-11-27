@@ -23,7 +23,7 @@ export const emptyCurrentConfiguration: CurrentPluginConfiguration = {
   profile: null, selection: null, plugin: "", name: "", parameters: {}, processingInput: null,
 };
 
-export function currentFromBinding(binding: ModuleActivation["bindings"][number]): CurrentPluginConfiguration {
+function currentFromBinding(binding: ModuleActivation["bindings"][number]): CurrentPluginConfiguration {
   return { sourceOrigin: "current", profile: null, selection: structuredClone(binding.selection),
     configurationVersion: binding.configuration_version,
     requiresProcessingInputReview: binding.kind === "decoder" && !binding.processing_input, plugin: selectionKey(binding.selection), name: "",

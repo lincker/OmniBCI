@@ -2,18 +2,16 @@ import type { ConfigurationModule } from "./api/plugin-config";
 import type { RuntimeControls } from "./hooks/useRuntimeControls";
 import "./ModuleRuntime.css";
 
-/** Shared module actions keep Setup and Run on the same lifecycle rules. */
-export function ModuleRuntime({ module, controls, disabled = false, actions: scope = "all" }: {
+/** Shared inline module lifecycle controls rendered inside ConfigDrawer. */
+export function ModuleRuntime({ module, controls, disabled = false }: {
   module: ConfigurationModule;
   controls: RuntimeControls;
   disabled?: boolean;
-  /** "connection" limits Acquisition to Connect/Disconnect (Setup needs a connection to read source metadata). */
-  actions?: "all" | "connection";
 }) {
   const state = controls.module(module);
   const actions = [
     state.start, state.stop,
-    ...(module === "acquisition" && scope === "all" ? [state.read, state.stopRead] : []),
+    ...(module === "acquisition" ? [state.read, state.stopRead] : []),
   ];
   const guidance = actions.filter((action, index) => action.reason && (index === 0 || action === state.read || action.pending
     || action === state.stop && state.active));

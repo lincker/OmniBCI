@@ -17,14 +17,8 @@ export {
 
 const defaultBrowserHost = createBrowserHost();
 const defaultDesktopHost = createDesktopHost();
-let pinnedHost: PlatformHost | null = null;
-
-export function setPlatformHost(host: PlatformHost | null): void {
-  pinnedHost = host;
-}
 
 export function getPlatformHost(): PlatformHost {
-  if (pinnedHost) return pinnedHost;
   return desktopBridge() ? defaultDesktopHost : defaultBrowserHost;
 }
 
