@@ -23,6 +23,10 @@ export function PreflightPopover({
     configurationModules.map((mod) => [mod, runtimeControls.readyFor(mod)]),
   ) as Record<ConfigurationModule, boolean>;
 
+  const conflictedByModule = Object.fromEntries(
+    configurationModules.map((mod) => [mod, !!current.modules[mod].conflicted]),
+  ) as Record<ConfigurationModule, boolean>;
+
   const bindingsByModule = Object.fromEntries(
     configurationModules.map((mod) => [
       mod,
@@ -32,6 +36,7 @@ export function PreflightPopover({
 
   const report = derivePreflightReport({
     readyByModule,
+    conflictedByModule,
     bindingsByModule,
     entries: current.entries,
     settings: current.settings,

@@ -4,7 +4,7 @@ import { errorMessage } from "../api/client";
 import { pluginConfigApi, selectionKey, configurationModules, type ConfigurationModule, type ModuleActivation, type RevisionMap, type PluginProfile, type PluginSelection } from "../api/plugin-config";
 import type { ProcessingInput } from "../api/signal-config";
 import type { ModuleConfigurationRequest } from "../api/runtime-config";
-import { sameParameters, normalizedParameters, type ConfigurationSchema } from "../SchemaForm";
+import { sameParameters, normalizedParameters, type ConfigurationSchema } from "../domain/schema-validation";
 
 export type CurrentPluginConfiguration = {
   sourceOrigin?: "new" | "current" | "profile";

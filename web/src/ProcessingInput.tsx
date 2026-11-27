@@ -5,27 +5,21 @@ import { errorMessage } from "./api/client";
 import { signalConfigApi as api, type ChannelBinding, type ChannelDescriptor, type ProcessingInput as Input,
   type SignalConfiguration, type SignalPreview } from "./api/signal-config";
 import { selectionKey, type PluginDefinition, type PluginSelection } from "./api/plugin-config";
+import {
+  DECLARED_SIGNAL_TYPES as declaredTypes,
+  emptyProcessingInput,
+  processingInputErrors as validateProcessingInput,
+} from "./domain/processing-input";
 import "./ProcessingInput.css";
 
-const declaredTypes = ["eeg", "eog", "ecg", "emg", "misc"] as const;
 const reportedType = (channel?: ChannelDescriptor) => channel?.signal_type && channel.signal_type !== "unknown" ? channel.signal_type : null;
-export const emptyProcessingInput = (): Input => ({ schema_version: 2, outputs: [] });
+export { emptyProcessingInput };
 
-export function processingInputErrors(value: Input | null, t: Translate = (key, params) => translate("en", key, params)): string[] {
-  if (!value) return [];
-  const errors: string[] = [];
-  const names = value.outputs.map((output) => output.name);
-  const sources = value.outputs.map((output) => output.source_channel_index != null
-    ? `row:${output.source_channel_index}` : `id:${output.source_channel_id}`);
-  if (names.some((name) => !name.trim())) errors.push(t("processing.emptyName"));
-  if (new Set(names).size !== names.length) errors.push(t("processing.uniqueNames"));
-  if (value.outputs.some((output) => (output.source_channel_id != null) === (output.source_channel_index != null)
-    || output.source_channel_id != null && !output.source_channel_id.trim())) errors.push(t("processing.sourceError"));
-  if (value.outputs.some((output) => output.source_channel_index != null
-    && (!Number.isSafeInteger(output.source_channel_index) || output.source_channel_index < 0))) errors.push(t("processing.sourceRowError"));
-  if (new Set(sources).size !== sources.length) errors.push(t("processing.uniqueSources"));
-  if (value.outputs.some((output) => output.signal_type != null && !declaredTypes.includes(output.signal_type))) errors.push(t("processing.typeError"));
-  return errors;
+export function processingInputErrors(
+  value: Input | null,
+  t: Translate = (key, params) => translate("en", key, params),
+): string[] {
+  return validateProcessingInput(value, t);
 }
 
 export function ProcessingInput({ value, busy, configurationRevision, decoderSelection, channelRequirements, onChange }: {

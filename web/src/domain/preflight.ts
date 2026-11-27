@@ -25,13 +25,14 @@ export interface PreflightReport {
 
 export function derivePreflightReport(params: {
   readyByModule: Record<ConfigurationModule, boolean>;
+  conflictedByModule?: Partial<Record<ConfigurationModule, boolean>>;
   bindingsByModule: Record<ConfigurationModule, ModuleConfigurationRequest["bindings"]>;
   entries: Record<string, CurrentPluginConfiguration>;
   settings: Partial<Record<ConfigurationModule, Record<string, unknown>>>;
   validationError: (module: ConfigurationModule) => string | null;
   t: Translate;
 }): PreflightReport {
-  const { readyByModule, bindingsByModule, entries, settings, validationError, t } = params;
+  const { readyByModule, conflictedByModule, bindingsByModule, entries, settings, validationError, t } = params;
 
   const checkModule = (
     module: ConfigurationModule,
@@ -40,6 +41,9 @@ export function derivePreflightReport(params: {
     missingMessage: string,
     optional = false,
   ): PreflightItem => {
+    if (conflictedByModule?.[module]) {
+      return { id: module, module, slot: mainSlot, label, status: "missing", detail: t("profiles.acceptedChanged") };
+    }
     if (!readyByModule[module]) {
       return { id: module, module, slot: mainSlot, label, status: "missing", detail: t("run.loading") };
     }

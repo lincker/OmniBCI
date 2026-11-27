@@ -540,3 +540,36 @@ test("changing a source display name preserves mappings to its stable channel ID
     assert.doesNotMatch(text(view.tree), /Channel sample-0 is unavailable/);
   });
 });
+
+test("reconnecting with unchanged configuration revisions refreshes channels via source_revision, keeps draft mapping, and discards a late preview", async () => {
+  await withInput(async (view, calls) => {
+    let finishOldPreview;
+    api.preview = () => new Promise((resolve) => { finishOldPreview = resolve; });
+    await click(view, "Preview mapping");
+
+    const reconnected = {
+      ...clone(source),
+      connection_id: "connection-2",
+      sample_rate: 1000,
+      channels: [...source.channels, { channel_id: "sample-3", index: 3, name: "Oz", signal_type: "eeg", unit: "V" }],
+      trigger_row_index: 4,
+    };
+    api.get = async () => sourceConfig(reconnected, "source-2");
+    view.props.configurationRevision = "acq-1:acq-1:proc-1:proc-1:source-2";
+    view.rerender();
+    await view.settle();
+
+    finishOldPreview({
+      source_revision: "source-1",
+      plan: { source, source_indices: [0, 1], output_channels: source.channels.slice(0, 2) },
+      warnings: [],
+    });
+    await view.settle();
+
+    assert.match(text(view.tree), /1000 Hz/);
+    assert.match(text(view.tree), /Oz/);
+    assert.deepEqual(view.props.value, mapping("C3", "C4"), "Draft mapping survives automatic reconnect refresh");
+    assert.equal(calls.change.length, 0);
+    assert.equal(previewShown(view), false, "Late preview from previous source is discarded");
+  });
+});

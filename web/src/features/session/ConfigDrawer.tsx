@@ -10,13 +10,16 @@ import {
 import { selectionId, selectionKey, type ConfigurationModule } from "../../api/plugin-config";
 import { useConsole } from "../../app/ConsoleProvider";
 import { ConfigDialog } from "../../ConfigDialog";
+import { processingInputErrors } from "../../domain/processing-input";
+import { sameParameters, schemaErrors } from "../../domain/schema-validation";
 import { emptyCurrentConfiguration } from "../../hooks/useCurrentConfiguration";
 import { translatePluginName, useI18n } from "../../i18n";
 import { ModuleRuntime } from "../../ModuleRuntime";
-import { ProcessingInput, processingInputErrors } from "../../ProcessingInput";
-import { SchemaForm, sameParameters, schemaErrors } from "../../SchemaForm";
+import { ProcessingInput } from "../../ProcessingInput";
+import { SchemaForm } from "../../SchemaForm";
 import { Drawer } from "../../shared/ui";
 import { DrawerAdvancedSettings } from "./DrawerAdvancedSettings";
+import { DrawerFilterChain } from "./DrawerFilterChain";
 import { PresetBar } from "./PresetBar";
 import { MODULE_SLOTS, editorFromProfile, useDrawerCatalog } from "./useDrawerCatalog";
 
@@ -35,6 +38,7 @@ export function ConfigDrawer({
   const [slotName, setSlotName] = useState(slots[0].slot);
   const slot = slots.find((s) => s.slot === slotName) ?? slots[0];
   const [filterSlot, setFilterSlot] = useState<string | null>(null);
+  const [loadingAccepted, setLoadingAccepted] = useState(false);
   const editorSlot = slot.kind === "filter" && filterSlot && current.filterOrder.includes(filterSlot) ? filterSlot : slot.slot;
 
   const {
@@ -52,16 +56,15 @@ export function ConfigDrawer({
   if (!module) return null;
 
   const currentState = current.modules[module];
-  const busy = localBusy || (module === "acquisition" && acquisition.pending) || (!currentState.ready && !currentState.error);
+  const busy = localBusy || loadingAccepted || (module === "acquisition" && acquisition.pending) || (!currentState.ready && !currentState.error);
   const noTrigger = slot.kind === "trigger" && editor.plugin === "";
   const pluginProfiles = profiles.filter((p) => p.kind === slot.kind && selectionKey(p.selection) === editor.plugin);
   const baseline = editor.profile ? editorFromProfile(editor.profile, definitions) : emptyCurrentConfiguration;
   const dirty = !!editor.profile && (!sameParameters(editor.parameters, baseline.parameters) || !sameParameters(editor.processingInput, baseline.processingInput));
-  const fieldErrors = [
-    ...(definition?.schema ? schemaErrors(definition.schema, editor.parameters, undefined, t) : []),
-    ...(slot.kind === "decoder" ? processingInputErrors(editor.processingInput, t) : []),
-  ];
-  const saveDisabled = busy || !definition?.schema || fieldErrors.length > 0 || (slot.kind === "decoder" && !editor.processingInput);
+  const schemaFieldErrors = definition?.schema ? schemaErrors(definition.schema, editor.parameters, t) : [];
+  const mappingErrors = slot.kind === "decoder" ? processingInputErrors(editor.processingInput, t) : [];
+  const moduleValidation = current.validationError(module);
+  const saveDisabled = busy || !definition?.schema || schemaFieldErrors.length > 0 || mappingErrors.length > 0 || (slot.kind === "decoder" && !editor.processingInput);
 
   const sourceState = slot.kind === "acquisition"
     ? deriveAcquisitionObservationState({
@@ -70,6 +73,19 @@ export function ConfigDrawer({
       })
     : null;
   const parameterSchema = slot.kind === "acquisition" ? acquisitionConnectionSchema(definition?.schema) : definition?.schema;
+  const signalConfigurationRevision = [
+    runtime.status?.accepted.acquisition ?? "",
+    runtime.status?.applied?.acquisition ?? "",
+    runtime.status?.accepted.processing ?? "",
+    runtime.status?.applied?.processing ?? "",
+    runtimeControls.signal?.data?.source_revision ?? "",
+  ].join(":");
+
+  const loadAccepted = async () => {
+    setLoadingAccepted(true);
+    try { await current.loadAccepted(module); }
+    finally { setLoadingAccepted(false); }
+  };
 
   return (
     <Drawer
@@ -98,6 +114,19 @@ export function ConfigDrawer({
 
         {(error || currentState.error) && <p className="inline-message error" role="alert">{error || currentState.error}</p>}
         {notice && <p className="inline-message success" role="status">{t(notice)}</p>}
+        {currentState.conflicted && (
+          <div className="inline-message" role="status">
+            <p id="accepted-configuration-help">{t("profiles.acceptedChanged")}</p>
+            <button
+              type="button"
+              disabled={busy || runtime.state(module).inProgress}
+              aria-describedby="accepted-configuration-help"
+              onClick={() => void loadAccepted()}
+            >
+              {t("profiles.loadAccepted")}
+            </button>
+          </div>
+        )}
 
         <section className="drawer-section">
           <label className="setting-row">
@@ -130,25 +159,15 @@ export function ConfigDrawer({
         )}
 
         {slot.kind === "filter" && (
-          <section className="drawer-section">
-            <h3>{t("profiles.filterChain")}</h3>
-            <ol className="filter-chain">
-              {current.filterOrder.map((fSlot, idx) => (
-                <li key={fSlot}>
-                  <button type="button" aria-pressed={editorSlot === fSlot} onClick={() => setFilterSlot(fSlot)}>
-                    {t("profiles.editFilter", { index: idx + 1 })} · {current.entries[fSlot]?.selection?.package_id}
-                  </button>
-                  <button type="button" onClick={() => current.setFilterOrder(current.filterOrder.filter((s) => s !== fSlot))}>{t("profiles.remove")}</button>
-                </li>
-              ))}
-            </ol>
-            {editorSlot === "processing.filters" && (
-              <button type="button" className="primary" disabled={saveDisabled} onClick={() => {
-                const nextSlot = `processing.filter.${crypto.randomUUID()}`;
-                current.set(nextSlot, editor); current.setFilterOrder([...current.filterOrder, nextSlot]); setFilterSlot(nextSlot);
-              }}>{t("profiles.addFilter")}</button>
-            )}
-          </section>
+          <DrawerFilterChain
+            editorSlot={editorSlot}
+            editor={editor}
+            definitions={definitions}
+            busy={busy}
+            saveDisabled={saveDisabled}
+            current={current}
+            onSelectFilter={setFilterSlot}
+          />
         )}
 
         {!noTrigger && (
@@ -157,14 +176,23 @@ export function ConfigDrawer({
             {parameterSchema
               ? <SchemaForm schema={parameterSchema} value={editor.parameters} disabled={busy} onChange={(parameters) => setEditor({ ...editor, parameters })} />
               : <p className="meta">{t("profiles.schemaRequired")}</p>}
+            {schemaFieldErrors.length > 0 && (
+              <ul className="schema-errors" role="alert">
+                {schemaFieldErrors.map((message) => <li key={message}>{message}</li>)}
+              </ul>
+            )}
           </section>
         )}
 
         {slot.kind === "decoder" && (
           <section className="drawer-section">
             <ProcessingInput
-              value={editor.processingInput} busy={busy} configurationRevision={currentState.activation?.revision ?? ""}
-              decoderSelection={definition?.selection} channelRequirements={definition?.channel_requirements}
+              key={`${editor.profile?.profile_id ?? editor.plugin}:${editor.profile?.revision ?? "new"}`}
+              value={editor.processingInput}
+              busy={busy}
+              configurationRevision={signalConfigurationRevision}
+              decoderSelection={definition?.selection}
+              channelRequirements={definition?.channel_requirements}
               onChange={(processingInput) => setEditor({ ...editor, requiresProcessingInputReview: false, processingInput })}
             />
           </section>
@@ -188,7 +216,12 @@ export function ConfigDrawer({
         )}
 
         <DrawerAdvancedSettings
-          module={module} profile={editor.profile} busy={busy} current={current} runtime={runtime}
+          module={module}
+          profile={editor.profile}
+          busy={busy}
+          current={current}
+          runtime={runtime}
+          validationError={moduleValidation}
           onProfileRestored={(restored) => { setEditor(editorFromProfile(restored, definitions)); void reload(); }}
         />
 

@@ -6,12 +6,15 @@ import type { RuntimeConfiguration } from "../../hooks/useRuntimeConfiguration";
 import { useI18n } from "../../i18n";
 import { Disclosure } from "../../shared/ui";
 
+const parseNumericInput = (raw: string): number | "" => (raw === "" ? "" : Number(raw));
+
 export function DrawerAdvancedSettings({
   module,
   profile,
   busy,
   current,
   runtime,
+  validationError,
   onProfileRestored,
 }: {
   module: ConfigurationModule;
@@ -19,28 +22,35 @@ export function DrawerAdvancedSettings({
   busy: boolean;
   current: CurrentConfigurationController;
   runtime: RuntimeConfiguration;
+  validationError?: string | null;
   onProfileRestored: (restored: PluginProfile) => void;
 }) {
   const { t } = useI18n();
   const moduleSettings = current.settings[module] ?? {};
   const prefix = module.toUpperCase();
+  const settingAlert =
+    validationError && !validationError.startsWith("Configure the decoder input") ? validationError : null;
 
   return (
     <Disclosure title={t("drawer.advanced")} className="drawer-section">
+      {settingAlert && <p className="inline-message error" role="alert">{settingAlert}</p>}
+
       {module === "processing" && (
-        <label className="setting-row">
-          <span className="setting-label">{t("settings.baselineDuration")}</span>
-          <input
-            type="number"
-            min={0}
-            step="any"
-            disabled={busy}
-            value={String(moduleSettings["ALGORITHM.baseline_duration"] ?? 0)}
-            onChange={(e) =>
-              current.setSetting("processing", "ALGORITHM.baseline_duration", e.target.value === "" ? 0 : Number(e.target.value))
-            }
-          />
-        </label>
+        <>
+          <label className="setting-row">
+            <span className="setting-label">{t("settings.baselineDuration")}</span>
+            <input
+              aria-label={t("settings.baselineDuration")}
+              type="number"
+              min={0}
+              step="any"
+              disabled={busy}
+              value={String(moduleSettings["ALGORITHM.baseline_duration"] ?? 0)}
+              onChange={(e) => current.setSetting("processing", "ALGORITHM.baseline_duration", parseNumericInput(e.target.value))}
+            />
+          </label>
+          <p className="setting-description">{t("settings.preTriggerDescription")}</p>
+        </>
       )}
 
       {(module === "stimulation" || module === "actuation") && (
@@ -73,6 +83,7 @@ export function DrawerAdvancedSettings({
           <label className="setting-row">
             <span className="setting-label">{t("profiles.listenAddress")}</span>
             <input
+              aria-label={t("profiles.listenAddress")}
               type="text"
               disabled={busy}
               value={String(moduleSettings[`${prefix}.server_ip`] ?? "127.0.0.1")}
@@ -88,9 +99,39 @@ export function DrawerAdvancedSettings({
               max={65535}
               disabled={busy}
               value={String(moduleSettings[`${prefix}.server_port`] ?? (module === "stimulation" ? 8765 : 8001))}
-              onChange={(e) => current.setSetting(module, `${prefix}.server_port`, Number(e.target.value))}
+              onChange={(e) => current.setSetting(module, `${prefix}.server_port`, parseNumericInput(e.target.value))}
             />
           </label>
+          <p className="setting-description">{t("profiles.listenerHint")}</p>
+          {module === "actuation" && (
+            <>
+              <label className="setting-row">
+                <span className="setting-label">{t("profiles.watchdogTimeout")}</span>
+                <input
+                  aria-label={t("profiles.watchdogTimeout")}
+                  type="number"
+                  min={0}
+                  step="any"
+                  disabled={busy}
+                  value={String(moduleSettings["ACTUATION.watchdog_timeout_s"] ?? 1)}
+                  onChange={(e) => current.setSetting("actuation", "ACTUATION.watchdog_timeout_s", parseNumericInput(e.target.value))}
+                />
+              </label>
+              <label className="setting-row">
+                <span className="setting-label">{t("profiles.maxCommandAge")}</span>
+                <input
+                  aria-label={t("profiles.maxCommandAge")}
+                  type="number"
+                  min={0}
+                  step="any"
+                  disabled={busy}
+                  value={String(moduleSettings["ACTUATION.max_command_age_s"] ?? 0)}
+                  onChange={(e) => current.setSetting("actuation", "ACTUATION.max_command_age_s", parseNumericInput(e.target.value))}
+                />
+              </label>
+              <p className="setting-description">{t("profiles.commandAgeHint")}</p>
+            </>
+          )}
         </>
       )}
 

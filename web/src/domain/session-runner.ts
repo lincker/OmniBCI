@@ -25,6 +25,7 @@ export interface SessionRunnerSnapshot {
   stimulationActive: boolean;
   actuationConfigured: boolean;
   actuationActive: boolean;
+  blocked?: Partial<Record<"acquisition" | "processing" | "stimulation" | "actuation", string | null>>;
 }
 
 export interface SessionRunnerDriver {
@@ -43,27 +44,34 @@ export interface SessionRunnerDriver {
   isCancelled?: () => boolean;
 }
 
+export interface SessionStopDriver
+  extends Pick<SessionRunnerDriver, "readSnapshot" | "stopEngine" | "stopStimulation" | "stopActuation"> {
+  waitForPendingStarts?: () => Promise<void>;
+  refreshSnapshot?: () => Promise<SessionRunnerSnapshot>;
+}
+
 export async function executeSessionStart(
   driver: SessionRunnerDriver,
 ): Promise<{ ok: boolean; failures: SessionStepFailure[] }> {
   const initial = driver.readSnapshot();
+  const acqNeedsStart = initial.acquisitionConfigured && (!initial.sourceConnected || !initial.sourceReading);
+  const acqCanRun = acqNeedsStart && !initial.blocked?.acquisition;
+  const procNeedsStart = initial.processingConfigured && !initial.processingActive;
+  const procCanRun = procNeedsStart && !initial.blocked?.processing;
+  const stimNeedsStart = initial.stimulationConfigured && !initial.stimulationActive;
+  const actNeedsStart = initial.actuationConfigured && !initial.actuationActive;
+
   const planned: SessionTaskId[] = [];
-  if (!initial.engineRunning && (initial.acquisitionConfigured || initial.processingConfigured)) {
+  if (!initial.engineRunning && (acqCanRun || procCanRun)) {
     planned.push("engine");
   }
   if (initial.acquisitionConfigured) {
     if (!initial.sourceConnected) planned.push("connect");
-    if (!initial.sourceReading) planned.push("read");
+    if (!initial.sourceReading && !initial.blocked?.acquisition) planned.push("read");
   }
-  if (initial.processingConfigured && !initial.processingActive) {
-    planned.push("processing");
-  }
-  if (initial.stimulationConfigured && !initial.stimulationActive) {
-    planned.push("stimulation");
-  }
-  if (initial.actuationConfigured && !initial.actuationActive) {
-    planned.push("actuation");
-  }
+  if (procNeedsStart) planned.push("processing");
+  if (stimNeedsStart) planned.push("stimulation");
+  if (actNeedsStart) planned.push("actuation");
 
   if (planned.length === 0) return { ok: true, failures: [] };
 
@@ -78,6 +86,10 @@ export async function executeSessionStart(
     driver.onProgress?.({ done, total, current });
   };
 
+  const failStep = (id: SessionTaskId, error: string) => {
+    failures.push({ id, label: driver.labels[id], error });
+  };
+
   const runStep = async (id: SessionTaskId, fn: () => Promise<void>): Promise<boolean> => {
     if (aborted()) return false;
     const label = driver.labels[id];
@@ -88,11 +100,7 @@ export async function executeSessionStart(
       done += 1;
       return true;
     } catch (cause) {
-      failures.push({
-        id,
-        label,
-        error: cause instanceof Error ? cause.message : String(cause),
-      });
+      failStep(id, cause instanceof Error ? cause.message : String(cause));
       return false;
     } finally {
       activeLabels.delete(label);
@@ -102,37 +110,59 @@ export async function executeSessionStart(
 
   const engineChain = async () => {
     let snap = driver.readSnapshot();
-    if (!snap.engineRunning && (snap.acquisitionConfigured || snap.processingConfigured)) {
+    const acqBlocked = snap.blocked?.acquisition ?? null;
+    const procBlocked = snap.blocked?.processing ?? null;
+    const acqEligible = snap.acquisitionConfigured && (!snap.sourceConnected || !snap.sourceReading) && !acqBlocked;
+    const procEligible = snap.processingConfigured && !snap.processingActive && !procBlocked;
+
+    if (!snap.engineRunning && (acqEligible || procEligible)) {
       const ok = await runStep("engine", driver.startEngine);
-      if (!ok) return;
+      if (!ok) {
+        if (acqBlocked && snap.acquisitionConfigured && !snap.sourceConnected) failStep("connect", acqBlocked);
+        if (procBlocked && snap.processingConfigured && !snap.processingActive) failStep("processing", procBlocked);
+        return;
+      }
       snap = driver.readSnapshot();
     }
+
     if (snap.acquisitionConfigured) {
-      let connected = snap.sourceConnected;
-      if (!connected) {
-        connected = await runStep("connect", driver.connectAcquisition);
-      }
-      if (connected && !driver.readSnapshot().sourceReading) {
-        await runStep("read", driver.startReading);
+      const blockedNow = snap.blocked?.acquisition ?? null;
+      if (blockedNow && (!snap.sourceConnected || !snap.sourceReading)) {
+        failStep(snap.sourceConnected ? "read" : "connect", blockedNow);
+      } else {
+        let connected = snap.sourceConnected;
+        if (!connected) {
+          connected = await runStep("connect", driver.connectAcquisition);
+        }
+        if (connected && !driver.readSnapshot().sourceReading) {
+          await runStep("read", driver.startReading);
+        }
       }
     }
+
     snap = driver.readSnapshot();
     if (snap.processingConfigured && !snap.processingActive) {
-      await runStep("processing", driver.startProcessing);
+      const blockedNow = snap.blocked?.processing ?? null;
+      if (blockedNow) failStep("processing", blockedNow);
+      else await runStep("processing", driver.startProcessing);
     }
   };
 
   const stimulationTrack = async () => {
     const snap = driver.readSnapshot();
     if (snap.stimulationConfigured && !snap.stimulationActive) {
-      await runStep("stimulation", driver.startStimulation);
+      const blockedNow = snap.blocked?.stimulation ?? null;
+      if (blockedNow) failStep("stimulation", blockedNow);
+      else await runStep("stimulation", driver.startStimulation);
     }
   };
 
   const actuationTrack = async () => {
     const snap = driver.readSnapshot();
     if (snap.actuationConfigured && !snap.actuationActive) {
-      await runStep("actuation", driver.startActuation);
+      const blockedNow = snap.blocked?.actuation ?? null;
+      if (blockedNow) failStep("actuation", blockedNow);
+      else await runStep("actuation", driver.startActuation);
     }
   };
 
@@ -140,28 +170,36 @@ export async function executeSessionStart(
   return { ok: failures.length === 0 && !aborted(), failures };
 }
 
-export async function executeSessionStop(
-  driver: Pick<SessionRunnerDriver, "readSnapshot" | "stopEngine" | "stopStimulation" | "stopActuation">,
-): Promise<SessionStepFailure[]> {
-  const snap = driver.readSnapshot();
+export async function executeSessionStop(driver: SessionStopDriver): Promise<SessionStepFailure[]> {
   const failures: SessionStepFailure[] = [];
-  const stopOne = async (id: SessionTaskId, label: string, active: boolean, fn: () => Promise<void>) => {
-    if (!active) return;
-    try {
-      await fn();
-    } catch (cause) {
-      failures.push({ id, label, error: cause instanceof Error ? cause.message : String(cause) });
-    }
+  const stopActive = async (snap: SessionRunnerSnapshot) => {
+    const stopOne = async (id: SessionTaskId, label: string, active: boolean, fn: () => Promise<void>) => {
+      if (!active) return;
+      try {
+        await fn();
+      } catch (cause) {
+        failures.push({ id, label, error: cause instanceof Error ? cause.message : String(cause) });
+      }
+    };
+    await Promise.all([
+      stopOne("stimulation", "Stimulation", snap.stimulationActive, driver.stopStimulation),
+      stopOne("actuation", "Actuation", snap.actuationActive, driver.stopActuation),
+      stopOne(
+        "engine",
+        "Engine",
+        snap.engineRunning || snap.sourceConnected || snap.sourceReading || snap.processingActive,
+        driver.stopEngine,
+      ),
+    ]);
   };
-  await Promise.all([
-    stopOne("stimulation", "Stimulation", snap.stimulationActive, driver.stopStimulation),
-    stopOne("actuation", "Actuation", snap.actuationActive, driver.stopActuation),
-    stopOne(
-      "engine",
-      "Engine",
-      snap.engineRunning || snap.sourceConnected || snap.sourceReading || snap.processingActive,
-      driver.stopEngine,
-    ),
-  ]);
+
+  await stopActive(driver.readSnapshot());
+
+  if (driver.waitForPendingStarts) {
+    await driver.waitForPendingStarts();
+    const latest = driver.refreshSnapshot ? await driver.refreshSnapshot() : driver.readSnapshot();
+    await stopActive(latest);
+  }
+
   return failures;
 }

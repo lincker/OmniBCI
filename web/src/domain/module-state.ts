@@ -3,8 +3,8 @@ import type { AcquisitionStatus, ActuationStatus, EngineStatus, StimulationStatu
 import type { ConfigurationModule, ModuleActivation } from "../api/plugin-config";
 import type { ModuleConfigurationRequest, RuntimeStatus } from "../api/runtime-config";
 import type { Translate, TranslationKey } from "../i18n";
-import { schemaErrors, type ConfigurationSchema } from "../SchemaForm";
-import { processingInputErrors } from "../ProcessingInput";
+import { schemaErrors, type ConfigurationSchema } from "./schema-validation";
+import { processingInputErrors } from "./processing-input";
 import type { CurrentPluginConfiguration } from "../hooks/useCurrentConfiguration";
 
 export function isIndependentModule(module: string): module is "stimulation" | "actuation" {
@@ -90,7 +90,7 @@ export function validateModuleEntries(
     if (!entry) continue;
     if (entry.available === false && !external) return t("profiles.pluginUnavailable");
     if (entry.schema === null) return t("profiles.schemaRequired");
-    const errors = entry.schema ? schemaErrors(entry.schema as ConfigurationSchema, entry.parameters, undefined, t) : [];
+    const errors = entry.schema ? schemaErrors(entry.schema as ConfigurationSchema, entry.parameters, t) : [];
     if (binding.slot === "processing.decoder") errors.push(...processingInputErrors(entry.processingInput, t));
     if (errors.length) return errors[0];
   }

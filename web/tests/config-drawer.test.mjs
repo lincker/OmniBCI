@@ -13,7 +13,10 @@ const { I18nProvider, translate } = await server.ssrLoadModule("/src/i18n.tsx");
 const { ConsoleProvider } = await server.ssrLoadModule("/src/app/ConsoleProvider.tsx");
 const { pluginConfigApi } = await server.ssrLoadModule("/src/api/plugin-config.ts");
 const { ConfigDrawer } = await server.ssrLoadModule("/src/features/session/ConfigDrawer.tsx");
+const { DrawerFilterChain } = await server.ssrLoadModule("/src/features/session/DrawerFilterChain.tsx");
+const { DrawerAdvancedSettings } = await server.ssrLoadModule("/src/features/session/DrawerAdvancedSettings.tsx");
 const { editorFromProfile, MODULE_SLOTS, useDrawerCatalog } = await server.ssrLoadModule("/src/features/session/useDrawerCatalog.ts");
+const { currentBindings, useCurrentConfiguration } = await server.ssrLoadModule("/src/hooks/useCurrentConfiguration.ts");
 
 const sampleDef = {
   kind: "acquisition",
@@ -220,4 +223,338 @@ test("useDrawerCatalog settles cleanly without re-fetching when current.set retu
     pluginConfigApi.catalog = originalCatalog;
     pluginConfigApi.profiles = originalProfiles;
   }
+});
+
+function walkElements(tree) {
+  if (Array.isArray(tree)) return tree.flatMap(walkElements);
+  return React.isValidElement(tree) ? [tree, ...walkElements(tree.props.children)] : [];
+}
+function textOf(tree) {
+  if (Array.isArray(tree)) return tree.map(textOf).join("");
+  if (React.isValidElement(tree)) return textOf(tree.props.children);
+  return tree == null || typeof tree === "boolean" ? "" : String(tree);
+}
+function renderWithI18n(fn) {
+  const english = { language: "en", t: (key, params) => translate("en", key, params) };
+  const dispatcher = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
+  const previous = dispatcher.current;
+  dispatcher.current = { useContext: () => english };
+  try { return fn(); }
+  finally { dispatcher.current = previous; }
+}
+
+test("filter chain supports adding two instances without closing drawer and reordering preserves distinct parameters", () => {
+  const filterDef = {
+    kind: "filter",
+    label: "Bandpass Filter",
+    available: true,
+    selection: { package_id: "OmniBCI.bandpass", contribution_id: "default", version: "0.1.0" },
+    schema: { type: "object", properties: { low_hz: { type: "number" } } },
+  };
+  let entries = {
+    "processing.filters": {
+      profile: null,
+      selection: filterDef.selection,
+      plugin: JSON.stringify(["OmniBCI.bandpass", "default", "0.1.0"]),
+      name: "",
+      parameters: { low_hz: 4 },
+      processingInput: null,
+    },
+  };
+  let filterOrder = [];
+  let selectedSlot = null;
+  const current = {
+    get entries() { return entries; },
+    get filterOrder() { return filterOrder; },
+    set: (slot, val) => { entries = { ...entries, [slot]: structuredClone(val) }; },
+    setFilterOrder: (next) => { filterOrder = [...next]; },
+  };
+  const renderChain = () => {
+    const editorSlot = selectedSlot && filterOrder.includes(selectedSlot) ? selectedSlot : "processing.filters";
+    return renderWithI18n(() =>
+      DrawerFilterChain({
+        editorSlot,
+        editor: entries[editorSlot],
+        definitions: [filterDef],
+        busy: false,
+        saveDisabled: false,
+        current,
+        onSelectFilter: (slot) => { selectedSlot = slot; },
+      }),
+    );
+  };
+
+  // Add first filter instance with low_hz = 4.
+  let tree = renderChain();
+  assert.match(textOf(tree), /not in the processing chain/);
+  walkElements(tree).find((e) => e.type === "button" && textOf(e) === "Add filter instance").props.onClick();
+  assert.equal(filterOrder.length, 1);
+  assert.equal(selectedSlot, filterOrder[0]);
+
+  // Return to draft via "New filter instance", change parameter to 8, and add second filter.
+  tree = renderChain();
+  assert.equal(walkElements(tree).some((e) => e.type === "button" && textOf(e) === "Add filter instance"), false);
+  walkElements(tree).find((e) => e.type === "button" && textOf(e) === "New filter instance").props.onClick();
+  assert.equal(selectedSlot, null);
+  entries["processing.filters"] = { ...entries["processing.filters"], parameters: { low_hz: 8 } };
+  tree = renderChain();
+  walkElements(tree).find((e) => e.type === "button" && textOf(e) === "Add filter instance").props.onClick();
+  assert.equal(filterOrder.length, 2);
+
+  // Move second instance above the first and verify submitted bindings order & parameters.
+  tree = renderChain();
+  const moveUpButtons = walkElements(tree).filter((e) => e.type === "button" && textOf(e) === "Move up");
+  assert.equal(moveUpButtons.length, 2);
+  assert.equal(moveUpButtons[0].props.disabled, true);
+  assert.equal(moveUpButtons[1].props.disabled, false);
+  moveUpButtons[1].props.onClick();
+
+  const submitted = currentBindings("processing", entries, filterOrder, null);
+  assert.deepEqual(
+    submitted.map((b) => b.parameters.low_hz),
+    [8, 4],
+    "Submitted bindings follow reordered filter chain with each instance's parameters intact",
+  );
+});
+
+test("advanced drawer preserves empty numeric inputs and validates Actuation timing, port, and baseline duration", async () => {
+  const originalModule = pluginConfigApi.module;
+  const modConfig = moduleConfiguration();
+  pluginConfigApi.module = async (mod) => modConfig.modules[mod];
+  const hooks = [];
+  let pending = true;
+  let effects = [];
+  let controller;
+  const sameDeps = (a, b) => !!a && !!b && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+  const settle = async () => {
+    for (let round = 0; round < 20; round += 1) {
+      if (pending) {
+        let cursor = 0;
+        pending = false;
+        const dispatcher = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
+        const previous = dispatcher.current;
+        dispatcher.current = {
+          useState(initial) {
+            const i = cursor++;
+            hooks[i] ??= { value: typeof initial === "function" ? initial() : initial };
+            return [hooks[i].value, (next) => {
+              const value = typeof next === "function" ? next(hooks[i].value) : next;
+              if (!Object.is(value, hooks[i].value)) { hooks[i].value = value; pending = true; }
+            }];
+          },
+          useRef(initial) { return hooks[cursor++] ??= { current: initial }; },
+          useCallback(cb, deps) {
+            const i = cursor++;
+            if (!sameDeps(hooks[i]?.deps, deps)) hooks[i] = { value: cb, deps };
+            return hooks[i].value;
+          },
+          useEffect(effect, deps) {
+            const i = cursor++;
+            if (!sameDeps(hooks[i]?.deps, deps)) {
+              const prev = hooks[i]; hooks[i] = { deps };
+              effects.push(() => { prev?.cleanup?.(); hooks[i].cleanup = effect(); });
+            }
+          },
+        };
+        try { controller = useCurrentConfiguration(revisionMap(null), {}); }
+        finally { dispatcher.current = previous; }
+        const queued = effects; effects = [];
+        queued.forEach((fn) => fn());
+      }
+      await Promise.resolve();
+    }
+  };
+
+  try {
+    await settle();
+    const runtime = runtimeController({ accepted: revisionMap(null), applied: null });
+    const renderAdv = (mod) =>
+      renderWithI18n(() =>
+        DrawerAdvancedSettings({
+          module: mod,
+          profile: null,
+          busy: false,
+          current: controller,
+          runtime,
+          validationError: controller.validationError(mod),
+          onProfileRestored: () => {},
+        }),
+      );
+    const inputByLabel = (tree, label) =>
+      walkElements(tree).find((e) => e.type === "input" && e.props["aria-label"] === label);
+
+    // Clearing baseline_duration stores "" and blocks submission; explicit 0 is valid.
+    inputByLabel(renderAdv("processing"), "Pre-trigger duration (s)").props.onChange({ target: { value: "" } });
+    await settle();
+    assert.equal(controller.settings.processing["ALGORITHM.baseline_duration"], "");
+    assert.throws(() => controller.request("processing"), /Pre-trigger duration/);
+    assert.match(textOf(renderAdv("processing")), /Pre-trigger duration/);
+    inputByLabel(renderAdv("processing"), "Pre-trigger duration (s)").props.onChange({ target: { value: "0" } });
+    await settle();
+    assert.equal(controller.request("processing").settings["ALGORITHM.baseline_duration"], 0);
+
+    // Actuation timing and listen port validation & serialization.
+    inputByLabel(renderAdv("actuation"), "Listen port").props.onChange({ target: { value: "" } });
+    await settle();
+    assert.equal(controller.settings.actuation["ACTUATION.server_port"], "");
+    assert.throws(() => controller.request("actuation"), /Listen port/);
+
+    inputByLabel(renderAdv("actuation"), "Listen port").props.onChange({ target: { value: "70000" } });
+    await settle();
+    assert.throws(() => controller.request("actuation"), /1 and 65535/);
+
+    inputByLabel(renderAdv("actuation"), "Listen port").props.onChange({ target: { value: "8009" } });
+    inputByLabel(renderAdv("actuation"), "Watchdog timeout (s)").props.onChange({ target: { value: "" } });
+    await settle();
+    assert.equal(controller.settings.actuation["ACTUATION.watchdog_timeout_s"], "");
+    assert.throws(() => controller.request("actuation"), /Watchdog timeout/);
+
+    inputByLabel(renderAdv("actuation"), "Watchdog timeout (s)").props.onChange({ target: { value: "0" } });
+    await settle();
+    assert.throws(() => controller.request("actuation"), /Watchdog timeout must be a positive/);
+
+    inputByLabel(renderAdv("actuation"), "Watchdog timeout (s)").props.onChange({ target: { value: "2.5" } });
+    inputByLabel(renderAdv("actuation"), "Maximum command age (s)").props.onChange({ target: { value: "-0.1" } });
+    await settle();
+    assert.throws(() => controller.request("actuation"), /Maximum command age/);
+
+    inputByLabel(renderAdv("actuation"), "Maximum command age (s)").props.onChange({ target: { value: "0" } });
+    await settle();
+    const req = controller.request("actuation");
+    assert.equal(req.settings["ACTUATION.server_port"], 8009);
+    assert.equal(req.settings["ACTUATION.watchdog_timeout_s"], 2.5);
+    assert.equal(req.settings["ACTUATION.max_command_age_s"], 0);
+  } finally {
+    pluginConfigApi.module = originalModule;
+  }
+});
+
+test("ConfigDrawer surfaces conflict recovery, schema errors, single mapping alert, and reconnect source_revision", () => {
+  const modConfig = moduleConfiguration();
+  const runtime = runtimeController({
+    status: {
+      running: false,
+      accepted: { acquisition: "acq-a", processing: "proc-a", stimulation: null, actuation: null, engine: null },
+      applied: { acquisition: "acq-b", processing: "proc-b", stimulation: null, actuation: null, engine: null },
+      operations: {},
+      recovery: {},
+      errors: {},
+    },
+  });
+  const stubAction = { pending: false, error: null, label: "Start", reason: null, run: async () => {} };
+  const loadedModules = [];
+  const decoderSel = { package_id: "example.dec", contribution_id: "main", version: "1.0.0" };
+  const decoderKey = JSON.stringify(["example.dec", "main", "1.0.0"]);
+  const consoleVal = {
+    connected: true,
+    engine: { data: { running: false }, error: null, refresh: async () => {} },
+    runtime,
+    current: {
+      entries: {
+        "processing.decoder": {
+          profile: null,
+          selection: decoderSel,
+          schema: { type: "object", properties: { window_s: { type: "number", minimum: 1 } } },
+          available: true,
+          plugin: decoderKey,
+          name: "",
+          parameters: { window_s: 0 },
+          processingInput: {
+            schema_version: 2,
+            outputs: [
+              { name: "C3", source_channel_id: "ch-1" },
+              { name: "C3", source_channel_id: "ch-2" },
+            ],
+          },
+        },
+      },
+      filterOrder: [],
+      settings: {},
+      modules: Object.fromEntries(
+        ["acquisition", "processing", "stimulation", "actuation"].map((m) => [
+          m,
+          { activation: modConfig.modules[m], ready: true, error: null, conflicted: m === "processing" },
+        ]),
+      ),
+      dirty: false,
+      get: () => undefined,
+      set: () => {},
+      setFilterOrder: () => {},
+      setSetting: () => {},
+      acknowledge: () => {},
+      request: () => ({ settings: {}, bindings: [], expected_revision: null }),
+      hasChanges: () => false,
+      validationError: () => null,
+      reload: async () => {},
+      loadAccepted: async (m) => { loadedModules.push(m); },
+    },
+    acquisition: {
+      data: { connected: false, streaming: false }, error: null, metadata: null, pending: false,
+      refresh: async () => {}, connect: stubAction, disconnect: stubAction, read: stubAction, stopRead: stubAction, inspect: stubAction,
+    },
+    runtimeControls: {
+      signal: { data: { source_revision: "src-rev-42" }, error: null, refresh: async () => {} },
+      module: () => ({
+        status: "Not running", parameters: "Uses current parameters", active: false, available: true,
+        connected: false, engineLinked: false, waitingForEngine: false, restartNeeded: false,
+        start: { ...stubAction, label: "Start processing" }, stop: { ...stubAction, label: "Stop processing", reason: "Stopped" },
+        read: stubAction, stopRead: stubAction, notice: null, reading: false, readingLabel: "Not reading", progress: null, heading: "Module status",
+      }),
+      readyFor: () => true, matches: () => true, currentReason: () => null, operationReason: () => null,
+    },
+    feed: { connection: "open", generation: null, trials: [], acks: [], stimulationStatus: null, error: null },
+  };
+
+  const html = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(ConsoleProvider, { value: consoleVal }, React.createElement(ConfigDrawer, { module: "processing", onClose: () => {} })),
+    ),
+  );
+  // Multi-client conflict banner & Load accepted button present.
+  assert.match(html, /Load accepted configuration/);
+  // Duplicate channel name produces exactly ONE alert (from ProcessingInput, not duplicated by ConfigDrawer).
+  const mappingAlerts = html.match(/Algorithm channel names must be unique\./g) ?? [];
+  assert.equal(mappingAlerts.length, 1);
+
+  // Verify ProcessingInput receives combined acquisition + processing + source_revision key, and schema errors render when definition loaded.
+  const hooks = [];
+  let cursor = 0;
+  let ctxCall = 0;
+  const english = { language: "en", t: (key, params) => translate("en", key, params) };
+  const dispatcher = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
+  const previous = dispatcher.current;
+  dispatcher.current = {
+    useContext: () => (++ctxCall === 2 ? consoleVal : english),
+    useId: () => `id-${cursor++}`,
+    useState(initial) {
+      const i = cursor++;
+      if (i === 3) return [[{ kind: "decoder", label: "Example Decoder", available: true, selection: decoderSel, schema: { type: "object", properties: { window_s: { type: "number", minimum: 1 } } } }], () => {}];
+      hooks[i] ??= { value: typeof initial === "function" ? initial() : initial };
+      return [hooks[i].value, () => {}];
+    },
+    useRef: (initial) => ({ current: initial }),
+    useCallback: (cb) => cb,
+    useEffect: () => {},
+  };
+  let tree;
+  try { tree = ConfigDrawer({ module: "processing", onClose: () => {} }); }
+  finally { dispatcher.current = previous; }
+
+  const all = walkElements(tree);
+  const loadBtn = all.find((e) => e.type === "button" && textOf(e) === "Load accepted configuration");
+  assert.ok(loadBtn);
+  loadBtn.props.onClick();
+  assert.deepEqual(loadedModules, ["processing"]);
+
+  const schemaErrorList = all.find((e) => e.type === "ul" && e.props.className === "schema-errors");
+  assert.ok(schemaErrorList, "Schema error list renders beside editor");
+  assert.match(textOf(schemaErrorList), /minimum is 1/);
+
+  const presetBar = all.find((e) => e.type?.name === "PresetBar");
+  assert.equal(presetBar.props.saveDisabled, true, "Invalid plugin schema disables Save");
+
+  const procInput = all.find((e) => e.type?.name === "ProcessingInput");
+  assert.equal(procInput.props.configurationRevision, "acq-a:acq-b:proc-a:proc-b:src-rev-42");
 });

@@ -12,6 +12,7 @@
     "dev": "npm --workspace web run dev",
     "build": "npm --workspace web run build && npm --workspace desktop run build",
     "typecheck": "npm --workspaces run typecheck",
+    "pretest": "npm --workspace web run build",
     "test": "npm --workspaces test",
     "codegen": "npm --workspace web run codegen",
     "codegen:check": "npm --workspace web run codegen:check"

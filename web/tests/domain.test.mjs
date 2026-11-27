@@ -6,15 +6,19 @@ import { createServer } from "vite";
 const server = await createServer({ server: { middlewareMode: true, hmr: false, ws: false, watch: null } });
 after(() => server.close());
 
-const { translate } = await server.ssrLoadModule("/src/i18n.tsx");
 const {
   buildTrialBatch,
   deriveModuleState,
   derivePipelineOverview,
   derivePreflightReport,
   isIndependentModule,
+  processingInputErrors,
   recordingPathMissing,
+  schemaErrors,
 } = await server.ssrLoadModule("/src/domain/index.ts");
+
+const loadedBeforeI18n = [...server.moduleGraph.idToModuleMap.keys()];
+const { translate } = await server.ssrLoadModule("/src/i18n.tsx");
 
 const t = (key, params) => translate("en", key, params);
 
@@ -162,4 +166,28 @@ test("buildTrialBatch expands target sequences across repetitions and rejects in
 
   assert.deepEqual(buildTrialBatch(controls, { targets: "99", reps: "1" }), { ok: false, error: "sequence" });
   assert.deepEqual(buildTrialBatch(controls, { targets: "1", reps: "0" }), { ok: false, error: { name: "reps", label: "reps" } });
+});
+
+test("domain validators run without loading React components or CSS modules", () => {
+  assert.equal(
+    loadedBeforeI18n.some((id) => /react|SchemaForm|ProcessingInput|\.css/i.test(id)),
+    false,
+    `Unexpected UI/CSS modules loaded by domain: ${loadedBeforeI18n.join(", ")}`,
+  );
+
+  const schema = {
+    type: "object",
+    required: ["port"],
+    properties: { port: { type: "integer", title: "TCP port", minimum: 1, maximum: 65535 } },
+  };
+  assert.deepEqual(schemaErrors(schema, { port: 8000 }, t), []);
+  assert.match(schemaErrors(schema, { port: 0 }, t)[0], /TCP port.*minimum is 1/);
+
+  assert.deepEqual(
+    processingInputErrors(
+      { schema_version: 2, outputs: [{ name: "C3", source_channel_id: "ch-1" }, { name: "C3", source_channel_id: "ch-2" }] },
+      t,
+    ),
+    [t("processing.uniqueNames")],
+  );
 });
