@@ -4,6 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -77,6 +78,33 @@ class PackagingTests(unittest.TestCase):
                 verify.validate_wheel_platform("numpy", f"Tag: cp314-cp314-{compatible}", manifest)
                 with self.assertRaisesRegex(AssertionError, "baseline or architecture"):
                     verify.validate_wheel_platform("numpy", f"Tag: cp314-cp314-{incompatible}", manifest)
+
+    def test_all_runtime_locks_satisfy_pyproject_requirements(self):
+        project = tomllib.loads((DESKTOP.parent / "pyproject.toml").read_text())
+        versions = json.loads((DESKTOP / "runtime/versions.json").read_text())
+        for target in versions["targets"]:
+            with self.subTest(target=target):
+                packages = runtime.parse_lock_packages((DESKTOP / "runtime/locks" / f"{target}.txt").read_text())
+                runtime.validate_lock_requirements(project, packages)
+        drifted = runtime.parse_lock_packages((DESKTOP / "runtime/locks/darwin-x64.txt").read_text())
+        drifted["scipy"] = "9.99.9"
+        with self.assertRaisesRegex(RuntimeError, r"scipy: lock has 9\.99\.9"):
+            runtime.validate_lock_requirements(project, drifted)
+        drifted.pop("scipy")
+        with self.assertRaisesRegex(RuntimeError, r"scipy: missing from lock"):
+            runtime.validate_lock_requirements(project, drifted)
+
+    def test_darwin_build_environment_sets_cpp17_without_overriding_explicit_standard(self):
+        darwin = runtime.build_environment("darwin-x64", {})
+        self.assertEqual(darwin["MACOSX_DEPLOYMENT_TARGET"], "13.0")
+        self.assertEqual(darwin["CXXFLAGS"], "-std=c++17")
+        with_flags = runtime.build_environment("darwin-arm64", {"CXXFLAGS": "-O2"})
+        self.assertEqual(with_flags["CXXFLAGS"], "-O2 -std=c++17")
+        explicit = runtime.build_environment("darwin-x64", {"CXXFLAGS": "-O2 -std=c++20"})
+        self.assertEqual(explicit["CXXFLAGS"], "-O2 -std=c++20")
+        linux = runtime.build_environment("linux-x64", {"CXXFLAGS": "-O2"})
+        self.assertNotIn("MACOSX_DEPLOYMENT_TARGET", linux)
+        self.assertEqual(linux["CXXFLAGS"], "-O2")
 
 
 if __name__ == "__main__":
