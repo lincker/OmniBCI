@@ -59,7 +59,8 @@ export default function App({
 
   const main = useRef<HTMLElement>(null);
   const currentHash = formatHashRoute(route);
-  const previousHash = useRef(currentHash);
+  const pageKey = `${route.space}:${route.settingsPage}`;
+  const previousPageKey = useRef(pageKey);
   const wasConnected = useRef(connected);
   const focusEditor = () => {
     const heading = main.current?.querySelector<HTMLElement>(".settings-editor h1, .runtime-content h1, .session-page h1");
@@ -100,8 +101,8 @@ export default function App({
 
   useEffect(() => {
     if (typeof window !== "undefined") window.history?.replaceState?.(null, "", currentHash);
-    if (previousHash.current !== currentHash) { previousHash.current = currentHash; focusEditor(); }
-  }, [currentHash]);
+    if (previousPageKey.current !== pageKey) { previousPageKey.current = pageKey; focusEditor(); }
+  }, [currentHash, pageKey]);
 
   useEffect(() => {
     if (host.kind === "desktop") return;
@@ -191,7 +192,7 @@ export default function App({
       </ConsoleProvider>
 
       <StatusBar feed={feed} engine={engine} acquisition={acquisition} busy={busy} dirty={dirty} spaceLabel={spaceLabel} />
-      {pendingRoute && (
+      {connected && pendingRoute && (
         <ConfigDialog
           title={t("app.unsaved")}
           message={t("app.discardQuestion")}

@@ -29,7 +29,7 @@ export function ConfigDialog({ title, message, confirmLabel, cancelLabel, initia
   }, []);
   return (
     <dialog className="config-dialog" ref={dialog} aria-labelledby={titleId} aria-describedby={messageId}
-      onCancel={(event) => { event.preventDefault(); onCancel(); }}>
+      onCancel={(event) => { event.preventDefault(); event.stopPropagation?.(); onCancel(); }}>
       <form onSubmit={(event) => { event.preventDefault(); onConfirm(value); }}>
         <h3 id={titleId}>{title}</h3>
         <p id={messageId}>{message}</p>

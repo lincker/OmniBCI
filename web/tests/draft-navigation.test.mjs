@@ -192,16 +192,18 @@ test("settings shortcuts ignore handled events and keys inside dialogs", async (
   });
 });
 
-test("drawer open and close transitions preserve current values", async () => {
-  await withApp(async ({ h }) => {
+test("drawer open and close transitions preserve current values without stealing focus to the page heading", async () => {
+  await withApp(async ({ h, focusEvents }) => {
     consoleCtx(h).current.set("acquisition.source", currentSource);
     await h.settle();
     component(h, "SessionPage").props.onCloseDrawer(); await h.settle();
     assert.equal(window.location.hash, "#session");
     assert.deepEqual(consoleCtx(h).current.entries["acquisition.source"], currentSource);
+    assert.deepEqual(focusEvents, [], "Closing the drawer must not steal focus to the page heading");
     component(h, "SessionPage").props.onOpenModule("processing"); await h.settle();
     assert.equal(window.location.hash, "#processing");
     assert.equal(component(h, "SessionPage").props.activeDrawer, "processing");
+    assert.deepEqual(focusEvents, [], "Opening a drawer must not steal focus to the page heading");
   });
 });
 
@@ -235,9 +237,9 @@ test("discard dialogs describe the consequence and focus Keep editing; Escape pr
   assert.equal(dialog.props["aria-describedby"], description.props.id);
   const cancel = elements(h.tree).find((item) => item.type === "button" && item.props.type === "button");
   assert.equal(cancel.props.children, "Keep editing"); assert.equal(cancel.props.autoFocus, true);
-  let prevented = false;
-  dialog.props.onCancel({ preventDefault() { prevented = true; } });
-  assert.equal(prevented, true); assert.equal(cancelled, 1); assert.equal(confirmed, 0);
+  let prevented = false, stopped = false;
+  dialog.props.onCancel({ preventDefault() { prevented = true; }, stopPropagation() { stopped = true; } });
+  assert.equal(prevented, true); assert.equal(stopped, true); assert.equal(cancelled, 1); assert.equal(confirmed, 0);
   h.dispose();
 });
 

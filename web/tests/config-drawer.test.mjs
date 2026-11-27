@@ -12,6 +12,7 @@ after(() => server.close());
 const { I18nProvider, translate } = await server.ssrLoadModule("/src/i18n.tsx");
 const { ConsoleProvider } = await server.ssrLoadModule("/src/app/ConsoleProvider.tsx");
 const { pluginConfigApi } = await server.ssrLoadModule("/src/api/plugin-config.ts");
+const { Drawer } = await server.ssrLoadModule("/src/shared/ui/index.tsx");
 const { ConfigDrawer } = await server.ssrLoadModule("/src/features/session/ConfigDrawer.tsx");
 const { DrawerFilterChain } = await server.ssrLoadModule("/src/features/session/DrawerFilterChain.tsx");
 const { DrawerAdvancedSettings } = await server.ssrLoadModule("/src/features/session/DrawerAdvancedSettings.tsx");
@@ -152,6 +153,19 @@ test("ConfigDrawer renders slot tabs, preset bar, and inline module runtime cont
   assert.match(html, /Filters/);
   assert.match(html, /Preset/);
   assert.match(html, /Start processing/);
+
+  const offlineHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(
+        ConsoleProvider,
+        { value: { ...consoleVal, connected: false } },
+        React.createElement(ConfigDrawer, { module: "processing", onClose: () => {} }),
+      ),
+    ),
+  );
+  assert.equal(offlineHtml, "", "Disconnected workspace must close the modal drawer so reconnect screens stay interactive");
 });
 
 test("useDrawerCatalog settles cleanly without re-fetching when current.set returns a fresh controller", async () => {
@@ -638,4 +652,116 @@ test("ConfigDrawer exposes Retry loading configuration when module configuration
   assert.equal(retryBtn.props.disabled, false);
   retryBtn.props.onClick();
   assert.deepEqual(reloaded, ["acquisition"]);
+});
+
+test("Drawer opens as a native modal dialog, guards nested cancels, and restores opener or fallback focus", () => {
+  const originalDocument = globalThis.document;
+  try {
+    for (const mode of ["opener", "fallback"]) {
+      const events = [];
+      const opener = { isConnected: mode === "opener", focus: () => events.push("focus-opener") };
+      const fallback = { isConnected: true, focus: () => events.push("focus-fallback") };
+      const closeBtn = { focus: () => events.push("focus-close") };
+      const dialogNode = {
+        open: false,
+        contains: () => false,
+        showModal() { this.open = true; events.push("showModal"); },
+        close() { this.open = false; events.push("close"); },
+      };
+      globalThis.document = {
+        body: {},
+        activeElement: mode === "opener" ? opener : null,
+        querySelector: (sel) => (sel === "#pipeline-node-acquisition .node-card-trigger" ? fallback : null),
+      };
+      let closedCount = 0;
+      const hooks = [];
+      let cursor = 0;
+      let cleanups = [];
+      const dispatcher = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
+      const previous = dispatcher.current;
+      dispatcher.current = {
+        useId: () => `drawer-${cursor++}`,
+        useRef: (initial) => (hooks[cursor++] ??= { current: initial }),
+        useEffect(effect) { cleanups.push(effect); },
+      };
+      let tree;
+      try {
+        tree = Drawer({
+          open: true,
+          title: "Acquisition",
+          subtitle: "Source",
+          closeLabel: "Close",
+          returnFocusSelector: "#pipeline-node-acquisition .node-card-trigger",
+          onClose: () => { closedCount += 1; },
+          children: React.createElement("p", null, "Body"),
+        });
+      } finally {
+        dispatcher.current = previous;
+      }
+
+      assert.equal(tree.type, "dialog");
+      assert.equal(tree.props.className, "ui-drawer");
+      const closeEl = walkElements(tree).find((e) => e.type === "button" && e.props["aria-label"] === "Close");
+      assert.ok(closeEl);
+      tree.ref.current = dialogNode;
+      closeEl.ref.current = closeBtn;
+
+      const teardown = cleanups.map((fn) => fn()).filter(Boolean);
+      assert.deepEqual(events, ["showModal", "focus-close"]);
+
+      // Nested dialog cancel (target !== currentTarget) must not close the drawer.
+      let childPrevented = false;
+      tree.props.onCancel({ target: {}, currentTarget: dialogNode, preventDefault() { childPrevented = true; } });
+      assert.equal(childPrevented, false);
+      assert.equal(closedCount, 0);
+
+      // Drawer's own cancel closes it.
+      let ownPrevented = false;
+      tree.props.onCancel({ target: dialogNode, currentTarget: dialogNode, preventDefault() { ownPrevented = true; } });
+      assert.equal(ownPrevented, true);
+      assert.equal(closedCount, 1);
+
+      // Click inside panel does not close; backdrop click (target === currentTarget) closes.
+      tree.props.onMouseDown({ target: {}, currentTarget: dialogNode });
+      assert.equal(closedCount, 1);
+      tree.props.onMouseDown({ target: dialogNode, currentTarget: dialogNode });
+      assert.equal(closedCount, 2);
+
+      // Tab and Shift+Tab wrap inside the modal drawer without leaking to document.body.
+      const makeBtn = (name) => ({
+        offsetWidth: 40,
+        offsetHeight: 20,
+        getClientRects: () => [{}],
+        closest: (sel) => (sel === "dialog" ? dialogNode : null),
+        focus: () => events.push(`focus-${name}`),
+      });
+      const firstBtn = makeBtn("first");
+      const lastBtn = makeBtn("last");
+      dialogNode.querySelectorAll = () => [firstBtn, lastBtn];
+      dialogNode.contains = (node) => node === firstBtn || node === lastBtn;
+      globalThis.document.activeElement = lastBtn;
+      let tabPrevented = false;
+      tree.props.onKeyDown({ key: "Tab", shiftKey: false, target: lastBtn, preventDefault() { tabPrevented = true; } });
+      assert.equal(tabPrevented, true);
+      assert.equal(events.at(-1), "focus-first");
+
+      globalThis.document.activeElement = firstBtn;
+      let shiftTabPrevented = false;
+      tree.props.onKeyDown({ key: "Tab", shiftKey: true, target: firstBtn, preventDefault() { shiftTabPrevented = true; } });
+      assert.equal(shiftTabPrevented, true);
+      assert.equal(events.at(-1), "focus-last");
+      events.splice(-2, 2);
+
+      // Unmount closes the modal dialog and restores focus.
+      teardown.forEach((fn) => fn());
+      assert.deepEqual(events, [
+        "showModal",
+        "focus-close",
+        "close",
+        mode === "opener" ? "focus-opener" : "focus-fallback",
+      ]);
+    }
+  } finally {
+    globalThis.document = originalDocument;
+  }
 });

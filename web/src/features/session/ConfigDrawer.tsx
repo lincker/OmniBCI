@@ -33,7 +33,7 @@ export function ConfigDrawer({
   onClose: () => void;
 }) {
   const { t } = useI18n();
-  const { engine, runtime, current, acquisition, runtimeControls } = useConsole();
+  const { connected, engine, runtime, current, acquisition, runtimeControls } = useConsole();
   const slots = MODULE_SLOTS[module ?? "acquisition"];
   const [slotName, setSlotName] = useState(slots[0].slot);
   const slot = slots.find((s) => s.slot === slotName) ?? slots[0];
@@ -89,10 +89,11 @@ export function ConfigDrawer({
 
   return (
     <Drawer
-      open={true}
+      open={connected}
       title={slot.kind === "acquisition" ? t("profiles.acquisitionSource") : t(slot.label)}
       subtitle={t(`profiles.module.${module}`)}
       closeLabel={t("drawer.close")}
+      returnFocusSelector={`#pipeline-node-${module} .node-card-trigger`}
       onClose={onClose}
     >
       <div onKeyDown={(event) => {

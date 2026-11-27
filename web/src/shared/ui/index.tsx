@@ -48,11 +48,31 @@ export function Popover({
   );
 }
 
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "button:not(:disabled)",
+  "input:not(:disabled):not([type='hidden'])",
+  "select:not(:disabled)",
+  "textarea:not(:disabled)",
+  "summary",
+  "[tabindex]:not([tabindex='-1'])",
+].join(",");
+
+function dialogFocusables(dialog: HTMLElement): HTMLElement[] {
+  return Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) =>
+      el.closest("dialog") === dialog &&
+      !el.closest("[hidden], details:not([open]) > :not(summary)") &&
+      (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0),
+  );
+}
+
 export function Drawer({
   open,
   title,
   subtitle,
   closeLabel = "Close",
+  returnFocusSelector,
   onClose,
   children,
 }: {
@@ -60,40 +80,86 @@ export function Drawer({
   title: string;
   subtitle?: string;
   closeLabel?: string;
+  returnFocusSelector?: string;
   onClose: () => void;
   children: ReactNode;
 }) {
   const titleId = useId();
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const returnSelectorRef = useRef(returnFocusSelector);
+  returnSelectorRef.current = returnFocusSelector;
+
   useEffect(() => {
-    if (!open || typeof document === "undefined") return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !(event.target as HTMLElement)?.closest?.("dialog")) {
-        event.preventDefault();
-        onClose();
-      }
+    if (!open) return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const active = typeof document === "undefined" ? null : (document.activeElement as HTMLElement | null);
+    previousFocusRef.current = active && active !== document.body && !dialog.contains(active) ? active : null;
+    if (!dialog.open) dialog.showModal?.();
+    closeRef.current?.focus();
+    return () => {
+      if (dialog.open) dialog.close?.();
+      const target = previousFocusRef.current?.isConnected
+        ? previousFocusRef.current
+        : returnSelectorRef.current && typeof document !== "undefined"
+          ? document.querySelector<HTMLElement>(returnSelectorRef.current)
+          : null;
+      target?.focus();
     };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
   return (
-    <div className="ui-drawer-scrim" onMouseDown={(event) => {
-      if (event.target === event.currentTarget) onClose();
-    }}>
-      <aside className="ui-drawer" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+    <dialog
+      ref={dialogRef}
+      className="ui-drawer"
+      aria-labelledby={titleId}
+      onCancel={(event) => {
+        if (event.target !== event.currentTarget) return;
+        event.preventDefault();
+        onClose();
+      }}
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== "Tab") return;
+        const dialog = dialogRef.current;
+        if (!dialog || (event.target as HTMLElement | null)?.closest?.("dialog") !== dialog) return;
+        const items = dialogFocusables(dialog);
+        if (items.length === 0) {
+          event.preventDefault();
+          return;
+        }
+        const first = items[0];
+        const last = items[items.length - 1];
+        const active = typeof document === "undefined" ? null : (document.activeElement as HTMLElement | null);
+        if (event.shiftKey) {
+          if (!active || active === first || !dialog.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !dialog.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }}
+    >
+      <div className="ui-drawer-panel">
         <header className="ui-drawer-header">
           <div>
             {subtitle && <span className="eyebrow">{subtitle}</span>}
             <h2 id={titleId}>{title}</h2>
           </div>
-          <button type="button" className="icon-button" aria-label={closeLabel} onClick={onClose}>
+          <button ref={closeRef} type="button" className="icon-button" aria-label={closeLabel} onClick={onClose}>
             ✕
           </button>
         </header>
         <div className="ui-drawer-body">{children}</div>
-      </aside>
-    </div>
+      </div>
+    </dialog>
   );
 }
 
