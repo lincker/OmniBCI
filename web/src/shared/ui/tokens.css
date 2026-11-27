@@ -1,0 +1,29 @@
+/* Semantic light-dark() design tokens shared across web and desktop. */
+:root {
+  --surface-elevated: light-dark(#ffffff, #23252a);
+  --surface-subtle: light-dark(#f3f5f8, #24262b);
+  --ok-soft: light-dark(#e7f6ec, #162b1d);
+  --warn-soft: light-dark(#fff3df, #33280f);
+  --err-soft: light-dark(#fdecec, #3a1b1b);
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --spring-ease: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+button:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button:active:not(:disabled) {
+    transform: none !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --border: light-dark(#555, #aaa);
+    --border-soft: light-dark(#777, #888);
+  }
+}

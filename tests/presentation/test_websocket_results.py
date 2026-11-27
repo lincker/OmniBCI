@@ -178,7 +178,7 @@ class TestPingMessage:
 
     def test_ping_is_in_the_frozen_union(self):
         # WebSocket contract freeze. Changing this set must be a
-        # deliberate, same-commit change with frontend/src/api/ws-types.ts.
+        # deliberate, same-commit change with web/src/api/ws-types.ts.
         import typing
         names = {m.__name__ for m in typing.get_args(WsMessage)}
         assert names == {

@@ -21,7 +21,7 @@ clean checkout to avoid retaining deleted files in an old `build/lib` directory.
 
 [contract.yml](../.github/workflows/contract.yml) regenerates OpenAPI and compares
 it with [openapi.json](openapi.json). API changes must update that contract and
-`frontend/src/api/rest-types.ts` together.
+`web/src/api/rest-types.ts` together.
 
 A configured CI matrix does not prove that every platform passed. Inspect the
 workflow results for the actual commit. Local results establish only the behavior
@@ -36,11 +36,11 @@ python -m pytest -m "not gui and not hardware and not integration"
 python -m pytest -m "integration and not gui and not hardware"
 lint-imports
 python scripts/export_openapi.py
-npm --prefix frontend run codegen
-npm --prefix frontend run codegen:check
-npm --prefix frontend test
-npm --prefix frontend run typecheck
-npm --prefix frontend run build
+npm run codegen --workspace @omnibci/web
+npm run codegen:check
+npm test
+npm run typecheck
+npm run build
 ```
 
 Tests use isolated configuration and log directories. Local IPC integration tests

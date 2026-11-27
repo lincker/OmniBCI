@@ -11,4 +11,4 @@ await build({
   bundle: true, platform: "node", format: "cjs", target: "node22", external: ["electron"],
   sourcemap: true,
 });
-await cp(path.join(root, "../frontend/dist"), path.join(root, "dist/renderer"), { recursive: true });
+await cp(path.join(root, "../web/dist"), path.join(root, "dist/renderer"), { recursive: true });

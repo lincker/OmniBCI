@@ -1,0 +1,35 @@
+{
+  "name": "@omnibci/web",
+  "version": "1.0.0",
+  "private": true,
+  "description": "OmniBCI Web and Desktop console. Types generated from the server OpenAPI spec.",
+  "type": "module",
+  "exports": {
+    "./platform/contracts": {
+      "types": "./src/platform/contracts.ts",
+      "default": "./src/platform/contracts.ts"
+    }
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
+    "codegen": "openapi-typescript ../docs/openapi.json -o src/api/rest-types.ts",
+    "codegen:check": "openapi-typescript ../docs/openapi.json -o /tmp/rest-types.check.ts && diff -q /tmp/rest-types.check.ts src/api/rest-types.ts"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.4",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "openapi-typescript": "^7.4.0",
+    "typescript": "7.0.2",
+    "vite": "^5.4.11"
+  }
+}

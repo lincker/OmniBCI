@@ -91,7 +91,7 @@ def main():
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     dirty = bool(subprocess.check_output([
         "git", "status", "--porcelain", "--untracked-files=normal", "--",
-        "omnibci", "pyproject.toml", "desktop", "frontend",
+        "omnibci", "pyproject.toml", "desktop", "web",
     ], cwd=ROOT, text=True).strip())
     packages = dict(re.findall(r"^([a-zA-Z0-9_.-]+)==([^\s;\\]+)", lock.read_text(), re.MULTILINE))
     if not packages or "pytest" in packages or "omnibci" in packages:

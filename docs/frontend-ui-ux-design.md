@@ -1,208 +1,103 @@
-# Frontend UI and UX design
+# Web and Desktop UI/UX Design
 
-This document describes the visual and interaction design of the React console in
-`frontend/`. Browsers and the Electron desktop app share this console. For data
-flow and server contracts, see [web and server contracts](frontend-separation.md).
+This document describes the visual and interaction design of the shared React
+workbench in `web/` (`@omnibci/web`), used by both Web browsers and the Electron
+desktop application (`desktop/`). For data flow, transport adapters, and server
+contracts, see [web and server contracts](frontend-separation.md).
 
-Screenshots are in `docs/images/ui/`. They show the dark theme at 1440×900 with
-Chinese as the interface language.
+## Information Architecture & Layout
 
-The console uses **Plugins** (`#plugins`) for package management and
-**Plugin Marketplace** for package distribution.
-
-## Layout
-
-The console uses a workbench layout:
+The console uses a streamlined 4-space workbench layout without nested secondary
+explorer sidebars:
 
 | Region | Purpose |
 | --- | --- |
-| Title bar | Product wordmark and the current area (`控制台 / 配置`). |
-| Activity bar (left) | Switches between Setup, Run, Results, Plugins, and Settings (gear at the bottom). The selected area has an accent stripe and a tinted background. |
-| Explorer (second column) | Area-specific navigation: modules, plugin slots, and saved profiles. The selected item has a highlighted background and an inset accent stripe. |
-| Editor | The page content. Setup pages keep a footer with save actions pinned to the bottom. |
-| Status bar | Connection and engine state, always visible. |
+| **Top bar** | Brand wordmark, unified server connection pill (URL, status, switch/disconnect, desktop logs), **Preflight readiness chip**, and the primary **Start session / Stop session** button. |
+| **Activity rail (left)** | Switches between **Session** (`#session`, default), **Results** (`#results`), **Plugins** (`#plugins`), and **Settings** (`#general` / `#logs` at the bottom). |
+| **Workspace viewport** | Displays the active space. Legacy bookmarks (`#acquisition`, `#processing`, `#stimulation`, `#actuation`, `#run`) redirect into **Session** (automatically opening the matching module drawer for module hashes). |
+| **Status bar (bottom)** | Live result-stream socket status, engine state, and active stream sample rate / channel count. |
 
-## Pages
+## Core Spaces
 
-### Setup / Acquisition
+### 1. Session (`#session`) — Unified Configuration & Execution
 
-![Acquisition setup](images/ui/acquisition.png)
+Session combines configuration and operation in one place so users never jump
+between separate Setup and Run screens:
 
-Setup is for **configuring**, and Run is for **operating**. The Acquisition page
-is the one exception: it keeps a slim runtime panel with **Connect / Disconnect**
-only, because reading source metadata needs a live connection. Starting and
-stopping reading happens on Run. The panel's left stripe is grey while the
-source is idle and green while it is connected. Plugin and profile selectors
-come next, then the current parameters and the source metadata, side by side on
-wide windows.
+1. **Pipeline Board (dependency-accurate topology)**:
+   - **Engine group (left)**: Contains **Acquisition** and **Signal Processing**,
+     which execute inside `NeuroEngine` and require the Engine to start first.
+     The group header exposes an explicit **Start engine / Stop engine** control.
+     Stopping the Engine stops Acquisition and Processing while leaving
+     independent output processes running.
+   - **Independent processes (right)**: **Stimulation** (bidirectional trial
+     sync) and **Actuation** (optional control output) run in separate processes
+     and may launch before or independently of the Engine. When active before the
+     Engine starts, they report `Running · Waiting for Engine` and link
+     automatically once the Engine starts.
+   - **Node cards**: Each card displays the friendly plugin name, concise
+     metadata, live status ring, inline primary module action, and an inline
+     `Parameters modified · Restart to apply` banner whenever edited parameters
+     differ from the running revision.
+2. **Slide-over Configuration Drawer (`ConfigDrawer`)**:
+   - Clicking any pipeline card opens a right-side drawer over the workspace.
+   - Multi-slot modules (`Signal Processing` and `Stimulation`) expose a compact
+     tab bar at the top of the drawer (`Decoder`, `Epoch boundary detector`,
+     `Filters`; `Paradigm`, `Trigger`).
+   - **Preset bar**: Unified preset selector, `Modified` indicator, and `Save` /
+     `Save as…` / `Reset` / `Delete` actions (`Ctrl/⌘+S` saves directly).
+   - **Parameters & disclosures**: Renders `SchemaForm`, `AcquisitionMetadata`
+     (for Acquisition), `ProcessingInput` channel mapping (for Decoder),
+     collapsible `Advanced & host settings` (managed vs. external node, renderer,
+     listen address/port, history), and inline single-module runtime controls.
+3. **One-click Start / Stop & Preflight Popover**:
+   - **Preflight chip**: Summarizes required module readiness (`Ready` or `Ready
+     X/Y`). Clicking opens a checklist where any incomplete item offers a direct
+     `Configure →` button that opens the exact module and slot in `ConfigDrawer`.
+   - **Start session**: Orchestrates the sequential Engine chain (`Start engine →
+     Connect → Start reading → Start processing`) in parallel with configured
+     independent processes (`Stimulation` and `Actuation`). Partial failures are
+     isolated per dependency chain; **Retry failed** starts only the remaining
+     unstarted steps. **Stop session** stops all active subsystems.
+4. **Trial Panel & Collapsible Diagnostics**:
+   - When a Stimulation paradigm is configured, the **Trial Panel** appears
+     directly beneath the Pipeline Board for sequence/count entry and triggering.
+   - **Signal chunk preview** (bounded discrete chunk matrix inspector plus a
+     lightweight single-chunk Canvas waveform preview), **Epoch processing**, and
+     **Acknowledgements** sit in collapsible disclosures below.
+5. **Live Results (sticky right column)**:
+   - Displays the latest decoded target, confidence, and the 10 most recent
+     trials alongside a shortcut to the full **Results** space.
 
-### Setup / Signal processing, Stimulation, Actuation
+### 2. Results (`#results`)
 
-![Signal processing setup](images/ui/processing.png)
+Displays the latest 200 retained decoded trials (searchable and filterable by
+forced output), full-run paginated **Epoch processing** records, and recent
+stimulation command acknowledgements.
 
-These pages have no Start/Stop buttons. A read-only status strip shows the
-module state (运行中 / 未运行) and an **在运行页操作 / Operate in Run** link.
-Edits here become the current parameters; Run uses them the next time the
-module starts. Processing configuration has four steps: channel mapping,
-epoching, filters, and the decoder. A segmented step bar sticks to the top of
-the scroll area.
+### 3. Plugins (`#plugins`)
 
-### Run: guided pipeline
+Manages installed Plugin Packages, local ZIP installation, verified signed
+repositories, and the offline **Decoder developer guide**.
 
-![Run console, engine stopped](images/ui/run.png)
+### 4. Settings (`#general`, `#logs`)
 
-The Run page is designed around one question: *what do I do next?*
+Provides interface preferences (English / Chinese language with 100% translation
+parity, system / light / dark theme), reviewed Engine settings, Server startup
+settings, and auto-refreshing Server diagnostics logs.
 
-1. **Engine bar.** A compact bar at the top holds Start / Stop engine. While the
-   engine is stopped, the bar carries the **下一步 / Next step** badge and an
-   accent ring.
-2. **Pipeline stepper.** There is one tab per module: 采集 → 信号处理 → 刺激 →
-   执行器 (optional). Each tab shows its phase:
+## Architecture & Source Layout
 
-   ![Pipeline stepper](images/ui/run-stepper.png)
+All components stay platform-agnostic by consuming the `PlatformHost` port
+(`web/src/platform/contracts.ts`), implemented by `BrowserHostAdapter` and
+`DesktopHostAdapter`:
 
-   | Phase | Look | When |
-   | --- | --- | --- |
-   | done | Green filled circle with a check; the connector to the next step turns green | Acquisition is reading, or the module is active |
-   | working | Spinning accent ring | An action is pending or the module reports progress |
-   | failed | Red ring and status | The last action returned an error |
-   | partial | Green ring | Connected or active, but not yet at the goal (for example, connected but not reading) |
-   | waiting | Grey ring | Configured but not started |
-   | unconfigured | Dashed outline, "未配置" | No plugin is selected for the step's main slot |
-
-   The first configured, non-optional step that is not done is marked **Next
-   step**. Unless you click a tab, the panel below follows that step, so after
-   each action the page moves on by itself. Clicking a tab pins your choice.
-   Arrow keys move between tabs (`role="tablist"`).
-3. **Step panel (left).** Only the selected step is visible. The other panels
-   stay mounted with `hidden`, so a half-filled trial form survives switching
-   tabs. Each panel shows the plugin in use, the module runtime panel, and the
-   step-specific tools: the chunk preview for acquisition, signal readiness for
-   processing, and the trial form for stimulation. The runtime panel highlights
-   exactly **one primary action**, the one that moves the module forward
-   (Connect → Start reading, Start, Launch). Stop actions are never primary.
-   Each disabled action has a one-line reason under the buttons, and longer
-   help is folded into **说明 / Details**. When a step is done, a **Next: … →**
-   link jumps to the following step.
-4. **Live results (right).** A sticky side panel shows the latest decoded
-   target in large type, the trial number and confidence, the last 10 trials
-   (forced outputs are marked `F`), the feed connection state, and a link to
-   the full Results page. You no longer have to leave Run to see whether
-   decoding works.
-5. **Secondary sections below.** Current parameters and acknowledgements sit in
-   collapsed disclosures below the pipeline; **Epoch processing** is shown as an
-   expanded, paginated card so every closed epoch remains directly inspectable.
-
-At 1440×900 the engine bar, stepper, active panel, and live results fit on one
-screen. Below 1100 px the results panel stacks under the step panel. Below
-760 px the stepper wraps to two columns.
-
-A mid-run view: acquisition and processing are done, stimulation is next,
-and decoded trials arrive in the side panel:
-
-![Run console during a run](images/ui/run-pipeline.png)
-
-#### Typical run
-
-1. Start engine. The Next badge moves to 采集.
-2. Connect, then Start reading. 采集 turns green and the panel advances to 信号处理.
-3. Start processing. The panel advances to 刺激.
-4. Launch stimulation, then fill in the target sequence and Trigger trial.
-   Results appear on the right as each trial is decoded.
-5. When every required step is green, a banner confirms that the pipeline is running.
-
-### Results
-
-![Results](images/ui/results.png)
-
-The page shows the retained decoded trials (up to 200), newest first, with a
-search box and a forced-output filter.
-
-### Plugins
-
-The area manages installed Plugin Packages and offers Plugin Marketplace access.
-Contribution selection remains in the owning module's configuration. Runtime
-preparation creates Instances in that module's backend Host; the management page
-itself does not execute plugin code.
-
-### Settings / General
-
-![General settings](images/ui/general.png)
-
-### Settings / Logs
-
-The Logs view (`#logs`) displays up to 200 recent lines from the last 64 KiB of
-the connected server process's log file, with a 5-second auto-refresh while
-visible and a manual refresh action.
-
-## Design tokens
-
-All colours use `light-dark()`, so a single declaration covers the light and dark
-themes. The tokens are defined in `frontend/src/styles.css`:
-
-| Token | Use |
+| Directory | Responsibility |
 | --- | --- |
-| `--accent`, `--accent-soft` | Primary actions, selection, focus rings, text-button hover. |
-| `--ok`, `--err`, `--warn` | Active/running, errors and danger actions, unsaved changes. |
-| `--tint` | Read-only or secondary surfaces: summaries, runtime panels, hovered rows. |
-| `--card-radius` | Shared corner radius for cards, setting groups, runtime panels. |
-| `--shadow` | Light elevation for cards and setting groups. |
-| `--ease` | 120 ms transition for hover, press, and state changes. |
-
-## Interaction rules
-
-- **Immediate feedback.** Buttons, inputs, explorer items, and cards animate
-  colour and border changes over 120 ms. Inputs darken their border on hover.
-  Text buttons get a soft accent background on hover. Danger buttons show a red
-  border on hover.
-- **State at a glance.** A coloured left stripe marks module and engine state:
-  grey when idle, green when active. Status pills follow the same colours.
-- **One place to operate.** Module lifecycle actions live on Run only. Setup
-  shows state and links to Run; the only exception is Connect / Disconnect on
-  Acquisition, which metadata needs.
-- **One obvious next action.** The stepper marks the next step, the panel
-  follows it, and each runtime panel highlights a single primary button.
-  Disabled buttons always explain why in one line.
-- **Less text by default.** Long help sits behind **说明 / Details**
-  disclosures. Current parameters and acknowledgements stay collapsed below the
-  pipeline, while Epoch processing stays expanded for live inspection.
-- **Results while operating.** The Run page always shows the latest decoded
-  output.
-- **Smooth in-page jumps.** Setup scroll areas use smooth scrolling, so the
-  processing step bar visibly moves to its target section.
-- **Reduced motion.** With `prefers-reduced-motion: reduce`, all transitions and
-  smooth scrolling are off.
-- **Accessibility unchanged.** Focus rings, ARIA roles, keyboard shortcuts
-  (Ctrl/⌘+S saves a profile), and high-contrast overrides are unchanged.
-  The runtime panel exposes its active state with a `data-active` attribute
-  rather than an extra class, which keeps existing selectors stable.
-
-## Key source files
-
-| File | Responsibility |
-| --- | --- |
-| `frontend/src/styles.css` | Shared `light-dark()` tokens, layout grid, cards, status pills, footer elevation, and reduced-motion rules |
-| `frontend/src/ModuleRuntime.tsx`, `ModuleRuntime.css` | Module runtime panel with `data-active` state stripe, single primary action, and `actions="connection"` mode for Acquisition |
-| `frontend/src/PluginProfiles.tsx`, `PluginProfiles.css` | Setup pages, segmented processing step bar, read-only status strip, and profile editor/history |
-| `frontend/src/RunConsole.tsx`, `RunConsole.css` | Guided pipeline: engine bar, stepper tabs, step panels, next-step logic, and secondary disclosures |
-| `frontend/src/LiveResults.tsx`, `LiveResults.css` | Sticky live-results side panel on Run |
-| `frontend/src/EpochProcessing.tsx`, `EpochProcessing.css` | Paginated closed-epoch inspection card on Run |
-| `frontend/src/locales/` | English and Chinese message catalogs (`common`, `profiles`, `runtime`, `setup`) |
-
-## Regenerating screenshots
-
-Start the Server and the Vite dev server, then capture each page with headless
-Chrome. `run-pipeline.png` and `run-stepper.png` need an active run. Start
-the engine, connect, read, and start processing first, then capture
-`#run` (crop `.run-pipeline` for the stepper close-up).
-
-```sh
-uvicorn omnibci.presentation.main:app --host 127.0.0.1 --port 8000 &
-(cd frontend && npm run dev) &
-CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-for page in acquisition processing run results plugins general; do
-  "$CHROME" --headless=new --disable-gpu --hide-scrollbars --window-size=1440,900 \
-    --virtual-time-budget=6000 --screenshot="docs/images/ui/$page.png" \
-    "http://localhost:5173/#$page"
-done
-```
+| `web/src/platform/` | Shared Web/Electron `PlatformHost` contracts, browser cookie/WS adapter, and Electron preload/proxy adapter |
+| `web/src/domain/` | Pure TypeScript derivation functions (zero React dependencies): `module-state.ts`, `pipeline.ts`, `preflight.ts`, `session-runner.ts`, `trial-plan.ts` |
+| `web/src/app/` | `TopBar`, `StatusBar`, `ConsoleProvider`, and backward-compatible hash `routes.ts` |
+| `web/src/features/session/` | `SessionPage`, `PipelineBoard`, `PipelineNodeCard`, `ConfigDrawer`, `PresetBar`, `TrialPanel`, `SignalPreviewCard`, `PreflightPopover`, `useSessionRunner` |
+| `web/src/features/results/` | `ResultsPage` consolidating trials, epochs, and acknowledgements |
+| `web/src/shared/ui/` | Zero-dependency native UI primitives (`Drawer`, `Popover`, `Disclosure`, `StatusRing`, `Badge`) and `light-dark()` tokens |
+| `web/src/locales/` | English (`en`) and Chinese (`zh`) catalogs verified for 100% translation parity |

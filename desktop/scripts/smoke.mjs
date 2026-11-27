@@ -114,7 +114,7 @@ try {
   stage = "owned service connection";
   await page.getByRole("radio", { name: "Start local service", exact: true }).check();
   await page.getByRole("button", { name: "Connect", exact: true }).click();
-  await page.getByRole("heading", { name: "Acquisition source" }).waitFor({ timeout: 60_000 });
+  await page.getByRole("heading", { name: "Experiment pipeline" }).waitFor({ timeout: 60_000 });
   const local = await page.evaluate(() => window.omnibciDesktop.getConnection());
   assert.equal(local.kind, "owned");
   const api = async (route, method = "GET", body) => page.evaluate(async ({ route, method, body }) => {
@@ -137,27 +137,27 @@ try {
   await page.waitForFunction(() => document.querySelector(".connection-open"), null, { timeout: 20_000 });
   await page.screenshot({ path: path.join(output, "local-workspace.png") });
 
-  stage = "standalone Stimulation from the Run console";
+  stage = "standalone Stimulation from the Session workspace";
   const probe = createTcpServer();
   await new Promise((resolve, reject) => probe.once("error", reject).listen(0, "127.0.0.1", resolve));
   const rendererPort = probe.address().port;
   await new Promise((resolve, reject) => probe.close(error => error ? reject(error) : resolve()));
-  await page.getByRole("button", { name: "Stimulation", exact: true }).click();
+  await page.getByRole("button", { name: "Stimulation · Configure", exact: true }).click();
   const paradigm = (await api("/config/plugin-catalog/paradigm")).body.data
     .find(item => item.selection.package_id === "OmniBCI.classic40SSVEP" && item.selection.contribution_id === "default");
   assert.ok(paradigm?.available, "The bundled Classic40 paradigm must be available");
   await page.getByRole("combobox", { name: /^Plugin and version/ }).selectOption(JSON.stringify([
     paradigm.selection.package_id, paradigm.selection.contribution_id, paradigm.selection.version,
   ]));
+  await page.locator(".ui-drawer summary", { hasText: "Advanced & host settings" }).click();
   await page.getByRole("combobox", { name: /^Renderer/ }).selectOption("pyopengl");
   await page.getByLabel("Listen port", { exact: true }).fill(String(rendererPort));
-  await page.getByRole("button", { name: "Run", exact: true }).click();
-  await page.locator("#run-step-stimulation").click();
   const [launchResponse] = await Promise.all([
     page.waitForResponse(response => response.url().endsWith("/api/v1/stimulation/start") && response.request().method() === "POST", { timeout: 60_000 }),
-    page.getByRole("button", { name: "Launch stimulation", exact: true }).click(),
+    page.locator(".ui-drawer").getByRole("button", { name: "Launch stimulation", exact: true }).click(),
   ]);
   assert.equal((await launchResponse.json()).data?.status, "succeeded");
+  await page.getByRole("button", { name: "Close configuration", exact: true }).click();
   const stimulationStatus = async () => (await api("/stimulation/status")).body.data;
   await pollUntil("Standalone renderer", stimulationStatus, state => state.active && state.connected && !state.engine_linked, 60_000);
   const standalone = (await api("/config/runtime")).body.data;
@@ -168,16 +168,16 @@ try {
   await page.waitForFunction(() => Number(document.querySelector(".ack-panel .count")?.textContent) > 0);
 
   stage = "Engine start and stop preserve the renderer";
-  await page.getByRole("button", { name: "Start engine", exact: true }).click();
+  await page.locator(".engine-box-head").getByRole("button", { name: "Start engine", exact: true }).click();
   await pollUntil("Engine feedback link", stimulationStatus, state => state.engine_linked);
-  await page.getByRole("button", { name: "Stop engine", exact: true }).click();
+  await page.locator(".engine-box-head").getByRole("button", { name: "Stop engine", exact: true }).click();
   await pollUntil("Standalone renderer after Engine stop", stimulationStatus, state => state.active && state.connected && !state.engine_linked);
   assert.equal((await api("/config/runtime")).body.data.stimulation_session, standalone.stimulation_session);
-  await page.getByRole("button", { name: "Stop stimulation", exact: true }).click();
+  await page.locator("#pipeline-node-stimulation").getByRole("button", { name: "Stop stimulation", exact: true }).click();
   await pollUntil("Renderer shutdown", stimulationStatus, state => !state.active && !state.connected && !state.process_alive);
 
   stage = "independent Engine startup";
-  await page.getByRole("button", { name: "Start engine", exact: true }).click();
+  await page.locator(".engine-box-head").getByRole("button", { name: "Start engine", exact: true }).click();
   await page.getByText("Engine running", { exact: true }).first().waitFor({ timeout: 60_000 });
   assert.deepEqual((await api("/engine/status")).body.data, {
     running: true, acquisition_alive: false, processor_alive: false,
@@ -185,8 +185,7 @@ try {
   });
 
   stage = "file selection and current configuration";
-  await page.getByRole("button", { name: "Setup", exact: true }).click();
-  await page.getByRole("button", { name: "Acquisition", exact: true }).click();
+  await page.getByRole("button", { name: "Acquisition · Configure", exact: true }).click();
   await page.getByRole("heading", { name: "Acquisition source", exact: true }).waitFor();
   // Input is supplied by the test, outside the installation. No fixture is shipped.
   const recording = path.join(directory, "subject 数据.cnt");
@@ -200,7 +199,7 @@ try {
   await page.waitForFunction(({ id, value }) => document.getElementById(id)?.value === value,
     { id: await recordingInput.getAttribute("id"), value: recording });
   assert.equal((await api("/config/modules/acquisition")).body.data.revision, null);
-  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  await page.locator(".ui-drawer").getByRole("button", { name: "Connect", exact: true }).click();
   await pollUntil("Current recording configuration", async () => {
     const response = await api("/config/modules/acquisition");
     return { status: response.status, path: response.body.data?.bindings.find(binding => binding.slot === "acquisition.source")?.parameters.data_file_path };
@@ -209,9 +208,10 @@ try {
     current => current.connected === true && current.streaming === false);
   assert.equal((await api("/engine/status")).body.data.processor_alive, false);
   assert.deepEqual((await api("/config/plugin-profiles")).body.data, []);
+  await page.getByRole("button", { name: "Close configuration", exact: true }).click();
 
   stage = "current Processing configuration";
-  await page.getByRole("button", { name: "Signal Processing", exact: true }).click();
+  await page.getByRole("button", { name: "Signal processing · Configure", exact: true }).click();
   await page.getByRole("heading", { name: "Decoder", exact: true }).waitFor();
   const decoder = (await api("/config/plugin-catalog/decoder")).body.data
     .find(item => item.selection.package_id === "OmniBCI.classic40_cca" && item.selection.contribution_id === "default");
@@ -219,14 +219,13 @@ try {
   await page.getByRole("combobox", { name: /^Plugin and version/ }).selectOption(JSON.stringify([
     decoder.selection.package_id, decoder.selection.contribution_id, decoder.selection.version,
   ]));
-  await page.getByRole("button", { name: "Epoching", exact: true }).click();
+  await page.getByRole("tab", { name: "Epoch boundary detector", exact: true }).click();
   await page.getByRole("heading", { name: "Epoch boundary detector", exact: true }).waitFor();
   await page.getByRole("combobox", { name: /^Plugin and version/ }).locator("option:checked").filter({ hasText: "Default Epoch Detector" }).waitFor({ state: "attached" });
+  await page.getByRole("button", { name: "Close configuration", exact: true }).click();
 
   stage = "real file replay";
-  await page.getByRole("button", { name: "Run", exact: true }).click();
-  await page.locator("#run-step-processing").click();
-  await page.getByRole("button", { name: "Start processing", exact: true }).click();
+  await page.locator("#pipeline-node-processing").getByRole("button", { name: "Start processing", exact: true }).click();
   await pollUntil("Independent Processing startup", async () => (await api("/engine/status")).body.data,
     current => current.processor_alive === true);
   await pollUntil("Processing startup operation completed", async () => (await api("/config/runtime")).body.data,
@@ -238,8 +237,7 @@ try {
   assert.equal((await api("/actuation/status")).body.data.process_alive, false);
   assert.equal((await api("/acquisition/status")).body.data.streaming, false);
   assert.deepEqual((await api("/config/plugin-profiles")).body.data, []);
-  await page.locator("#run-step-acquisition").click();
-  await page.getByRole("button", { name: "Start reading", exact: true }).click();
+  await page.locator("#pipeline-node-acquisition").getByRole("button", { name: "Start reading", exact: true }).click();
   const recorded = await pollUntil("First decoded file trial", async () => {
     const response = await api("/results");
     return { status: response.status, trials: response.body.data?.trials };
@@ -247,21 +245,20 @@ try {
   assert.ok(recorded.trials.length > 0);
   const [stopReadResponse] = await Promise.all([
     page.waitForResponse(response => response.url().endsWith("/api/v1/acquisition/stream/stop") && response.request().method() === "POST", { timeout: 60_000 }),
-    page.getByRole("button", { name: "Stop reading", exact: true }).click(),
+    page.locator("#pipeline-node-acquisition").getByRole("button", { name: "Stop reading", exact: true }).click(),
   ]);
   assert.equal(stopReadResponse.status(), 200);
   await pollUntil("Stopped reading", async () => (await api("/acquisition/status")).body.data,
     current => current.connected === true && current.streaming === false);
   assert.equal((await api("/engine/status")).body.data.processor_alive, true);
-  await page.locator("#run-step-processing").click();
   const [stopProcessingResponse] = await Promise.all([
     page.waitForResponse(response => response.url().endsWith("/api/v1/processing/stop") && response.request().method() === "POST", { timeout: 60_000 }),
-    page.getByRole("button", { name: "Stop processing", exact: true }).click(),
+    page.locator("#pipeline-node-processing").getByRole("button", { name: "Stop processing", exact: true }).click(),
   ]);
   assert.equal(stopProcessingResponse.status(), 200);
   await pollUntil("Independent Processing stop", async () => (await api("/engine/status")).body.data,
     current => current.processor_alive === false && current.acquisition_alive === true && current.running === true);
-  await page.getByRole("button", { name: "Results", exact: true }).click();
+  await page.locator(".activity-bar").getByRole("button", { name: "Results", exact: true }).click();
   await page.getByRole("heading", { name: "Trial results", exact: true }).waitFor();
   await page.getByRole("table", { name: "Trial results", exact: true }).waitFor();
   await page.screenshot({ path: path.join(output, "replay-results.png") });
@@ -292,10 +289,12 @@ try {
   assert.equal(await page.getByLabel("Access token", { exact: true }).inputValue(), "");
   await page.getByLabel("Access token", { exact: true }).fill(remote.token);
   await page.getByRole("button", { name: "Connect", exact: true }).click();
-  await page.getByRole("button", { name: "Setup", exact: true }).click();
+  await page.locator(".activity-bar").getByRole("button", { name: "Session", exact: true }).click();
+  await page.getByRole("button", { name: "Acquisition · Configure", exact: true }).click();
   await page.getByRole("heading", { name: "Acquisition source" }).waitFor();
   assert.equal(await page.getByLabel("Recording path", { exact: true }).inputValue(), "");
   assert.equal(await page.getByRole("button", { name: "Browse…", exact: true }).count(), 1);
+  await page.getByRole("button", { name: "Close configuration", exact: true }).click();
   const remoteConnection = await page.evaluate(() => window.omnibciDesktop.getConnection());
   assert.equal(remoteConnection.kind, "existing");
   assert.notEqual(remoteConnection.id, local.id);
@@ -308,9 +307,9 @@ try {
   // Use the real Web transport/proxy in a separate Chromium client without a
   // desktop preload. Its lifetime must not depend on the desktop under test.
   process.env.VITE_SERVER = ready.url;
-  const frontend = path.resolve(root, "../frontend");
-  const { createServer } = createRequire(path.join(frontend, "package.json"))("vite");
-  webServer = await createServer({ root: frontend, configFile: path.join(frontend, "vite.config.ts"),
+  const webRoot = path.resolve(root, "../web");
+  const { createServer } = createRequire(path.join(webRoot, "package.json"))("vite");
+  webServer = await createServer({ root: webRoot, configFile: path.join(webRoot, "vite.config.ts"),
     server: { host: "127.0.0.1", strictPort: false }, logLevel: "error" });
   await webServer.listen();
   const webUrl = `http://127.0.0.1:${webServer.httpServer.address().port}`;
@@ -346,7 +345,7 @@ app.on("window-all-closed", () => app.quit());
   assert.equal((await browserApi("/server/info")).status, 401);
   await browser.getByLabel("Access token", { exact: true }).fill(remote.token);
   await browser.getByRole("button", { name: "Connect", exact: true }).click();
-  await browser.getByRole("heading", { name: "Acquisition source", exact: true }).waitFor();
+  await browser.getByRole("heading", { name: "Experiment pipeline", exact: true }).waitFor();
   assert.equal((await browserApi("/server/info")).body.data.instance_id, ready.instance_id);
   const cookie = (await browser.context().cookies()).find(value => value.name === "omnibci_session");
   assert.equal(cookie?.httpOnly, true);
@@ -355,6 +354,8 @@ app.on("window-all-closed", () => app.quit());
   await browser.waitForFunction(() => document.querySelector(".connection-open"));
 
   stage = "browser session recovery preserves drafts";
+  await browser.getByRole("button", { name: "Acquisition · Configure", exact: true }).click();
+  await browser.getByRole("heading", { name: "Acquisition source", exact: true }).waitFor();
   await browser.getByLabel("Recording path", { exact: true }).fill("unsaved-recording.cnt");
   await browser.context().clearCookies();
   await browser.getByRole("heading", { name: "Connect your workspace", exact: true }).waitFor();
@@ -363,8 +364,8 @@ app.on("window-all-closed", () => app.quit());
   await browser.getByRole("heading", { name: "Acquisition source", exact: true }).waitFor();
   assert.equal(await browser.getByLabel("Recording path", { exact: true }).inputValue(), "unsaved-recording.cnt");
   await browser.getByLabel("Recording path", { exact: true }).fill("");
-  await browser.getByRole("button", { name: "Run", exact: true }).click();
-  await browser.getByRole("button", { name: "Start engine", exact: true }).click();
+  await browser.getByRole("button", { name: "Close configuration", exact: true }).click();
+  await browser.locator(".engine-box-head").getByRole("button", { name: "Start engine", exact: true }).click();
   await pollUntil("Shared Engine startup", async () => (await api("/engine/status")).body.data,
     current => current.running === true && current.acquisition_alive === false && current.processor_alive === false);
 

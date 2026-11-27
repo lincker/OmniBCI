@@ -2,10 +2,10 @@ name: desktop
 
 on:
   pull_request:
-    paths: ["desktop/**", "frontend/**", "omnibci/**", "pyproject.toml", ".github/workflows/desktop.yml"]
+    paths: ["desktop/**", "web/**", "package.json", "package-lock.json", "tsconfig.base.json", "omnibci/**", "pyproject.toml", ".github/workflows/desktop.yml"]
   push:
     branches: [main, dev, feat-ui]
-    paths: ["desktop/**", "frontend/**", "omnibci/**", "pyproject.toml", ".github/workflows/desktop.yml"]
+    paths: ["desktop/**", "web/**", "package.json", "package-lock.json", "tsconfig.base.json", "omnibci/**", "pyproject.toml", ".github/workflows/desktop.yml"]
   workflow_dispatch:
     inputs:
       installers:
@@ -44,16 +44,13 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: |
-            desktop/package-lock.json
-            frontend/package-lock.json
+          cache-dependency-path: package-lock.json
       - run: |
-          npm ci --prefix frontend
-          npm ci --prefix desktop
-          npm --prefix frontend test
-          npm --prefix frontend run build
-          npm --prefix desktop run typecheck
-          npm --prefix desktop test
+          npm ci
+          npm --workspace web test
+          npm --workspace web run build
+          npm --workspace desktop run typecheck
+          npm --workspace desktop test
           python -B desktop/runtime/test_packaging.py
 
   package:
@@ -85,9 +82,7 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: |
-            desktop/package-lock.json
-            frontend/package-lock.json
+          cache-dependency-path: package-lock.json
 
       - name: Install native build and display dependencies on Linux
         if: runner.os == 'Linux'
@@ -105,16 +100,15 @@ jobs:
 
       - name: Install JavaScript build dependencies
         run: |
-          npm ci --prefix frontend
-          npm ci --prefix desktop
+          npm ci
           mkdir -p desktop/artifacts
 
       - name: Check renderer and desktop contracts
         run: |
-          npm --prefix frontend test
-          npm --prefix frontend run build
-          npm --prefix desktop run typecheck
-          npm --prefix desktop test
+          npm --workspace web test
+          npm --workspace web run build
+          npm --workspace desktop run typecheck
+          npm --workspace desktop test
           python -B desktop/runtime/test_packaging.py
 
       - name: Stage the locked standalone Python runtime
