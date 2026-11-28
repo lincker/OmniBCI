@@ -63,10 +63,16 @@
 }
 
 dialog.ui-drawer {
-  margin: 0 0 0 auto;
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: auto;
+  z-index: 35;
+  margin: 0;
   padding: 0;
   border: 0;
-  width: min(560px, 92vw);
+  width: min(460px, 46vw);
   max-width: none;
   height: 100dvh;
   max-height: none;
@@ -74,8 +80,10 @@ dialog.ui-drawer {
   color: var(--text);
   overflow: visible;
 }
-dialog.ui-drawer::backdrop {
-  background: light-dark(rgba(15, 23, 42, 0.18), rgba(0, 0, 0, 0.45));
+@media (max-width: 760px) {
+  dialog.ui-drawer {
+    width: min(460px, 92vw);
+  }
 }
 .ui-drawer-panel {
   width: 100%;
@@ -176,9 +184,6 @@ dialog.ui-drawer::backdrop {
   padding: 2px 10px;
   font-size: 12px;
   white-space: nowrap;
-}
-@media (max-width: 900px) {
-  .title-bar .workspace-title { display: none; }
 }
 .preflight-checklist {
   list-style: none;

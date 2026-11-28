@@ -48,25 +48,6 @@ export function Popover({
   );
 }
 
-const FOCUSABLE_SELECTOR = [
-  "a[href]",
-  "button:not(:disabled)",
-  "input:not(:disabled):not([type='hidden'])",
-  "select:not(:disabled)",
-  "textarea:not(:disabled)",
-  "summary",
-  "[tabindex]:not([tabindex='-1'])",
-].join(",");
-
-function dialogFocusables(dialog: HTMLElement): HTMLElement[] {
-  return Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) =>
-      el.closest("dialog") === dialog &&
-      !el.closest("[hidden], details:not([open]) > :not(summary)") &&
-      (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0),
-  );
-}
-
 export function Drawer({
   open,
   title,
@@ -90,6 +71,8 @@ export function Drawer({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const returnSelectorRef = useRef(returnFocusSelector);
   returnSelectorRef.current = returnFocusSelector;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
@@ -97,10 +80,30 @@ export function Drawer({
     if (!dialog) return;
     const active = typeof document === "undefined" ? null : (document.activeElement as HTMLElement | null);
     previousFocusRef.current = active && active !== document.body && !dialog.contains(active) ? active : null;
-    if (!dialog.open) dialog.showModal?.();
+    if (!dialog.open) dialog.show?.();
     closeRef.current?.focus();
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (typeof document !== "undefined" && document.querySelector?.("dialog:modal")) return;
+      event.preventDefault();
+      onCloseRef.current();
+    };
+    if (typeof document !== "undefined" && document.addEventListener) {
+      document.addEventListener("keydown", onKeyDown);
+    }
+
     return () => {
+      if (typeof document !== "undefined" && document.removeEventListener) {
+        document.removeEventListener("keydown", onKeyDown);
+      }
+      const focusInsideOrBody =
+        typeof document === "undefined" ||
+        !document.activeElement ||
+        document.activeElement === document.body ||
+        dialog.contains(document.activeElement);
       if (dialog.open) dialog.close?.();
+      if (!focusInsideOrBody) return;
       const target = previousFocusRef.current?.isConnected
         ? previousFocusRef.current
         : returnSelectorRef.current && typeof document !== "undefined"
@@ -120,31 +123,6 @@ export function Drawer({
         if (event.target !== event.currentTarget) return;
         event.preventDefault();
         onClose();
-      }}
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-      onKeyDown={(event) => {
-        if (event.key !== "Tab") return;
-        const dialog = dialogRef.current;
-        if (!dialog || (event.target as HTMLElement | null)?.closest?.("dialog") !== dialog) return;
-        const items = dialogFocusables(dialog);
-        if (items.length === 0) {
-          event.preventDefault();
-          return;
-        }
-        const first = items[0];
-        const last = items[items.length - 1];
-        const active = typeof document === "undefined" ? null : (document.activeElement as HTMLElement | null);
-        if (event.shiftKey) {
-          if (!active || active === first || !dialog.contains(active)) {
-            event.preventDefault();
-            last.focus();
-          }
-        } else if (active === last || !dialog.contains(active)) {
-          event.preventDefault();
-          first.focus();
-        }
       }}
     >
       <div className="ui-drawer-panel">

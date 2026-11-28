@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, ApiError, errorMessage, type DataSourceMetadata } from "../api/client";
+import { api, ApiError, errorMessage, type AcquisitionStatus, type DataSourceMetadata } from "../api/client";
 import { useI18n, type Translate } from "../i18n";
 import { usePoll } from "./usePoll";
 import type { RuntimeConfiguration } from "./useRuntimeConfiguration";
@@ -22,8 +22,15 @@ function acquisitionError(cause: unknown, t: Translate): string | null {
   return `[${cause.code}] ${message}`;
 }
 
-/** One connection state, source metadata cache, and command lock shared by Setup and Run. */
-export function useAcquisition(runtime: RuntimeConfiguration, refreshEngine: () => Promise<void>, current: CurrentConfigurationController) {
+export type AcquisitionActionResult<T = unknown> = {
+  ok: boolean;
+  error: string | null;
+  value?: T;
+  status?: AcquisitionStatus | null;
+};
+
+/** One connection state, source metadata cache, and command lock shared across Session and ConfigDrawer. */
+export function useAcquisition(runtime: RuntimeConfiguration, refreshEngine: () => Promise<unknown>, current: CurrentConfigurationController) {
   const { t } = useI18n();
   const status = usePoll(api.acquisitionStatus);
   const [operations, setOperations] = useState<Partial<Record<Operation, boolean>>>({});
@@ -42,8 +49,9 @@ export function useAcquisition(runtime: RuntimeConfiguration, refreshEngine: () 
     if (!activeConnectionId) hydratedConnection.current = null;
   }
 
-  const refresh = useCallback(async () => {
-    await Promise.all([status.refresh(), refreshEngine(), runtime.refresh()]);
+  const refresh = useCallback(async (): Promise<AcquisitionStatus | null> => {
+    const [latest] = await Promise.all([status.refresh(), refreshEngine(), runtime.refresh()]);
+    return latest;
   }, [status.refresh, refreshEngine, runtime.refresh]);
 
   useEffect(() => {
@@ -61,17 +69,24 @@ export function useAcquisition(runtime: RuntimeConfiguration, refreshEngine: () 
     });
   }, [activeConnectionId, status.data?.metadata_available]);
 
-  const run = async (name: Operation, action: () => Promise<unknown>) => {
-    if (pending.current[name] || name !== "stopRead" && Object.values(pending.current).some(Boolean)) return;
+  const run = async <R,>(name: Operation, action: () => Promise<R>): Promise<AcquisitionActionResult<R>> => {
+    if (pending.current[name] || name !== "stopRead" && Object.values(pending.current).some(Boolean)) {
+      return { ok: false, error: null };
+    }
     pending.current = { ...pending.current, [name]: true }; setOperations(pending.current);
     setErrors((current) => ({ ...current, [name]: undefined }));
-    try { await action(); }
-    catch (cause) {
+    let outcome: AcquisitionActionResult<R> = { ok: false, error: null };
+    try {
+      const value = await action();
+      outcome = { ok: true, error: null, value };
+    } catch (cause) {
       setErrors((current) => ({ ...current, [name]: cause }));
+      outcome = { ok: false, error: acquisitionError(cause, t) ?? errorMessage(cause) };
     } finally {
-      try { await refresh(); }
+      try { outcome.status = await refresh(); }
       finally { pending.current = { ...pending.current, [name]: false }; setOperations(pending.current); }
     }
+    return outcome;
   };
 
   const inspect = async () => {
@@ -108,7 +123,8 @@ export function useAcquisition(runtime: RuntimeConfiguration, refreshEngine: () 
       run: (configuration: ModuleConfigurationRequest) => run("connect", async () => {
         const result = await runtime.execute("acquisition", configuration, api.acqConnect,
           (operation) => current.acknowledge("acquisition", configuration, operation.target_revisions.acquisition));
-        if (result.status !== "succeeded") throw new Error(result.error ?? "Acquisition connection failed.");
+        if (result.status !== "succeeded") throw new Error(result.error ?? t("session.error.connectFailed"));
+        return result.target_revisions.acquisition ?? null;
       }) },
     disconnect: { pending: !!operations.disconnect, error: acquisitionError(errors.disconnect, t),
       run: () => run("disconnect", async () => {

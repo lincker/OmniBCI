@@ -123,6 +123,17 @@ export function useDrawerCatalog(
       } else if (slot.kind !== "trigger") {
         currentRef.current.set(slot.slot, editorFromProfile(undefined, defs, undefined, profs));
       }
+      if (module === "processing" && slot.slot !== "processing.epoch_detector" && !currentRef.current.get("processing.epoch_detector")?.selection) {
+        try {
+          const [edDefs, edProfs] = await Promise.all([api.catalog("epoch_detector"), api.profiles("epoch_detector")]);
+          if (gen === loadGen.current && !currentRef.current.get("processing.epoch_detector")?.selection) {
+            const fallback = editorFromProfile(undefined, edDefs, undefined, edProfs);
+            if (fallback.selection) currentRef.current.set("processing.epoch_detector", fallback);
+          }
+        } catch {
+          // Keep decoder editing usable even if epoch detector catalog lookup fails.
+        }
+      }
       setError("");
     } catch (cause) {
       if (gen === loadGen.current) setError(errorMessage(cause));

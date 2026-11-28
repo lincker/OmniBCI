@@ -15,6 +15,7 @@ export function DrawerAdvancedSettings({
   current,
   runtime,
   validationError,
+  embedded = false,
   onProfileRestored,
 }: {
   module: ConfigurationModule;
@@ -23,6 +24,7 @@ export function DrawerAdvancedSettings({
   current: CurrentConfigurationController;
   runtime: RuntimeConfiguration;
   validationError?: string | null;
+  embedded?: boolean;
   onProfileRestored: (restored: PluginProfile) => void;
 }) {
   const { t } = useI18n();
@@ -31,8 +33,8 @@ export function DrawerAdvancedSettings({
   const settingAlert =
     validationError && !validationError.startsWith("Configure the decoder input") ? validationError : null;
 
-  return (
-    <Disclosure title={t("drawer.advanced")} className="drawer-section">
+  const content = (
+    <>
       {settingAlert && <p className="inline-message error" role="alert">{settingAlert}</p>}
 
       {module === "processing" && (
@@ -141,6 +143,13 @@ export function DrawerAdvancedSettings({
         runtime={runtime}
         onProfileRestored={onProfileRestored}
       />
+    </>
+  );
+
+  if (embedded) return content;
+  return (
+    <Disclosure title={t("drawer.advanced")} className="drawer-section">
+      {content}
     </Disclosure>
   );
 }

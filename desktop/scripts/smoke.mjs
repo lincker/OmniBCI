@@ -149,7 +149,7 @@ try {
   await page.getByRole("combobox", { name: /^Plugin and version/ }).selectOption(JSON.stringify([
     paradigm.selection.package_id, paradigm.selection.contribution_id, paradigm.selection.version,
   ]));
-  await page.locator(".ui-drawer summary", { hasText: "Advanced & host settings" }).click();
+  await page.locator(".ui-drawer summary", { hasText: "Plugin & standalone controls" }).click();
   await page.getByRole("combobox", { name: /^Renderer/ }).selectOption("pyopengl");
   await page.getByLabel("Listen port", { exact: true }).fill(String(rendererPort));
   const [launchResponse] = await Promise.all([
@@ -199,6 +199,7 @@ try {
   await page.waitForFunction(({ id, value }) => document.getElementById(id)?.value === value,
     { id: await recordingInput.getAttribute("id"), value: recording });
   assert.equal((await api("/config/modules/acquisition")).body.data.revision, null);
+  await page.locator(".ui-drawer summary", { hasText: "Plugin & standalone controls" }).click();
   await page.locator(".ui-drawer").getByRole("button", { name: "Connect", exact: true }).click();
   await pollUntil("Current recording configuration", async () => {
     const response = await api("/config/modules/acquisition");

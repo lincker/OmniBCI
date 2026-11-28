@@ -1,14 +1,79 @@
-/** Pure module runtime derivation (zero React dependencies). */
+/** Pure module runtime derivation (zero React or hooks dependencies). */
 import type { AcquisitionStatus, ActuationStatus, EngineStatus, StimulationStatus } from "../api/client";
-import type { ConfigurationModule, ModuleActivation } from "../api/plugin-config";
+import type { ConfigurationModule, ModuleActivation, PluginProfile, PluginSelection } from "../api/plugin-config";
 import type { ModuleConfigurationRequest, RuntimeStatus } from "../api/runtime-config";
+import type { ProcessingInput } from "../api/signal-config";
 import type { Translate, TranslationKey } from "../i18n";
 import { schemaErrors, type ConfigurationSchema } from "./schema-validation";
 import { processingInputErrors } from "./processing-input";
-import type { CurrentPluginConfiguration } from "../hooks/useCurrentConfiguration";
+
+export type CurrentPluginConfiguration = {
+  sourceOrigin?: "new" | "current" | "profile";
+  profile: PluginProfile | null;
+  selection: PluginSelection | null;
+  configurationVersion?: number;
+  schema?: ConfigurationSchema | null;
+  available?: boolean;
+  requiresProcessingInputReview?: boolean;
+  plugin: string;
+  name: string;
+  parameters: Record<string, unknown>;
+  processingInput: ProcessingInput | null;
+};
+
+export const emptyCurrentConfiguration: CurrentPluginConfiguration = {
+  profile: null,
+  selection: null,
+  plugin: "",
+  name: "",
+  parameters: {},
+  processingInput: null,
+};
 
 export function isIndependentModule(module: string): module is "stimulation" | "actuation" {
   return module === "stimulation" || module === "actuation";
+}
+
+export interface ModuleActivity {
+  /** Module is active and connected (fully running). */
+  active: boolean;
+  /** Module has already been launched/started (skip starting again; show Stop session). */
+  started: boolean;
+  /** Underlying peer or acquisition source is connected. */
+  connected: boolean;
+  /** Module holds live, connected, or prepared resources that Stop should tear down. */
+  stoppable: boolean;
+}
+
+/** Single source of truth for module activity across TopBar, SessionRunner, and node cards. */
+export function moduleActivity(
+  name: ConfigurationModule,
+  status: {
+    engine?: EngineStatus | null;
+    acquisition?: AcquisitionStatus | null;
+    stimulation?: StimulationStatus | null;
+    actuation?: ActuationStatus | null;
+    runtimeStatus?: RuntimeStatus | null;
+  },
+): ModuleActivity {
+  const running = !!status.engine?.running;
+  if (name === "acquisition") {
+    const connected = !!status.acquisition?.connected;
+    const active = running && connected;
+    const stoppable = Boolean(running || status.engine?.acquisition_alive || connected || status.acquisition?.streaming);
+    return { active, started: active, connected, stoppable };
+  }
+  if (name === "processing") {
+    const active = running && !!status.engine?.processor_alive;
+    return { active, started: active, connected: active, stoppable: active };
+  }
+  const output = name === "stimulation" ? status.stimulation : status.actuation;
+  const outputState = name === "stimulation" ? status.runtimeStatus?.stimulation_state : status.runtimeStatus?.actuation_state;
+  const connected = !!output?.connected;
+  const active = Boolean(output?.active && connected);
+  const started = Boolean(output?.active && (output.process_alive || connected));
+  const stoppable = Boolean(output?.active || output?.process_alive || connected || outputState === "prepared");
+  return { active, started, connected, stoppable };
 }
 
 export function recordingPathMissing(
@@ -97,12 +162,88 @@ export function validateModuleEntries(
   return null;
 }
 
+interface RoleActionContext {
+  input: ModuleDerivationInput;
+  activity: ModuleActivity;
+  running: boolean;
+  external: boolean;
+  acceptedExternal: boolean;
+  recover: boolean;
+  has: (slot: string) => boolean;
+  engineReason: string | null;
+  availabilityReason: string | null;
+  baseStartReason: string | null;
+  validation: () => string | null;
+  sourceReason: string | null;
+}
+
+interface RoleActionLabels {
+  startLabel: TranslationKey;
+  stopLabel: TranslationKey;
+  startReason: string | null;
+  stopReason: string | null;
+  readReason: string | null;
+  stopReadReason: string | null;
+}
+
+function deriveAcquisitionActions(ctx: RoleActionContext): RoleActionLabels {
+  const { input, activity, running, availabilityReason, baseStartReason, sourceReason } = ctx;
+  const { acquisition, runtimeStatus, operationReason, enginePending, pendingModule, matchesApplied, changed, stopReadActionPending, t } = input;
+  const startReason = baseStartReason ?? (activity.connected ? t("run.reason.alreadyConnected") : sourceReason);
+  const stopReason = runtimeStatus?.recovery?.acquisition
+    ? enginePending || pendingModule ? t("feedback.busy") : availabilityReason
+    : operationReason(false) ?? availabilityReason ?? (!activity.connected ? t("run.reason.notConnected")
+      : acquisition.data?.streaming ? t("run.reason.stopReading") : null);
+  const readReason =
+    operationReason(false) ?? availabilityReason ??
+    (!running ? t("run.reason.startEngine") : !activity.connected ? t("run.reason.notConnected") : sourceReason) ??
+    (!matchesApplied ? t("run.reason.selectionNotApplied")
+      : acquisition.data?.streaming ? t("run.reason.alreadyReading")
+        : changed ? t("run.reason.reconnectCurrentSource") : null);
+  const stopReadReason = stopReadActionPending || acquisition.stopReadPending ? t("feedback.busy") : availabilityReason ??
+    (!acquisition.data?.streaming && !acquisition.readPending && !input.readActionPending ? t("run.reason.notReading") : null);
+  return { startLabel: "run.connect", stopLabel: "run.disconnect", startReason, stopReason, readReason, stopReadReason };
+}
+
+function deriveProcessingActions(ctx: RoleActionContext): RoleActionLabels {
+  const { input, activity, has, engineReason, baseStartReason, validation } = ctx;
+  const { engine, runtimeStatus, currentReason, startPending, stopPending, t } = input;
+  const startReason = baseStartReason ?? currentReason ??
+    (activity.active ? t("run.reason.processingActive")
+      : !has("decoder") ? t("run.reason.selectDecoder")
+        : !has("epoch_detector") ? t("run.reason.missingDetector") : validation());
+  const stopReason = stopPending ? t("feedback.busy") : engineReason ??
+    (!engine.data?.processor_alive && !startPending && !runtimeStatus?.recovery?.processing
+      ? t("run.reason.processingStopped") : null);
+  return { startLabel: "run.startProcessing", stopLabel: "run.stopProcessing", startReason, stopReason, readReason: null, stopReadReason: null };
+}
+
+function deriveIndependentOutputActions(ctx: RoleActionContext): RoleActionLabels {
+  const { input, activity, external, acceptedExternal, recover, has, availabilityReason, baseStartReason, validation } = ctx;
+  const { name, runtimeStatus, currentReason, changed, startPending, stopPending, noticeKey, t } = input;
+  const isStim = name === "stimulation";
+  const useExternal = recover ? acceptedExternal : external;
+  const startLabel: TranslationKey = isStim
+    ? useExternal ? (activity.connected ? "run.enableStimulation" : "run.prepareExternalStimulation") : "run.launchStimulation"
+    : useExternal && !activity.connected ? "run.prepareExternalActuation" : "run.startActuation";
+  const stopLabel: TranslationKey = isStim ? "run.stopStimulation" : "run.stopActuation";
+  const startReason = baseStartReason ?? (recover ? null : currentReason ?? validation() ??
+    (changed && activity.connected && (acceptedExternal || external) ? t("run.reason.disconnectExternal")
+      : isStim
+        ? (!has("paradigm") ? t("run.reason.selectParadigm") : activity.started ? t("run.reason.stimulationActive") : null)
+        : (activity.started ? t("run.reason.actuationActive") : !has("effector") ? t("run.reason.selectEffector") : null)));
+  const recoveryFlag = isStim ? runtimeStatus?.recovery?.stimulation : runtimeStatus?.recovery?.actuation;
+  const stopReason = stopPending ? t("feedback.busy") : availabilityReason ??
+    (!(activity.stoppable || startPending || noticeKey || recoveryFlag)
+      ? t(isStim ? "run.reason.stimulationStopped" : "run.reason.actuationStopped") : null);
+  return { startLabel, stopLabel, startReason, stopReason, readReason: null, stopReadReason: null };
+}
+
 export function deriveModuleState(input: ModuleDerivationInput): DerivedModuleLabels {
   const {
     name, engine, acquisition, stimulation, actuation, runtimeStatus, runtimeError, runtimeState,
     accepted, bindings, entries, settings, changed, readyForModule, matchesApplied, matchesAccepted,
-    currentReason, moduleValidationError, operationReason, pendingModule, enginePending,
-    startPending, stopPending, readActionPending, stopReadActionPending, noticeKey, t,
+    currentReason, moduleValidationError, operationReason, pendingModule, noticeKey, t,
   } = input;
 
   const running = !!engine.data?.running;
@@ -111,17 +252,14 @@ export function deriveModuleState(input: ModuleDerivationInput): DerivedModuleLa
   const external = settings[name]?.[`${name.toUpperCase()}.auto_spawn`] === false;
   const acceptedExternal = matchesAccepted && accepted?.settings[`${name.toUpperCase()}.auto_spawn`] === false;
 
-  const connected =
-    name === "acquisition" ? !!acquisition.data?.connected
-      : name === "stimulation" ? !!stimulation.data?.connected
-        : !!actuation.data?.connected;
-
-  const active =
-    (isIndependentModule(name) || running) &&
-    (name === "acquisition" ? connected
-      : name === "processing" ? !!engine.data?.processor_alive
-        : name === "stimulation" ? !!stimulation.data?.active && connected
-          : !!actuation.data?.active && connected);
+  const activity = moduleActivity(name, {
+    engine: engine.data,
+    acquisition: acquisition.data,
+    stimulation: stimulation.data,
+    actuation: actuation.data,
+    runtimeStatus,
+  });
+  const { connected, active } = activity;
 
   const engineLinked =
     name === "stimulation" ? !!stimulation.data?.engine_linked
@@ -163,59 +301,26 @@ export function deriveModuleState(input: ModuleDerivationInput): DerivedModuleLa
     (!has("source") ? t("run.reason.selectSource")
       : recordingPathMissing(source) ? t("run.missingRecording") : validation());
 
-  let startReason = operationReason(recover) ?? availabilityReason;
-  let stopReason: string | null = null;
-  let startLabel: TranslationKey;
-  let stopLabel: TranslationKey;
-
-  if (name === "acquisition") {
-    startLabel = "run.connect";
-    stopLabel = "run.disconnect";
-    startReason ??= connected ? t("run.reason.alreadyConnected") : sourceReason;
-    stopReason = runtimeStatus?.recovery?.acquisition
-      ? enginePending || pendingModule ? t("feedback.busy") : availabilityReason
-      : operationReason(false) ?? availabilityReason ?? (!connected ? t("run.reason.notConnected")
-        : acquisition.data?.streaming ? t("run.reason.stopReading") : null);
-  } else if (name === "processing") {
-    startLabel = "run.startProcessing";
-    stopLabel = "run.stopProcessing";
-    startReason ??=
-      currentReason ??
-      (active ? t("run.reason.processingActive")
-        : !has("decoder") ? t("run.reason.selectDecoder")
-          : !has("epoch_detector") ? t("run.reason.missingDetector") : validation());
-    stopReason = stopPending ? t("feedback.busy") : engineReason ??
-      (!engine.data?.processor_alive && !startPending && !runtimeStatus?.recovery?.processing
-        ? t("run.reason.processingStopped") : null);
-  } else if (name === "stimulation") {
-    startLabel = (recover ? acceptedExternal : external)
-      ? connected ? "run.enableStimulation" : "run.prepareExternalStimulation"
-      : "run.launchStimulation";
-    stopLabel = "run.stopStimulation";
-    startReason ??= recover ? null : currentReason ?? validation() ??
-      (changed && connected && (acceptedExternal || external) ? t("run.reason.disconnectExternal")
-        : !has("paradigm") ? t("run.reason.selectParadigm")
-          : stimulation.data?.active && (stimulation.data.process_alive || connected)
-            ? t("run.reason.stimulationActive") : null);
-    stopReason = stopPending ? t("feedback.busy") : availabilityReason ??
-      (!(stimulation.data?.process_alive || stimulation.data?.active || connected || startPending ||
-        runtimeStatus?.stimulation_state === "prepared" || noticeKey || runtimeStatus?.recovery?.stimulation)
-        ? t("run.reason.stimulationStopped") : null);
-  } else {
-    startLabel = (recover ? acceptedExternal : external) && !connected
-      ? "run.prepareExternalActuation"
-      : "run.startActuation";
-    stopLabel = "run.stopActuation";
-    startReason ??= recover ? null : currentReason ?? validation() ??
-      (changed && connected && (acceptedExternal || external) ? t("run.reason.disconnectExternal")
-        : actuation.data?.active && (actuation.data.process_alive || connected)
-          ? t("run.reason.actuationActive")
-          : !has("effector") ? t("run.reason.selectEffector") : null);
-    stopReason = stopPending ? t("feedback.busy") : availabilityReason ??
-      (!(actuation.data?.process_alive || actuation.data?.active || connected || startPending ||
-        runtimeStatus?.actuation_state === "prepared" || noticeKey || runtimeStatus?.recovery?.actuation)
-        ? t("run.reason.actuationStopped") : null);
-  }
+  const roleCtx: RoleActionContext = {
+    input,
+    activity,
+    running,
+    external,
+    acceptedExternal,
+    recover,
+    has,
+    engineReason,
+    availabilityReason,
+    baseStartReason: operationReason(recover) ?? availabilityReason,
+    validation,
+    sourceReason,
+  };
+  const actions =
+    name === "acquisition"
+      ? deriveAcquisitionActions(roleCtx)
+      : name === "processing"
+        ? deriveProcessingActions(roleCtx)
+        : deriveIndependentOutputActions(roleCtx);
 
   const status = !confirmed ? t("runtime.statusUnknown")
     : active ? t(name === "acquisition" ? "run.sourceConnected" : "run.running")
@@ -234,17 +339,6 @@ export function deriveModuleState(input: ModuleDerivationInput): DerivedModuleLa
         : t("runtime.currentInUse")
       : t("runtime.nextStart");
 
-  const readReason = name === "acquisition"
-    ? operationReason(false) ?? availabilityReason ??
-      (!running ? t("run.reason.startEngine") : !connected ? t("run.reason.notConnected") : sourceReason) ??
-      (!matchesApplied ? t("run.reason.selectionNotApplied")
-        : acquisition.data?.streaming ? t("run.reason.alreadyReading")
-          : changed ? t("run.reason.reconnectCurrentSource") : null)
-    : null;
-
-  const stopReadReason = stopReadActionPending || acquisition.stopReadPending ? t("feedback.busy") : availabilityReason ??
-    (!acquisition.data?.streaming && !acquisition.readPending && !readActionPending ? t("run.reason.notReading") : null);
-
   return {
     status,
     parameters,
@@ -254,12 +348,7 @@ export function deriveModuleState(input: ModuleDerivationInput): DerivedModuleLa
     engineLinked,
     waitingForEngine,
     restartNeeded,
-    startLabel,
-    stopLabel,
-    startReason,
-    stopReason,
-    readReason,
-    stopReadReason,
+    ...actions,
     notice: !changed && (isIndependentModule(name) || running) && noticeKey ? t(noticeKey) : null,
     reading: running && !!acquisition.data?.streaming,
     readingLabel: t(running && acquisition.data?.streaming ? "run.reading" : "run.notReading"),

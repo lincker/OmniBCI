@@ -1,9 +1,9 @@
 /** Session pipeline board: Engine group (Acquisition -> Processing) + independent outputs. */
 import { useConsole } from "../../app/ConsoleProvider";
 import type { ConfigurationModule } from "../../api/plugin-config";
+import { isIndependentModule } from "../../domain/module-state";
 import { PIPELINE_STEPS, derivePipelineOverview } from "../../domain/pipeline";
 import { currentBindings } from "../../hooks/useCurrentConfiguration";
-import { isIndependentOutput } from "../../hooks/useRuntimeConfiguration";
 import { useI18n } from "../../i18n";
 import { StatusRing } from "../../shared/ui";
 import { WorkbenchIcon as Icon } from "../../WorkbenchIcon";
@@ -30,7 +30,7 @@ export function PipelineBoard({
     ? t("feedback.busy")
     : !engineAvailable
       ? t("run.reason.engineUnavailable")
-      : !engineRunning && !runtimeControls.busy && !runtime.inProgress && !Object.keys(recovery).some((m) => !isIndependentOutput(m))
+      : !engineRunning && !runtimeControls.busy && !runtime.inProgress && !Object.keys(recovery).some((m) => !isIndependentModule(m))
         ? t("run.reason.notRunning")
         : null;
 
@@ -71,8 +71,6 @@ export function PipelineBoard({
   ) as Record<ConfigurationModule, boolean>;
 
   const { steps } = derivePipelineOverview({
-    engineAvailable,
-    engineRunning,
     configuredByModule,
     modules: moduleSnapshots,
     t,

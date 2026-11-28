@@ -46,6 +46,10 @@ test("Session workspace renders Engine group, independent nodes, and live result
   assert.match(html, /id="pipeline-node-stimulation"/);
   assert.match(html, /id="pipeline-node-actuation"/);
   assert.match(html, /Live results/);
+  assert.match(html, /class="activity-label">Session<\/span>/);
+  assert.doesNotMatch(html, /class="workspace-title"/);
+  assert.match(html, /class="card trial-panel-empty"/);
+  assert.match(html, /Select a stimulation paradigm/);
 
   globalThis.window = {
     location: { hash: "#acquisition" },

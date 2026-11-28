@@ -1,7 +1,7 @@
 /** Unified Session workspace combining pipeline configuration, execution, and live results. */
-import type { ReactNode } from "react";
 import type { ConfigurationModule } from "../../api/plugin-config";
 import { useConsole } from "../../app/ConsoleProvider";
+import { SessionFailureBanner } from "../../app/WorkspaceChrome";
 import { EpochProcessing } from "../../EpochProcessing";
 import { MAX_ACKS } from "../../hooks/useResultsFeed";
 import { useI18n } from "../../i18n";
@@ -16,14 +16,12 @@ import "./Session.css";
 export function SessionPage({
   activeDrawer,
   drawerSlot,
-  banner,
   onOpenModule,
   onCloseDrawer,
   onResults,
 }: {
   activeDrawer: ConfigurationModule | null;
   drawerSlot?: string | null;
-  banner?: ReactNode;
   onOpenModule: (module: ConfigurationModule, slot?: string) => void;
   onCloseDrawer: () => void;
   onResults: () => void;
@@ -38,7 +36,7 @@ export function SessionPage({
   return (
     <div className="session-page">
       <div className="session-main">
-        {banner}
+        <SessionFailureBanner />
         <header className="session-section-head">
           <h1 tabIndex={-1}>{t("session.pipelineTitle")}</h1>
           <span className="meta">

@@ -65,7 +65,23 @@ export function TrialPanel() {
     setTrialError(null);
   }, [controlsKey]);
 
-  if (!paradigmKey && !stimulation.data?.active) return null;
+  if (!paradigmKey && !stimulation.data?.active) {
+    const reason = currentReason("stimulation") ?? t("run.reason.selectParadigm");
+    return (
+      <section className="card trial-panel-empty" aria-label={t("run.stimulation")}>
+        <h2>
+          <span>{t("run.stimulation")}</span>
+          <span className="meta" role="status">{reason}</span>
+        </h2>
+        <p className="meta">{t("session.trialPanelEmpty")}</p>
+        <div className="actions">
+          <button type="button" className="primary" disabled title={reason}>
+            {t("run.triggerTrial")}
+          </button>
+        </div>
+      </section>
+    );
+  }
 
   const controlsBlocked = !!operationReason("stimulation");
   const paradigmUnavailable = !selectedParadigm || (!externalStimulation && !selectedParadigm.available);

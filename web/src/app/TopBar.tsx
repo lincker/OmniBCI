@@ -1,43 +1,54 @@
 /** Unified top header bar: brand, host connection slot, preflight chip, and one-click session control. */
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import type { ConfigurationModule } from "../api/plugin-config";
-import type { ConsoleContextValue } from "./ConsoleProvider";
+import { useConsole } from "./ConsoleProvider";
 import { PreflightPopover } from "../features/session/PreflightPopover";
-import type { SessionRunnerController } from "../features/session/useSessionRunner";
-import { useI18n, type TranslationKey } from "../i18n";
+import { usePreflight } from "../features/session/usePreflight";
+import { useI18n } from "../i18n";
 import { WorkbenchIcon as Icon } from "../WorkbenchIcon";
 
 export function TopBar({
-  connected,
-  spaceLabel,
-  consoleCtx,
-  runner,
   onConfigureModule,
   children,
 }: {
-  connected: boolean;
-  spaceLabel: TranslationKey;
-  consoleCtx: ConsoleContextValue;
-  runner: SessionRunnerController;
   onConfigureModule: (module: ConfigurationModule, slot: string) => void;
   children?: ReactNode;
 }) {
   const { t } = useI18n();
+  const { connected, runner } = useConsole();
+  const [preflightOpen, setPreflightOpen] = useState(false);
+  const preflight = usePreflight();
+
+  const handleStartClick = async () => {
+    if (!preflight.hasRunnableModule || !runner) {
+      setPreflightOpen(true);
+      return;
+    }
+    setPreflightOpen(false);
+    const outcome = await runner.startSession();
+    if (outcome.planned === 0) setPreflightOpen(true);
+  };
+
   return (
     <header className="title-bar">
       <span className="wordmark">
         <span className="brand-mark">Ω</span>OmniBCI
       </span>
       {children}
-      <div className="workspace-title">
-        <Icon name="folder" />
-        <span>{t("app.console")}</span>
-        <span className="title-separator">/</span>
-        <span>{t(spaceLabel)}</span>
-      </div>
       <div className="topbar-actions">
-        <PreflightPopover consoleCtx={consoleCtx} onConfigure={onConfigureModule} />
-        {runner.anyRunning || runner.phase === "stopping" ? (
+        {runner?.notice && (
+          <span className="ui-pill ui-pill-ok topbar-notice" role="status">
+            <Icon name="check" />
+            <span>{runner.notice}</span>
+          </span>
+        )}
+        <PreflightPopover
+          report={preflight}
+          open={preflightOpen}
+          onOpenChange={setPreflightOpen}
+          onConfigure={onConfigureModule}
+        />
+        {runner && (runner.anyRunning || runner.phase === "stopping") ? (
           <button
             type="button"
             className="danger"
@@ -50,11 +61,11 @@ export function TopBar({
           <button
             type="button"
             className="primary"
-            disabled={!connected || runner.phase === "starting"}
-            onClick={() => void runner.startSession()}
+            disabled={!connected || runner?.phase === "starting"}
+            onClick={() => void handleStartClick()}
           >
             <Icon name="play" />
-            {runner.phase === "starting" && runner.progress
+            {runner?.phase === "starting" && runner.progress
               ? t("session.startingProgress", {
                   done: runner.progress.done,
                   total: runner.progress.total,

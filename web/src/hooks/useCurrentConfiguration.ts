@@ -1,27 +1,12 @@
 /** Editable plugin values live independently of saved profiles and mounted pages. */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage } from "../api/client";
-import { pluginConfigApi, selectionKey, configurationModules, type ConfigurationModule, type ModuleActivation, type RevisionMap, type PluginProfile, type PluginSelection } from "../api/plugin-config";
-import type { ProcessingInput } from "../api/signal-config";
+import { pluginConfigApi, selectionKey, configurationModules, type ConfigurationModule, type ModuleActivation, type RevisionMap } from "../api/plugin-config";
 import type { ModuleConfigurationRequest } from "../api/runtime-config";
-import { sameParameters, normalizedParameters, type ConfigurationSchema } from "../domain/schema-validation";
+import { emptyCurrentConfiguration, type CurrentPluginConfiguration } from "../domain/module-state";
+import { sameParameters, normalizedParameters } from "../domain/schema-validation";
 
-export type CurrentPluginConfiguration = {
-  sourceOrigin?: "new" | "current" | "profile";
-  profile: PluginProfile | null;
-  selection: PluginSelection | null;
-  configurationVersion?: number;
-  schema?: ConfigurationSchema | null;
-  available?: boolean;
-  requiresProcessingInputReview?: boolean;
-  plugin: string;
-  name: string;
-  parameters: Record<string, unknown>;
-  processingInput: ProcessingInput | null;
-};
-export const emptyCurrentConfiguration: CurrentPluginConfiguration = {
-  profile: null, selection: null, plugin: "", name: "", parameters: {}, processingInput: null,
-};
+export { emptyCurrentConfiguration, type CurrentPluginConfiguration };
 
 function currentFromBinding(binding: ModuleActivation["bindings"][number]): CurrentPluginConfiguration {
   return { sourceOrigin: "current", profile: null, selection: structuredClone(binding.selection),

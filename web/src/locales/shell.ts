@@ -1,6 +1,5 @@
 export const en = {
   "app.skipToEditor": "Skip to editor",
-  "app.console": "Console",
   "app.session": "Session",
   "app.settings": "Settings",
   "app.plugins": "Plugins",
@@ -75,7 +74,6 @@ export const en = {
 
 export const zh: Record<keyof typeof en, string> = {
   "app.skipToEditor": "跳至编辑区",
-  "app.console": "控制台",
   "app.session": "实验",
   "app.settings": "设置",
   "app.plugins": "插件",

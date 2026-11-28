@@ -6,6 +6,7 @@ import { useI18n, type TranslationKey, type TranslationParams } from "../i18n";
 import { runtimeConfigApi as api, type RuntimePlanRequest, type RuntimePlan,
   type RuntimeStatus, type RuntimeOperation, type ModuleConfigurationRequest, type ModuleActionRequest } from "../api/runtime-config";
 import type { ModuleRestoration } from "./useCurrentConfiguration";
+import { isIndependentModule } from "../domain/module-state";
 
 export type ConfigurationSection = RuntimePlanRequest["module"];
 export const configurationSections: ConfigurationSection[] = ["acquisition", "processing", "stimulation", "actuation", "engine"];
@@ -19,12 +20,8 @@ type Attempt = {
   onApplied?: (operation: RuntimeOperation) => void;
 };
 
-export function isIndependentOutput(module: string): module is "stimulation" | "actuation" {
-  return module === "stimulation" || module === "actuation";
-}
-
 export function sharesRuntimeScope(a: string, b: string) {
-  return a === b || (!isIndependentOutput(a) && !isIndependentOutput(b) && (a === "engine" || b === "engine"));
+  return a === b || (!isIndependentModule(a) && !isIndependentModule(b) && (a === "engine" || b === "engine"));
 }
 
 function operationAffects(operation: RuntimeOperation, module: ConfigurationSection) {
@@ -61,12 +58,12 @@ export function useRuntimeConfiguration() {
         : { ...previous, [module]: { module, operationId: result.operation_id, revision: result.target_revisions[module] } });
     }
   }, [update]);
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (): Promise<RuntimeStatus | null> => {
     const sequence = ++refreshSequence.current;
     const pending = Object.entries(values.current).filter(([, entry]) => entry.tracked);
     const observed = await Promise.allSettled(pending.map(async ([module, entry]) =>
       [module as ConfigurationSection, await api.operation(entry.tracked!)] as const));
-    if (!alive.current) return;
+    if (!alive.current) return null;
     for (const result of observed) {
       if (result.status !== "fulfilled") continue;
       const [module, operation] = result.value;
@@ -77,10 +74,12 @@ export function useRuntimeConfiguration() {
     }
     try {
       const current = await api.status();
-      if (!alive.current || sequence !== refreshSequence.current) return;
+      if (!alive.current || sequence !== refreshSequence.current) return statusRef.current;
       statusRef.current = current; setStatus(current); setError(null);
+      return current;
     } catch (cause) {
       if (alive.current && sequence === refreshSequence.current) setError(errorMessage(cause));
+      return null;
     }
   }, [recordCompletion, update]);
   useEffect(() => {
@@ -113,7 +112,7 @@ export function useRuntimeConfiguration() {
     const requestError = own.requestError;
     return { operation, completedOperation: own.completed, reviewing: !!own.reviewing, submitting: !!own.submitting,
       uncertain, ownUncertain: !!own.uncertain, recoveryError: current?.recovery?.[module], inProgress, recoveryRequired, blocked: !current?.operations || !current.recovery || inProgress || recoveryRequired || !!error
-        || !!current?.errors?.[module] || !isIndependentOutput(module) && !!current?.errors?.engine,
+        || !!current?.errors?.[module] || !isIndependentModule(module) && !!current?.errors?.engine,
       requestError: requestError && typeof requestError !== "string" ? t(requestError.key, requestError.params) : requestError ?? null };
   };
   const review = async (body: RuntimePlanRequest) => {

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
-import { configurationSections, isIndependentOutput, type ConfigurationSection, type RuntimeConfiguration } from "./hooks/useRuntimeConfiguration";
+import { configurationSections, type ConfigurationSection, type RuntimeConfiguration } from "./hooks/useRuntimeConfiguration";
+import { isIndependentModule } from "./domain/module-state";
 import { useI18n, type TranslationKey } from "./i18n";
 import "./RuntimeConfiguration.css";
 
@@ -65,8 +66,8 @@ export function RuntimeConfigurationReview({ runtime }: { runtime: RuntimeConfig
   if (!plan) return null;
   const status = runtime.status;
   const owner = plan.module;
-  const ownerState = isIndependentOutput(owner) ? status?.[`${owner}_state`] : status?.running ? "active" : "stopped";
-  const generation = isIndependentOutput(owner) ? status?.[`${owner}_session`] : status?.generation;
+  const ownerState = isIndependentModule(owner) ? status?.[`${owner}_state`] : status?.running ? "active" : "stopped";
+  const generation = isIndependentModule(owner) ? status?.[`${owner}_session`] : status?.generation;
   const stale = !!status && (Object.entries(plan.expected_revisions).some(([module, revision]) => status.accepted[module] !== revision)
     || plan.owner_state !== ownerState || plan.generation !== generation
     || Object.keys(plan.expected_revisions).some((module) =>

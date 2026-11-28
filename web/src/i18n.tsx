@@ -28,6 +28,7 @@ const zh = {
   "plugin.classic40Cca": "经典 40 目标 CCA",
   "plugin.classic40Fbcca": "经典 40 目标 FBCCA",
   "plugin.classic40Ssvep": "经典 40 目标 SSVEP",
+  "plugin.defaultEpochDetector": "默认分段检测器",
   "plugin.logEffector": "日志执行器",
   "control.nTrials": "试次数",
   "control.targetCue": "目标提示",
@@ -49,6 +50,7 @@ const en: Record<TranslationKey, string> = {
   "plugin.classic40Cca": "Classic 40 CCA",
   "plugin.classic40Fbcca": "Classic 40 FBCCA",
   "plugin.classic40Ssvep": "Classic 40-target SSVEP",
+  "plugin.defaultEpochDetector": "Default Epoch Detector",
   "plugin.logEffector": "Log Effector",
   "control.nTrials": "Trial count",
   "control.targetCue": "Target cue",
@@ -63,6 +65,7 @@ const PLUGIN_NAME_KEYS: Record<string, TranslationKey> = {
   "OmniBCI.classic40_cca/default": "plugin.classic40Cca",
   "OmniBCI.classic40_fbcca/default": "plugin.classic40Fbcca",
   "OmniBCI.classic40SSVEP/default": "plugin.classic40Ssvep",
+  "omnibci.default_epoch_detector/default": "plugin.defaultEpochDetector",
   "omnibci.logger/default": "plugin.logEffector",
 };
 

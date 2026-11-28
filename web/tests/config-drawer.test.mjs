@@ -152,7 +152,58 @@ test("ConfigDrawer renders slot tabs, preset bar, and inline module runtime cont
   assert.match(html, /Epoch boundary detector/);
   assert.match(html, /Filters/);
   assert.match(html, /Preset/);
+  assert.match(html, /Plugin &amp; standalone controls/);
   assert.match(html, /Start processing/);
+  assert.ok(html.indexOf("Preset") < html.indexOf(translate("en", "profiles.currentConfiguration")), "Preset bar renders before parameters");
+  assert.ok(html.indexOf(translate("en", "profiles.currentConfiguration")) < html.indexOf("Plugin &amp; standalone controls"), "Parameters render before collapsed controls");
+  const pluginLabel = translate("en", "profiles.pluginAndVersion");
+  assert.ok(html.includes(pluginLabel), "Plugin selector label renders");
+  assert.ok(
+    html.indexOf(pluginLabel) < html.indexOf("Plugin &amp; standalone controls"),
+    "Without a loaded preset, plugin selector remains visible outside the collapsed controls",
+  );
+
+  const loadedPresetHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(
+        ConsoleProvider,
+        {
+          value: {
+            ...consoleVal,
+            current: {
+              ...consoleVal.current,
+              entries: {
+                "processing.decoder": {
+                  profile: {
+                    format_version: 2,
+                    profile_id: "prof-dec",
+                    name: "Saved Decoder",
+                    kind: "decoder",
+                    revision: 1,
+                    selection: sampleDef.selection,
+                    parameters: {},
+                  },
+                  selection: sampleDef.selection,
+                  plugin: JSON.stringify([sampleDef.selection.package_id, sampleDef.selection.contribution_id, sampleDef.selection.version]),
+                  name: "Saved Decoder",
+                  parameters: {},
+                  processingInput: null,
+                },
+              },
+            },
+          },
+        },
+        React.createElement(ConfigDrawer, { module: "processing", onClose: () => {} }),
+      ),
+    ),
+  );
+  assert.ok(loadedPresetHtml.includes(pluginLabel), "Plugin selector still renders inside collapsed controls when preset is loaded");
+  assert.ok(
+    loadedPresetHtml.indexOf("Plugin &amp; standalone controls") < loadedPresetHtml.indexOf(pluginLabel),
+    "With a loaded preset, plugin selector moves inside the collapsed controls section",
+  );
 
   const offlineHtml = renderToStaticMarkup(
     React.createElement(
@@ -233,6 +284,88 @@ test("useDrawerCatalog settles cleanly without re-fetching when current.set retu
     assert.equal(pending, false, "useDrawerCatalog must settle instead of looping");
     assert.equal(catalogCalls, 1, "catalog must be fetched once on open");
     assert.equal(latest.localBusy, false, "localBusy must clear after initial load");
+  } finally {
+    pluginConfigApi.catalog = originalCatalog;
+    pluginConfigApi.profiles = originalProfiles;
+  }
+});
+
+test("opening processing decoder auto-initializes default epoch detector when unset", async () => {
+  const originalCatalog = pluginConfigApi.catalog;
+  const originalProfiles = pluginConfigApi.profiles;
+  const decoderDef = {
+    kind: "decoder",
+    label: "Classic 40 CCA",
+    available: true,
+    selection: { package_id: "OmniBCI.classic40_cca", contribution_id: "default", version: "0.1.0" },
+    schema: { type: "object", properties: {} },
+  };
+  const detectorDef = {
+    kind: "epoch_detector",
+    label: "Default Epoch Detector",
+    available: true,
+    selection: { package_id: "omnibci.default_epoch_detector", contribution_id: "default", version: "0.1.0" },
+    schema: { type: "object", properties: {} },
+  };
+  pluginConfigApi.catalog = async (kind) => (kind === "epoch_detector" ? [detectorDef] : [decoderDef]);
+  pluginConfigApi.profiles = async () => [];
+
+  const english = { language: "en", t: (key, params) => translate("en", key, params) };
+  const sameDeps = (a, b) => !!a && !!b && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+  const hooks = [];
+  let entries = {};
+  let pending = true;
+  let effects = [];
+
+  try {
+    for (let round = 0; round < 15; round += 1) {
+      if (pending) {
+        let cursor = 0;
+        pending = false;
+        const dispatcher = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
+        const previous = dispatcher.current;
+        dispatcher.current = {
+          useContext: () => english,
+          useState(initial) {
+            const i = cursor++;
+            hooks[i] ??= { value: typeof initial === "function" ? initial() : initial };
+            return [hooks[i].value, (next) => {
+              const value = typeof next === "function" ? next(hooks[i].value) : next;
+              if (!Object.is(value, hooks[i].value)) { hooks[i].value = value; pending = true; }
+            }];
+          },
+          useRef(initial) { return hooks[cursor++] ??= { current: initial }; },
+          useCallback(cb, deps) {
+            const i = cursor++;
+            if (!sameDeps(hooks[i]?.deps, deps)) hooks[i] = { value: cb, deps };
+            return hooks[i].value;
+          },
+          useEffect(effect, deps) {
+            const i = cursor++;
+            if (!sameDeps(hooks[i]?.deps, deps)) {
+              const prev = hooks[i]; hooks[i] = { deps };
+              effects.push(() => { prev?.cleanup?.(); hooks[i].cleanup = effect(); });
+            }
+          },
+        };
+        const controller = {
+          entries,
+          get: (slot) => entries[slot],
+          set: (slot, val) => { entries = { ...entries, [slot]: val }; pending = true; },
+        };
+        try {
+          useDrawerCatalog("processing", MODULE_SLOTS.processing[0], "processing.decoder", controller);
+        } finally {
+          dispatcher.current = previous;
+        }
+        const queued = effects; effects = [];
+        queued.forEach((fn) => fn());
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    assert.deepEqual(entries["processing.decoder"]?.selection, decoderDef.selection);
+    assert.deepEqual(entries["processing.epoch_detector"]?.selection, detectorDef.selection);
   } finally {
     pluginConfigApi.catalog = originalCatalog;
     pluginConfigApi.profiles = originalProfiles;
@@ -654,24 +787,33 @@ test("ConfigDrawer exposes Retry loading configuration when module configuration
   assert.deepEqual(reloaded, ["acquisition"]);
 });
 
-test("Drawer opens as a native modal dialog, guards nested cancels, and restores opener or fallback focus", () => {
+test("Drawer opens as a non-modal side panel, handles Escape while respecting modal dialogs, and restores focus cleanly", () => {
   const originalDocument = globalThis.document;
   try {
-    for (const mode of ["opener", "fallback"]) {
+    for (const mode of ["opener", "fallback", "background-clicked"]) {
       const events = [];
       const opener = { isConnected: mode === "opener", focus: () => events.push("focus-opener") };
       const fallback = { isConnected: true, focus: () => events.push("focus-fallback") };
+      const backgroundControl = { isConnected: true, focus: () => events.push("focus-bg") };
       const closeBtn = { focus: () => events.push("focus-close") };
       const dialogNode = {
         open: false,
-        contains: () => false,
-        showModal() { this.open = true; events.push("showModal"); },
+        contains: (el) => el === closeBtn,
+        show() { this.open = true; events.push("show"); },
         close() { this.open = false; events.push("close"); },
       };
+      const listeners = new Map();
+      let hasModalChild = false;
       globalThis.document = {
         body: {},
         activeElement: mode === "opener" ? opener : null,
-        querySelector: (sel) => (sel === "#pipeline-node-acquisition .node-card-trigger" ? fallback : null),
+        querySelector: (sel) => {
+          if (sel === "dialog:modal") return hasModalChild ? {} : null;
+          if (sel === "#pipeline-node-acquisition .node-card-trigger") return fallback;
+          return null;
+        },
+        addEventListener: (name, fn) => listeners.set(name, fn),
+        removeEventListener: (name, fn) => { if (listeners.get(name) === fn) listeners.delete(name); },
       };
       let closedCount = 0;
       const hooks = [];
@@ -707,58 +849,31 @@ test("Drawer opens as a native modal dialog, guards nested cancels, and restores
       closeEl.ref.current = closeBtn;
 
       const teardown = cleanups.map((fn) => fn()).filter(Boolean);
-      assert.deepEqual(events, ["showModal", "focus-close"]);
+      assert.deepEqual(events, ["show", "focus-close"]);
+      globalThis.document.activeElement = mode === "background-clicked" ? backgroundControl : closeBtn;
 
-      // Nested dialog cancel (target !== currentTarget) must not close the drawer.
-      let childPrevented = false;
-      tree.props.onCancel({ target: {}, currentTarget: dialogNode, preventDefault() { childPrevented = true; } });
-      assert.equal(childPrevented, false);
+      // Escape while a nested modal ConfigDialog is open must NOT close the drawer.
+      hasModalChild = true;
+      let modalEscPrevented = false;
+      listeners.get("keydown")({ key: "Escape", defaultPrevented: false, preventDefault() { modalEscPrevented = true; } });
+      assert.equal(modalEscPrevented, false);
       assert.equal(closedCount, 0);
 
-      // Drawer's own cancel closes it.
-      let ownPrevented = false;
-      tree.props.onCancel({ target: dialogNode, currentTarget: dialogNode, preventDefault() { ownPrevented = true; } });
-      assert.equal(ownPrevented, true);
+      // Escape with no modal dialog open closes the non-modal drawer.
+      hasModalChild = false;
+      let escPrevented = false;
+      listeners.get("keydown")({ key: "Escape", defaultPrevented: false, preventDefault() { escPrevented = true; } });
+      assert.equal(escPrevented, true);
       assert.equal(closedCount, 1);
 
-      // Click inside panel does not close; backdrop click (target === currentTarget) closes.
-      tree.props.onMouseDown({ target: {}, currentTarget: dialogNode });
-      assert.equal(closedCount, 1);
-      tree.props.onMouseDown({ target: dialogNode, currentTarget: dialogNode });
-      assert.equal(closedCount, 2);
-
-      // Tab and Shift+Tab wrap inside the modal drawer without leaking to document.body.
-      const makeBtn = (name) => ({
-        offsetWidth: 40,
-        offsetHeight: 20,
-        getClientRects: () => [{}],
-        closest: (sel) => (sel === "dialog" ? dialogNode : null),
-        focus: () => events.push(`focus-${name}`),
-      });
-      const firstBtn = makeBtn("first");
-      const lastBtn = makeBtn("last");
-      dialogNode.querySelectorAll = () => [firstBtn, lastBtn];
-      dialogNode.contains = (node) => node === firstBtn || node === lastBtn;
-      globalThis.document.activeElement = lastBtn;
-      let tabPrevented = false;
-      tree.props.onKeyDown({ key: "Tab", shiftKey: false, target: lastBtn, preventDefault() { tabPrevented = true; } });
-      assert.equal(tabPrevented, true);
-      assert.equal(events.at(-1), "focus-first");
-
-      globalThis.document.activeElement = firstBtn;
-      let shiftTabPrevented = false;
-      tree.props.onKeyDown({ key: "Tab", shiftKey: true, target: firstBtn, preventDefault() { shiftTabPrevented = true; } });
-      assert.equal(shiftTabPrevented, true);
-      assert.equal(events.at(-1), "focus-last");
-      events.splice(-2, 2);
-
-      // Unmount closes the modal dialog and restores focus.
+      // Unmount closes the drawer and restores focus only if user did not move focus to background.
       teardown.forEach((fn) => fn());
+      assert.equal(listeners.has("keydown"), false);
       assert.deepEqual(events, [
-        "showModal",
+        "show",
         "focus-close",
         "close",
-        mode === "opener" ? "focus-opener" : "focus-fallback",
+        ...(mode === "opener" ? ["focus-opener"] : mode === "fallback" ? ["focus-fallback"] : []),
       ]);
     }
   } finally {

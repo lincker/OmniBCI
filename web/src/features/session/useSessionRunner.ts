@@ -1,24 +1,28 @@
-/** React hook binding pure session orchestration to live OmniBCI APIs and state. */
-import { useCallback, useRef, useState } from "react";
-import { api, ApiError } from "../../api/client";
+/** React hook binding pure session orchestration to shared runtimeControls and live refresh values. */
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ApiError } from "../../api/client";
 import type { ConfigurationModule } from "../../api/plugin-config";
-import { runtimeConfigApi } from "../../api/runtime-config";
 import type { ConsoleContextValue } from "../../app/ConsoleProvider";
+import { moduleActivity } from "../../domain/module-state";
 import {
   executeSessionStart,
   executeSessionStop,
   type SessionRunnerSnapshot,
+  type SessionSkippedStep,
   type SessionStepFailure,
 } from "../../domain/session-runner";
 import { currentBindings } from "../../hooks/useCurrentConfiguration";
+import type { RuntimeActionResult } from "../../hooks/useRuntimeControls";
 import { useI18n } from "../../i18n";
 
 export interface SessionRunnerController {
   phase: "idle" | "starting" | "stopping";
   progress: { done: number; total: number; current: string } | null;
   failures: SessionStepFailure[];
+  skipped: SessionSkippedStep[];
+  notice: string | null;
   anyRunning: boolean;
-  startSession: () => Promise<void>;
+  startSession: () => Promise<{ planned: number; ok: boolean }>;
   stopSession: () => Promise<void>;
   dismissFailures: () => void;
 }
@@ -26,12 +30,20 @@ export interface SessionRunnerController {
 const formatErr = (cause: unknown): string =>
   cause instanceof ApiError ? `[${cause.code}] ${cause.message}` : cause instanceof Error ? cause.message : String(cause);
 
+const assertActionOk = <T,>(result: RuntimeActionResult<T>, fallback: string): RuntimeActionResult<T> => {
+  if (!result.ok) throw new Error(result.error ?? fallback);
+  return result;
+};
+
 export function useSessionRunner(consoleCtx: ConsoleContextValue): SessionRunnerController {
   const { t } = useI18n();
   const { engine, runtimeControls } = consoleCtx;
   const [phase, setPhase] = useState<"idle" | "starting" | "stopping">("idle");
   const [progress, setProgress] = useState<{ done: number; total: number; current: string } | null>(null);
   const [failures, setFailures] = useState<SessionStepFailure[]>([]);
+  const [skipped, setSkipped] = useState<SessionSkippedStep[]>([]);
+  const [notice, setNotice] = useState<string | null>(null);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelRef = useRef(false);
   const stoppingRef = useRef(false);
   const inFlightStartRef = useRef<Promise<unknown> | null>(null);
@@ -39,9 +51,22 @@ export function useSessionRunner(consoleCtx: ConsoleContextValue): SessionRunner
   const latestRef = useRef(consoleCtx);
   latestRef.current = consoleCtx;
 
+  const clearNotice = useCallback(() => {
+    if (noticeTimerRef.current) { clearTimeout(noticeTimerRef.current); noticeTimerRef.current = null; }
+    setNotice(null);
+  }, []);
+
+  const flashNotice = useCallback((message: string) => {
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    setNotice(message);
+    noticeTimerRef.current = setTimeout(() => { noticeTimerRef.current = null; setNotice(null); }, 4000);
+  }, []);
+
+  useEffect(() => () => { if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current); }, []);
+
   const refreshAll = async () => {
     const ctx = latestRef.current;
-    await Promise.allSettled([
+    const [engRes, rtRes, acqRes, stimRes, actRes] = await Promise.allSettled([
       ctx.engine.refresh(),
       ctx.runtime.refresh(),
       ctx.acquisition.refresh(),
@@ -49,28 +74,53 @@ export function useSessionRunner(consoleCtx: ConsoleContextValue): SessionRunner
       ctx.runtimeControls.actuation.refresh(),
       ctx.runtimeControls.signal.refresh(),
     ]);
+    return {
+      engine: engRes.status === "fulfilled" ? engRes.value ?? ctx.engine.data : ctx.engine.data,
+      runtime: rtRes.status === "fulfilled" ? rtRes.value ?? ctx.runtime.status : ctx.runtime.status,
+      acquisition: acqRes.status === "fulfilled" ? acqRes.value ?? ctx.acquisition.data : ctx.acquisition.data,
+      stimulation: stimRes.status === "fulfilled" ? stimRes.value ?? ctx.runtimeControls.stimulation.data : ctx.runtimeControls.stimulation.data,
+      actuation: actRes.status === "fulfilled" ? actRes.value ?? ctx.runtimeControls.actuation.data : ctx.runtimeControls.actuation.data,
+    };
   };
 
   const blockedReason = (ctx: ConsoleContextValue, mod: ConfigurationModule): string | null =>
     ctx.current.modules[mod].error ?? (ctx.current.modules[mod].conflicted ? t("profiles.acceptedChanged") : null);
 
-  const buildSnapshot = (): SessionRunnerSnapshot => {
+  const buildSnapshot = (
+    override?: Partial<{
+      engine: ConsoleContextValue["engine"]["data"];
+      runtime: ConsoleContextValue["runtime"]["status"];
+      acquisition: ConsoleContextValue["acquisition"]["data"];
+      stimulation: ConsoleContextValue["runtimeControls"]["stimulation"]["data"];
+      actuation: ConsoleContextValue["runtimeControls"]["actuation"]["data"];
+    }>,
+  ): SessionRunnerSnapshot => {
     const ctx = latestRef.current;
     const hasSlot = (mod: ConfigurationModule, slot: string) =>
       currentBindings(mod, ctx.current.entries, ctx.current.filterOrder, ctx.current.modules[mod].activation).some((b) => b.slot === slot);
-    const stim = ctx.runtimeControls.stimulation.data;
-    const act = ctx.runtimeControls.actuation.data;
+    const engineData = override && "engine" in override ? override.engine ?? null : ctx.engine.data;
+    const acqData = override && "acquisition" in override ? override.acquisition ?? null : ctx.acquisition.data;
+    const stimData = override && "stimulation" in override ? override.stimulation ?? null : ctx.runtimeControls.stimulation.data;
+    const actData = override && "actuation" in override ? override.actuation ?? null : ctx.runtimeControls.actuation.data;
+    const rtData = override && "runtime" in override ? override.runtime ?? null : ctx.runtime.status;
+    const statusInput = { engine: engineData, acquisition: acqData, stimulation: stimData, actuation: actData, runtimeStatus: rtData };
+    const acq = moduleActivity("acquisition", statusInput);
+    const proc = moduleActivity("processing", statusInput);
+    const stim = moduleActivity("stimulation", statusInput);
+    const act = moduleActivity("actuation", statusInput);
     return {
-      engineRunning: !!ctx.engine.data?.running,
+      engineRunning: !!engineData?.running,
       acquisitionConfigured: hasSlot("acquisition", "acquisition.source"),
-      sourceConnected: !!ctx.acquisition.data?.connected,
-      sourceReading: !!ctx.acquisition.data?.streaming,
+      sourceConnected: acq.connected,
+      sourceReading: !!acqData?.streaming,
       processingConfigured: hasSlot("processing", "processing.decoder") && hasSlot("processing", "processing.epoch_detector"),
-      processingActive: !!ctx.engine.data?.processor_alive,
+      processingActive: proc.active,
       stimulationConfigured: hasSlot("stimulation", "stimulation.paradigm"),
-      stimulationActive: Boolean(stim?.active || stim?.process_alive || stim?.connected),
+      stimulationActive: stim.started,
+      stimulationStoppable: stim.stoppable,
       actuationConfigured: hasSlot("actuation", "actuation.effector"),
-      actuationActive: Boolean(act?.active || act?.process_alive || act?.connected),
+      actuationActive: act.started,
+      actuationStoppable: act.stoppable,
       blocked: {
         acquisition: blockedReason(ctx, "acquisition"),
         processing: blockedReason(ctx, "processing"),
@@ -80,36 +130,34 @@ export function useSessionRunner(consoleCtx: ConsoleContextValue): SessionRunner
     };
   };
 
-  const startModule = async (mod: "processing" | "stimulation" | "actuation") => {
-    const ctx = latestRef.current;
-    const blocked = blockedReason(ctx, mod);
-    if (blocked) throw new Error(blocked);
-    const config = ctx.current.request(mod);
-    const result = await ctx.runtime.execute(
-      mod,
-      config,
-      (body) => api.moduleStart(mod, body),
-      (op) => ctx.current.acknowledge(mod, config, op.target_revisions[mod]),
-    );
-    if (result.status !== "succeeded") throw new Error(result.error ?? `${mod} startup failed.`);
-  };
+  const moduleLabel = (mod: "processing" | "stimulation" | "actuation") =>
+    t(mod === "processing" ? "run.signalProcessing" : mod === "stimulation" ? "run.stimulation" : "run.actuation");
 
   const runWrapped = async (fn: () => Promise<void>) => {
     try { await fn(); } catch (cause) { throw new Error(formatErr(cause)); }
   };
 
-  const startSession = useCallback(async () => {
-    if (phase !== "idle" || inFlightStartRef.current || stoppingRef.current) return;
+  const startSession = useCallback(async (): Promise<{ planned: number; ok: boolean }> => {
+    if (phase !== "idle" || inFlightStartRef.current || stoppingRef.current) return { planned: 0, ok: false };
     cancelRef.current = false;
     startedTargetsRef.current.clear();
+    clearNotice();
     setFailures([]);
+    setSkipped([]);
     setPhase("starting");
-    let connectionId = latestRef.current.acquisition.data?.connection_id ?? null;
-    let generation = latestRef.current.runtime.status?.generation ?? null;
+
+    let liveEngine = latestRef.current.engine.data;
+    let liveRuntime = latestRef.current.runtime.status;
+    let liveAcq = latestRef.current.acquisition.data;
+    let liveStim = latestRef.current.runtimeControls.stimulation.data;
+    let liveAct = latestRef.current.runtimeControls.actuation.data;
     let acqRevision = latestRef.current.current.modules.acquisition.activation?.revision ?? null;
 
+    const readLiveSnapshot = () =>
+      buildSnapshot({ engine: liveEngine, runtime: liveRuntime, acquisition: liveAcq, stimulation: liveStim, actuation: liveAct });
+
     const run = executeSessionStart({
-      readSnapshot: buildSnapshot,
+      readSnapshot: readLiveSnapshot,
       labels: {
         engine: t("run.startEngine"), connect: t("run.connect"), read: t("run.startReading"),
         processing: t("run.startProcessing"), stimulation: t("run.launchStimulation"), actuation: t("run.startActuation"),
@@ -117,58 +165,87 @@ export function useSessionRunner(consoleCtx: ConsoleContextValue): SessionRunner
       isCancelled: () => cancelRef.current,
       onProgress: (next) => { if (!stoppingRef.current) setProgress(next); },
       startEngine: () => runWrapped(async () => {
-        await api.engineStart();
+        const res = assertActionOk(await latestRef.current.runtimeControls.start.run(), t("session.error.engineNotRunning"));
         startedTargetsRef.current.add("engine");
-        const [rt] = await Promise.all([api.engineStatus(), latestRef.current.runtime.refresh(), latestRef.current.engine.refresh()]);
-        if (!rt?.running) throw new Error("Engine did not enter running state.");
-        generation = latestRef.current.runtime.status?.generation ?? (await runtimeConfigApi.status())?.generation ?? null;
+        liveEngine = res.refreshed?.engine ?? liveEngine;
+        liveRuntime = res.refreshed?.runtime ?? liveRuntime;
+        liveAcq = res.refreshed?.acquisition ?? liveAcq;
+        liveStim = res.refreshed?.stimulation ?? liveStim;
+        liveAct = res.refreshed?.actuation ?? liveAct;
+        if (!liveEngine?.running) throw new Error(t("session.error.engineNotRunning"));
       }),
       connectAcquisition: () => runWrapped(async () => {
         const ctx = latestRef.current;
         const blocked = blockedReason(ctx, "acquisition");
         if (blocked) throw new Error(blocked);
-        const config = ctx.current.request("acquisition");
-        const op = await ctx.runtime.execute("acquisition", config, api.acqConnect, (res) => {
-          acqRevision = res.target_revisions.acquisition;
-          ctx.current.acknowledge("acquisition", config, res.target_revisions.acquisition);
-        });
-        if (op.status !== "succeeded") throw new Error(op.error ?? "Source connection failed.");
+        const res = assertActionOk(await ctx.runtimeControls.connectCurrent.run(), t("session.error.connectFailed"));
         startedTargetsRef.current.add("engine");
-        connectionId = (await api.acquisitionStatus())?.connection_id ?? null;
-        await ctx.acquisition.refresh();
+        if (res.value?.revision) acqRevision = res.value.revision;
+        liveAcq = res.value?.status ?? res.refreshed?.acquisition ?? liveAcq;
       }),
       startReading: () => runWrapped(async () => {
-        generation ??= (await runtimeConfigApi.status())?.generation ?? null;
-        connectionId ??= (await api.acquisitionStatus())?.connection_id ?? null;
-        acqRevision ??= latestRef.current.current.modules.acquisition.activation?.revision ?? null;
-        if (!generation || !connectionId || !acqRevision) throw new Error(t("run.reason.notConnected"));
-        await api.acqStreamStart({ expected_revision: acqRevision, generation, connection_id: connectionId });
-        await latestRef.current.acquisition.refresh();
+        const ctx = latestRef.current;
+        const generation = liveRuntime?.generation ?? (await ctx.runtime.refresh())?.generation ?? null;
+        if (generation && !liveRuntime?.generation) liveRuntime = { ...(liveRuntime ?? {} as NonNullable<typeof liveRuntime>), generation };
+        const connectionId = liveAcq?.connection_id ?? (await ctx.acquisition.refresh())?.connection_id ?? null;
+        const revision = acqRevision ?? ctx.current.modules.acquisition.activation?.revision ?? null;
+        if (!generation || !connectionId || !revision) throw new Error(t("run.reason.notConnected"));
+        const res = assertActionOk(
+          await ctx.runtimeControls.readCurrent.run({ expected_revision: revision, generation, connection_id: connectionId }),
+          t("session.error.moduleFailed"),
+        );
+        liveAcq = res.value ?? res.refreshed?.acquisition ?? liveAcq;
       }),
       startProcessing: () => runWrapped(async () => {
-        await startModule("processing");
+        const ctx = latestRef.current;
+        const blocked = blockedReason(ctx, "processing");
+        if (blocked) throw new Error(blocked);
+        const res = assertActionOk(
+          await ctx.runtimeControls.startProcessing.run(),
+          t("session.error.moduleStartFailed", { module: moduleLabel("processing") }),
+        );
         startedTargetsRef.current.add("engine");
-        await latestRef.current.engine.refresh();
+        liveEngine = res.refreshed?.engine ?? liveEngine;
+        liveRuntime = res.refreshed?.runtime ?? liveRuntime;
       }),
       startStimulation: () => runWrapped(async () => {
-        await startModule("stimulation");
+        const ctx = latestRef.current;
+        const blocked = blockedReason(ctx, "stimulation");
+        if (blocked) throw new Error(blocked);
+        const res = assertActionOk(
+          await ctx.runtimeControls.launch.run(),
+          t("session.error.moduleStartFailed", { module: moduleLabel("stimulation") }),
+        );
         startedTargetsRef.current.add("stimulation");
-        await latestRef.current.runtimeControls.stimulation.refresh();
+        liveStim = res.refreshed?.stimulation ?? liveStim;
+        liveRuntime = res.refreshed?.runtime ?? liveRuntime;
       }),
       startActuation: () => runWrapped(async () => {
-        await startModule("actuation");
+        const ctx = latestRef.current;
+        const blocked = blockedReason(ctx, "actuation");
+        if (blocked) throw new Error(blocked);
+        const res = assertActionOk(
+          await ctx.runtimeControls.startActuation.run(),
+          t("session.error.moduleStartFailed", { module: moduleLabel("actuation") }),
+        );
         startedTargetsRef.current.add("actuation");
-        await latestRef.current.runtimeControls.actuation.refresh();
+        liveAct = res.refreshed?.actuation ?? liveAct;
+        liveRuntime = res.refreshed?.runtime ?? liveRuntime;
       }),
-      stopEngine: async () => { await api.engineStop(); },
-      stopStimulation: async () => { await api.moduleStop("stimulation"); },
-      stopActuation: async () => { await api.moduleStop("actuation"); },
+      stopEngine: async () => { assertActionOk(await latestRef.current.runtimeControls.stop.run(), t("session.error.moduleFailed")); },
+      stopStimulation: async () => { assertActionOk(await latestRef.current.runtimeControls.stopStim.run(), t("session.error.moduleFailed")); },
+      stopActuation: async () => { assertActionOk(await latestRef.current.runtimeControls.stopActuation.run(), t("session.error.moduleFailed")); },
     });
 
     inFlightStartRef.current = run;
     try {
       const outcome = await run;
-      if (!stoppingRef.current && !cancelRef.current) setFailures(outcome.failures);
+      if (!stoppingRef.current && !cancelRef.current) {
+        setFailures(outcome.failures);
+        setSkipped(outcome.skipped);
+        if (outcome.ok && outcome.planned > 0) flashNotice(t("session.startedNotice"));
+      }
+      return { planned: outcome.planned, ok: outcome.ok };
     } finally {
       if (inFlightStartRef.current === run) inFlightStartRef.current = null;
       if (!stoppingRef.current) {
@@ -177,45 +254,46 @@ export function useSessionRunner(consoleCtx: ConsoleContextValue): SessionRunner
         setPhase("idle");
       }
     }
-  }, [phase, t]);
+  }, [clearNotice, flashNotice, phase, t]);
 
   const stopSession = useCallback(async () => {
     if (stoppingRef.current) return;
     cancelRef.current = true;
     stoppingRef.current = true;
+    clearNotice();
+    setSkipped([]);
     setPhase("stopping");
     try {
       const errs = await executeSessionStop({
-        readSnapshot: buildSnapshot,
-        stopEngine: async () => { await api.engineStop(); startedTargetsRef.current.delete("engine"); },
-        stopStimulation: async () => { await api.moduleStop("stimulation"); startedTargetsRef.current.delete("stimulation"); },
-        stopActuation: async () => { await api.moduleStop("actuation"); startedTargetsRef.current.delete("actuation"); },
-        waitForPendingStarts: async () => { if (inFlightStartRef.current) await inFlightStartRef.current.catch(() => {}); },
+        readSnapshot: () => buildSnapshot(),
+        labels: { engine: t("run.engine"), stimulation: t("run.stimulation"), actuation: t("run.actuation") },
+        stopEngine: async () => {
+          assertActionOk(await latestRef.current.runtimeControls.stop.run(), t("session.error.moduleFailed"));
+          startedTargetsRef.current.delete("engine");
+        },
+        stopStimulation: async () => {
+          assertActionOk(await latestRef.current.runtimeControls.stopStim.run(), t("session.error.moduleFailed"));
+          startedTargetsRef.current.delete("stimulation");
+        },
+        stopActuation: async () => {
+          assertActionOk(await latestRef.current.runtimeControls.stopActuation.run(), t("session.error.moduleFailed"));
+          startedTargetsRef.current.delete("actuation");
+        },
+        waitForPendingStarts: async () => {
+          const pending = inFlightStartRef.current;
+          if (!pending) return false;
+          await pending.catch(() => {});
+          return true;
+        },
         refreshSnapshot: async () => {
-          await refreshAll();
-          const base = buildSnapshot();
-          const [engRes, stimRes, actRes] = await Promise.allSettled([
-            api.engineStatus(),
-            api.stimulationStatus(),
-            api.actuationStatus(),
-          ]);
-          const engActive = engRes.status === "fulfilled" && engRes.value
-            ? Boolean(engRes.value.running || engRes.value.acquisition_alive || engRes.value.processor_alive)
-            : base.engineRunning || base.sourceConnected || base.sourceReading || base.processingActive || startedTargetsRef.current.has("engine");
-          const stimActive = stimRes.status === "fulfilled" && stimRes.value
-            ? Boolean(stimRes.value.active || stimRes.value.process_alive || stimRes.value.connected)
-            : base.stimulationActive || startedTargetsRef.current.has("stimulation");
-          const actActive = actRes.status === "fulfilled" && actRes.value
-            ? Boolean(actRes.value.active || actRes.value.process_alive || actRes.value.connected)
-            : base.actuationActive || startedTargetsRef.current.has("actuation");
+          const fresh = await refreshAll();
+          const snap = buildSnapshot(fresh);
+          const engActive = snap.engineRunning || snap.sourceConnected || snap.sourceReading || snap.processingActive || startedTargetsRef.current.has("engine");
           return {
-            ...base,
+            ...snap,
             engineRunning: engActive,
-            sourceConnected: engActive && base.sourceConnected,
-            sourceReading: engActive && base.sourceReading,
-            processingActive: engActive && base.processingActive,
-            stimulationActive: stimActive,
-            actuationActive: actActive,
+            stimulationStoppable: (snap.stimulationStoppable ?? snap.stimulationActive) || startedTargetsRef.current.has("stimulation"),
+            actuationStoppable: (snap.actuationStoppable ?? snap.actuationActive) || startedTargetsRef.current.has("actuation"),
           };
         },
       });
@@ -227,15 +305,15 @@ export function useSessionRunner(consoleCtx: ConsoleContextValue): SessionRunner
       setProgress(null);
       setPhase("idle");
     }
-  }, []);
+  }, [clearNotice, t]);
 
   const anyRunning =
     !!engine.data?.running ||
-    !!(runtimeControls.stimulation.data?.active || runtimeControls.stimulation.data?.process_alive) ||
-    !!(runtimeControls.actuation.data?.active || runtimeControls.actuation.data?.process_alive);
+    moduleActivity("stimulation", { stimulation: runtimeControls.stimulation.data, runtimeStatus: consoleCtx.runtime.status }).started ||
+    moduleActivity("actuation", { actuation: runtimeControls.actuation.data, runtimeStatus: consoleCtx.runtime.status }).started;
 
   return {
-    phase, progress, failures, anyRunning, startSession, stopSession,
-    dismissFailures: () => setFailures([]),
+    phase, progress, failures, skipped, notice, anyRunning, startSession, stopSession,
+    dismissFailures: () => { setFailures([]); setSkipped([]); },
   };
 }

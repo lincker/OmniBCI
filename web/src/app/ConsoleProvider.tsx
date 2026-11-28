@@ -1,6 +1,7 @@
 /** Shared workbench controller context eliminating multi-layer prop drilling. */
 import { createContext, useContext, type ReactNode } from "react";
 import type { EngineStatus } from "../api/client";
+import type { SessionRunnerController } from "../features/session/useSessionRunner";
 import type { AcquisitionController } from "../hooks/useAcquisition";
 import type { CurrentConfigurationController } from "../hooks/useCurrentConfiguration";
 import type { usePoll } from "../hooks/usePoll";
@@ -16,6 +17,7 @@ export interface ConsoleContextValue {
   acquisition: AcquisitionController;
   runtimeControls: RuntimeControls;
   feed: ResultsFeed;
+  runner?: SessionRunnerController;
 }
 
 const ConsoleContext = createContext<ConsoleContextValue | null>(null);

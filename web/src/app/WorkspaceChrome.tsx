@@ -1,6 +1,7 @@
-/** Activity rail, settings navigation, interface preferences, and session failure banner helpers for App. */
+/** Activity rail, settings navigation, interface preferences, and session failure banner components. */
+import { useConsole } from "./ConsoleProvider";
 import type { SessionRunnerController } from "../features/session/useSessionRunner";
-import { useI18n, type Language, type Translate } from "../i18n";
+import { useI18n, type Language } from "../i18n";
 import { WorkbenchIcon as Icon } from "../WorkbenchIcon";
 import type { SettingsPageId, WorkspaceSpace } from "./routes";
 
@@ -11,11 +12,14 @@ const settingsPages: readonly [SettingsPageId, "app.general" | "app.logs", "sett
   ["logs", "app.logs", "profile"],
 ];
 
-export function renderActivityRail(
-  t: Translate,
-  activeSpace: WorkspaceSpace,
-  onNavigate: (space: WorkspaceSpace, settingsPage?: SettingsPageId) => void,
-) {
+export function ActivityRail({
+  activeSpace,
+  onNavigate,
+}: {
+  activeSpace: WorkspaceSpace;
+  onNavigate: (space: WorkspaceSpace, settingsPage?: SettingsPageId) => void;
+}) {
+  const { t } = useI18n();
   return (
     <nav className="activity-bar" aria-label={t("app.workspaces")}>
       {([["session", "app.session", "play"], ["results", "app.results", "results"], ["plugins", "app.plugins", "plug"]] as const).map(([space, label, icon]) => (
@@ -28,6 +32,7 @@ export function renderActivityRail(
           onClick={() => onNavigate(space)}
         >
           <Icon name={icon} />
+          <span className="activity-label">{t(label)}</span>
         </button>
       ))}
       <div className="activity-bottom">
@@ -39,17 +44,21 @@ export function renderActivityRail(
           onClick={() => onNavigate("settings", "general")}
         >
           <Icon name="gear" />
+          <span className="activity-label">{t("app.settings")}</span>
         </button>
       </div>
     </nav>
   );
 }
 
-export function renderSettingsNavigation(
-  t: Translate,
-  page: SettingsPageId,
-  onNavigatePage: (page: SettingsPageId) => void,
-) {
+export function SettingsNavigation({
+  page,
+  onNavigatePage,
+}: {
+  page: SettingsPageId;
+  onNavigatePage: (page: SettingsPageId) => void;
+}) {
+  const { t } = useI18n();
   return (
     <>
       <div className="explorer-heading">{t("app.preferences")}</div>
@@ -69,13 +78,18 @@ export function renderSettingsNavigation(
   );
 }
 
-export function renderInterfacePreferences(
-  t: Translate,
-  language: Language,
-  setLanguage: (next: Language) => void,
-  appearance: Appearance,
-  setAppearance: (next: Appearance) => void,
-) {
+export function InterfacePreferences({
+  language,
+  setLanguage,
+  appearance,
+  setAppearance,
+}: {
+  language: Language;
+  setLanguage: (next: Language) => void;
+  appearance: Appearance;
+  setAppearance: (next: Appearance) => void;
+}) {
+  const { t } = useI18n();
   return (
     <div className="setting-group">
       <h2>{t("app.interface")}</h2>
@@ -95,14 +109,21 @@ export function renderInterfacePreferences(
   );
 }
 
-export function SessionFailureBanner({ runner }: { runner: SessionRunnerController }) {
+export function SessionFailureBanner({ runner: runnerProp }: { runner?: SessionRunnerController } = {}) {
   const { t } = useI18n();
-  if (runner.failures.length === 0) return null;
+  const consoleCtx = useConsole();
+  const runner = runnerProp ?? consoleCtx.runner;
+  if (!runner || runner.failures.length === 0) return null;
   return (
     <div className="session-failure-banner" role="alert">
       <div>
         <strong className="error">{t("session.partialFailure")}</strong>
         <ul>{runner.failures.map((f) => <li key={f.id}><strong>{f.label}:</strong> {f.error}</li>)}</ul>
+        {runner.skipped.length > 0 && (
+          <p className="meta">
+            {t("session.skippedAfterEngine", { modules: runner.skipped.map((s) => s.label).join(", ") })}
+          </p>
+        )}
       </div>
       <div className="node-actions">
         <button type="button" className="primary" disabled={runner.phase !== "idle"} onClick={() => void runner.startSession()}>

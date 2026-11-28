@@ -1,48 +1,31 @@
 /** Top-bar preflight readiness chip and popover with one-click drawer navigation. */
 import { useState } from "react";
-import { configurationModules, type ConfigurationModule } from "../../api/plugin-config";
-import type { ConsoleContextValue } from "../../app/ConsoleProvider";
-import { derivePreflightReport } from "../../domain/preflight";
-import { currentBindings } from "../../hooks/useCurrentConfiguration";
+import type { ConfigurationModule } from "../../api/plugin-config";
 import { useI18n } from "../../i18n";
 import { Popover, StatusRing } from "../../shared/ui";
 import { WorkbenchIcon as Icon } from "../../WorkbenchIcon";
+import { usePreflight, type PreflightView } from "./usePreflight";
 
 export function PreflightPopover({
-  consoleCtx,
+  report: reportProp,
+  open: controlledOpen,
+  onOpenChange,
   onConfigure,
 }: {
-  consoleCtx: ConsoleContextValue;
+  report?: PreflightView;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
   onConfigure: (module: ConfigurationModule, slot: string) => void;
 }) {
   const { t } = useI18n();
-  const [open, setOpen] = useState(false);
-  const { current, runtimeControls } = consoleCtx;
-
-  const readyByModule = Object.fromEntries(
-    configurationModules.map((mod) => [mod, runtimeControls.readyFor(mod)]),
-  ) as Record<ConfigurationModule, boolean>;
-
-  const conflictedByModule = Object.fromEntries(
-    configurationModules.map((mod) => [mod, !!current.modules[mod].conflicted]),
-  ) as Record<ConfigurationModule, boolean>;
-
-  const bindingsByModule = Object.fromEntries(
-    configurationModules.map((mod) => [
-      mod,
-      currentBindings(mod, current.entries, current.filterOrder, current.modules[mod].activation),
-    ]),
-  ) as Record<ConfigurationModule, ReturnType<typeof currentBindings>>;
-
-  const report = derivePreflightReport({
-    readyByModule,
-    conflictedByModule,
-    bindingsByModule,
-    entries: current.entries,
-    settings: current.settings,
-    validationError: current.validationError,
-    t,
-  });
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const derivedReport = usePreflight();
+  const report = reportProp ?? derivedReport;
+  const open = controlledOpen ?? uncontrolledOpen;
+  const setOpen = (next: boolean) => {
+    if (onOpenChange) onOpenChange(next);
+    else setUncontrolledOpen(next);
+  };
 
   const chipLabel = report.allReady
     ? t("preflight.ready")
@@ -58,7 +41,7 @@ export function PreflightPopover({
           type="button"
           className={`ui-pill ${report.allReady ? "ui-pill-ok" : "ui-pill-warn"}`}
           aria-expanded={open}
-          onClick={() => setOpen((prev) => !prev)}
+          onClick={() => setOpen(!open)}
         >
           {report.allReady ? <Icon name="check" /> : <StatusRing tone="warn" />}
           <span>{chipLabel}</span>

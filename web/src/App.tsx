@@ -6,10 +6,9 @@ import { formatHashRoute, parseHashRoute, type RouteState, type SettingsPageId, 
 import { StatusBar } from "./app/StatusBar";
 import { TopBar } from "./app/TopBar";
 import {
-  renderActivityRail,
-  renderInterfacePreferences,
-  renderSettingsNavigation,
-  SessionFailureBanner,
+  ActivityRail,
+  InterfacePreferences,
+  SettingsNavigation,
   type Appearance,
 } from "./app/WorkspaceChrome";
 import { usePoll } from "./hooks/usePoll";
@@ -75,8 +74,9 @@ export default function App({
   const current = useCurrentConfiguration(runtime.status?.accepted, runtime.completedRestorations);
   const acquisition = useAcquisition(runtime, engine.refresh, current);
   const runtimeControls = useRuntimeControls(runtime, current, acquisition, engine, feed.stimulationStatus);
-  const consoleValue = { connected, engine, runtime, current, acquisition, runtimeControls, feed };
-  const runner = useSessionRunner(consoleValue);
+  const baseConsole = { connected, engine, runtime, current, acquisition, runtimeControls, feed };
+  const runner = useSessionRunner(baseConsole);
+  const consoleValue = { ...baseConsole, runner };
 
   useEffect(() => {
     if (connected && !wasConnected.current) {
@@ -144,25 +144,29 @@ export default function App({
     return () => window.removeEventListener("hashchange", onHashChange);
   }, [currentHash, applyRoute]);
 
-  const settingsNav = renderSettingsNavigation(t, route.settingsPage, (page) => navigateSpace("settings", page));
-  const preferences = renderInterfacePreferences(t, language, setLanguage, appearance, setAppearance);
+  const settingsNav = (
+    <SettingsNavigation page={route.settingsPage} onNavigatePage={(page) => navigateSpace("settings", page)} />
+  );
+  const preferences = (
+    <InterfacePreferences language={language} setLanguage={setLanguage} appearance={appearance} setAppearance={setAppearance} />
+  );
 
   return (
-    <div
-      className="workbench"
-      onKeyDown={(event) => {
-        if (event.defaultPrevented || (event.target as HTMLElement).closest?.("dialog")) return;
-        if ((event.ctrlKey || event.metaKey) && event.key === ",") { event.preventDefault(); navigateSpace("settings", "general"); }
-      }}
-    >
-      <a className="skip-link" href="#editor-content" onClick={(e) => { e.preventDefault(); focusEditor(); }}>{t("app.skipToEditor")}</a>
-      <TopBar connected={connected} spaceLabel={spaceLabel} consoleCtx={consoleValue} runner={runner} onConfigureModule={openModuleDrawer}>
-        {children}
-      </TopBar>
+    <ConsoleProvider value={consoleValue}>
+      <div
+        className="workbench"
+        onKeyDown={(event) => {
+          if (event.defaultPrevented || (event.target as HTMLElement).closest?.("dialog")) return;
+          if ((event.ctrlKey || event.metaKey) && event.key === ",") { event.preventDefault(); navigateSpace("settings", "general"); }
+        }}
+      >
+        <a className="skip-link" href="#editor-content" onClick={(e) => { e.preventDefault(); focusEditor(); }}>{t("app.skipToEditor")}</a>
+        <TopBar onConfigureModule={openModuleDrawer}>
+          {children}
+        </TopBar>
 
-      <ConsoleProvider value={consoleValue}>
         <div className="workbench-body">
-          {renderActivityRail(t, route.space, navigateSpace)}
+          <ActivityRail activeSpace={route.space} onNavigate={navigateSpace} />
           <main className="editor-workspace" ref={main} id="editor-content" tabIndex={-1}>
             <RuntimeConfigurationStatus runtime={runtime} />
             <fieldset className="desktop-control-guard" disabled={!connected}>
@@ -171,7 +175,6 @@ export default function App({
                   <SessionPage
                     activeDrawer={route.drawer}
                     drawerSlot={drawerSlot}
-                    banner={<SessionFailureBanner runner={runner} />}
                     onOpenModule={openModuleDrawer}
                     onCloseDrawer={() => applyRoute({ ...route, drawer: null })}
                     onResults={() => navigateSpace("results")}
@@ -189,20 +192,20 @@ export default function App({
             </fieldset>
           </main>
         </div>
-      </ConsoleProvider>
 
-      <StatusBar feed={feed} engine={engine} acquisition={acquisition} busy={busy} dirty={dirty} spaceLabel={spaceLabel} />
-      {connected && pendingRoute && (
-        <ConfigDialog
-          title={t("app.unsaved")}
-          message={t("app.discardQuestion")}
-          confirmLabel={t("app.discard")}
-          cancelLabel={t("app.keepEditing")}
-          onCancel={() => setPendingRoute(null)}
-          onConfirm={() => { setDirty(false); setRoute(pendingRoute); setPendingRoute(null); }}
-        />
-      )}
-      <RuntimeConfigurationReview runtime={runtime} />
-    </div>
+        <StatusBar feed={feed} engine={engine} acquisition={acquisition} busy={busy} dirty={dirty} spaceLabel={spaceLabel} />
+        {connected && pendingRoute && (
+          <ConfigDialog
+            title={t("app.unsaved")}
+            message={t("app.discardQuestion")}
+            confirmLabel={t("app.discard")}
+            cancelLabel={t("app.keepEditing")}
+            onCancel={() => setPendingRoute(null)}
+            onConfirm={() => { setDirty(false); setRoute(pendingRoute); setPendingRoute(null); }}
+          />
+        )}
+        <RuntimeConfigurationReview runtime={runtime} />
+      </div>
+    </ConsoleProvider>
   );
 }

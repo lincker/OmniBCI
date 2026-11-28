@@ -1,9 +1,8 @@
-/** Pure preflight readiness checklist derivation (zero React dependencies). */
+/** Pure preflight readiness checklist derivation (zero React or hooks dependencies). */
 import type { ConfigurationModule } from "../api/plugin-config";
 import type { ModuleConfigurationRequest } from "../api/runtime-config";
-import type { CurrentPluginConfiguration } from "../hooks/useCurrentConfiguration";
 import type { Translate } from "../i18n";
-import { recordingPathMissing, validateModuleEntries } from "./module-state";
+import { recordingPathMissing, validateModuleEntries, type CurrentPluginConfiguration } from "./module-state";
 
 export type PreflightItemStatus = "ok" | "missing" | "optional";
 

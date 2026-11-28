@@ -71,8 +71,23 @@ function elements(tree) {
   return React.isValidElement(tree) ? [tree, ...elements(tree.props.children)] : [];
 }
 const component = (h, name) => elements(h.tree).find((item) => item.type.name === name);
+const workbench = (h) => elements(h.tree).find((item) => item.props?.className === "workbench");
 const consoleCtx = (h) => component(h, "ConsoleProvider").props.value;
-const navigation = (h, label) => elements(h.tree).find((item) => item.type === "button" && item.props["aria-label"] === label);
+const navigation = (h, label) => {
+  const rail = component(h, "ActivityRail");
+  if (rail) {
+    const dispatcher = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
+    const previous = dispatcher.current;
+    dispatcher.current = { useContext: () => english };
+    try {
+      const rendered = rail.type(rail.props);
+      return elements(rendered).find((item) => item.type === "button" && item.props["aria-label"] === label);
+    } finally {
+      dispatcher.current = previous;
+    }
+  }
+  return elements(h.tree).find((item) => item.type === "button" && item.props["aria-label"] === label);
+};
 
 async function withApp(action, { desktopMode = false, applying = false, connected = true } = {}) {
   const original = Object.fromEntries(["window", "document", "location", "localStorage", "WebSocket", "fetch"].map((key) => [key, globalThis[key]]));
@@ -116,7 +131,7 @@ for (const trigger of ["workspace", "hash", "shortcut"]) {
       await h.settle();
       if (trigger === "workspace") navigation(h, "Results").props.onClick();
       else if (trigger === "hash") { window.location.hash = "#run"; listeners.get("hashchange")(); }
-      else h.tree.props.onKeyDown({ ctrlKey: true, key: ",", target: {}, preventDefault() {} });
+      else workbench(h).props.onKeyDown({ ctrlKey: true, key: ",", target: {}, preventDefault() {} });
       await h.settle();
       assert.equal(component(h, "ConfigDialog"), undefined);
       assert.equal(window.location.hash, trigger === "shortcut" ? "#general" : trigger === "workspace" ? "#results" : "#session");
@@ -129,7 +144,7 @@ for (const trigger of ["workspace", "hash", "shortcut"]) {
 
 test("host settings still require an explicit discard before navigation", async () => {
   await withApp(async ({ h }) => {
-    h.tree.props.onKeyDown({ ctrlKey: true, key: ",", target: {}, preventDefault() {} }); await h.settle();
+    workbench(h).props.onKeyDown({ ctrlKey: true, key: ",", target: {}, preventDefault() {} }); await h.settle();
     component(h, "ConfigCard").props.onDirtyChange(true); await h.settle();
     navigation(h, "Session").props.onClick(); await h.settle();
     assert.equal(window.location.hash, "#general");
@@ -184,7 +199,7 @@ test("navigation focuses the new page while preserving current configuration", a
 test("settings shortcuts ignore handled events and keys inside dialogs", async () => {
   await withApp(async ({ h, focusEvents }) => {
     for (const event of [{ defaultPrevented: true, target: {} }, { target: { closest: () => ({}) } }]) {
-      h.tree.props.onKeyDown({ ctrlKey: true, key: ",", preventDefault() { assert.fail("Dialog shortcut was intercepted"); }, ...event });
+      workbench(h).props.onKeyDown({ ctrlKey: true, key: ",", preventDefault() { assert.fail("Dialog shortcut was intercepted"); }, ...event });
       await h.settle();
       assert.equal(window.location.hash, "#acquisition");
     }

@@ -260,11 +260,14 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  flex-wrap: wrap;
 }
 .node-restart-banner button {
   min-height: 22px;
   padding: 1px 7px;
   font-size: 11px;
+  white-space: nowrap;
+  flex: none;
 }
 
 /* ConfigDrawer & PresetBar */

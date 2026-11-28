@@ -48,18 +48,13 @@ export const PIPELINE_STEPS: readonly {
 ];
 
 export function derivePipelineOverview(params: {
-  engineAvailable: boolean;
-  engineRunning: boolean;
   configuredByModule: Record<ConfigurationModule, boolean>;
   modules: Record<ConfigurationModule, ModuleSnapshotForPipeline>;
   t: Translate;
 }): {
   steps: PipelineStepView[];
-  engineNext: boolean;
-  nextStep: ConfigurationModule | null;
-  allDone: boolean;
 } {
-  const { engineAvailable, engineRunning, configuredByModule, modules, t } = params;
+  const { configuredByModule, modules, t } = params;
 
   const steps: PipelineStepView[] = PIPELINE_STEPS.map((step) => {
     const state = modules[step.id];
@@ -104,11 +99,5 @@ export function derivePipelineOverview(params: {
     };
   });
 
-  const engineNext = engineAvailable && !engineRunning;
-  const nextStep = engineNext
-    ? null
-    : steps.find((step) => !step.optional && step.configured && !step.done)?.id ?? null;
-  const allDone = engineAvailable && engineRunning && !nextStep;
-
-  return { steps, engineNext, nextStep, allDone };
+  return { steps };
 }

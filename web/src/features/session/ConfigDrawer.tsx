@@ -17,7 +17,7 @@ import { translatePluginName, useI18n } from "../../i18n";
 import { ModuleRuntime } from "../../ModuleRuntime";
 import { ProcessingInput } from "../../ProcessingInput";
 import { SchemaForm } from "../../SchemaForm";
-import { Drawer } from "../../shared/ui";
+import { Disclosure, Drawer } from "../../shared/ui";
 import { DrawerAdvancedSettings } from "./DrawerAdvancedSettings";
 import { DrawerFilterChain } from "./DrawerFilterChain";
 import { PresetBar } from "./PresetBar";
@@ -87,6 +87,30 @@ export function ConfigDrawer({
     finally { setLoadingAccepted(false); }
   };
 
+  const hasLoadedPreset = !!editor.profile && !noTrigger;
+  const pluginPicker = (
+    <section className="drawer-section">
+      <label className="setting-row">
+        <span className="setting-label">{t("profiles.pluginAndVersion")}</span>
+        <select
+          aria-label={t("profiles.pluginAndVersion")}
+          value={editor.plugin}
+          disabled={busy}
+          onChange={(e) => setEditor(e.target.value === "" ? { ...emptyCurrentConfiguration, sourceOrigin: "new" } : editorFromProfile(undefined, definitions, e.target.value, profiles))}
+        >
+          {slot.kind === "trigger" && <option value="">{t("profiles.noTrigger")}</option>}
+          {definitions.map((item) => (
+            <option key={selectionKey(item.selection)} value={selectionKey(item.selection)}>
+              {translatePluginName(selectionId(item.selection), item.label, t)}
+              {item.available ? "" : t("profiles.platformUnavailable")}
+            </option>
+          ))}
+        </select>
+        {definition && <span className="setting-detail">v{definition.selection.version} · {definition.selection.package_id}/{definition.selection.contribution_id}</span>}
+      </label>
+    </section>
+  );
+
   return (
     <Drawer
       open={connected}
@@ -143,27 +167,6 @@ export function ConfigDrawer({
           </div>
         )}
 
-        <section className="drawer-section">
-          <label className="setting-row">
-            <span className="setting-label">{t("profiles.pluginAndVersion")}</span>
-            <select
-              aria-label={t("profiles.pluginAndVersion")}
-              value={editor.plugin}
-              disabled={busy}
-              onChange={(e) => setEditor(e.target.value === "" ? { ...emptyCurrentConfiguration, sourceOrigin: "new" } : editorFromProfile(undefined, definitions, e.target.value, profiles))}
-            >
-              {slot.kind === "trigger" && <option value="">{t("profiles.noTrigger")}</option>}
-              {definitions.map((item) => (
-                <option key={selectionKey(item.selection)} value={selectionKey(item.selection)}>
-                  {translatePluginName(selectionId(item.selection), item.label, t)}
-                  {item.available ? "" : t("profiles.platformUnavailable")}
-                </option>
-              ))}
-            </select>
-            {definition && <span className="setting-detail">v{definition.selection.version} · {definition.selection.package_id}/{definition.selection.contribution_id}</span>}
-          </label>
-        </section>
-
         {!noTrigger && (
           <PresetBar
             editor={editor} profiles={pluginProfiles} dirty={dirty} busy={busy} saveDisabled={saveDisabled} canReset={!!definition?.schema}
@@ -172,6 +175,8 @@ export function ConfigDrawer({
             onReset={() => setEditor(editorFromProfile(undefined, definitions, editor.plugin, profiles))}
           />
         )}
+
+        {!hasLoadedPreset && pluginPicker}
 
         {slot.kind === "filter" && (
           <DrawerFilterChain
@@ -230,20 +235,23 @@ export function ConfigDrawer({
           </section>
         )}
 
-        <DrawerAdvancedSettings
-          module={module}
-          profile={editor.profile}
-          busy={busy}
-          current={current}
-          runtime={runtime}
-          validationError={moduleValidation}
-          onProfileRestored={(restored) => { setEditor(editorFromProfile(restored, definitions)); void reload(); }}
-        />
-
-        <section className="drawer-section">
-          <h3>{t("drawer.runtimeControl")}</h3>
-          <ModuleRuntime module={module} controls={runtimeControls} disabled={busy} />
-        </section>
+        <Disclosure title={t("drawer.pluginAndControls")} className="drawer-section">
+          {hasLoadedPreset && pluginPicker}
+          <DrawerAdvancedSettings
+            module={module}
+            profile={editor.profile}
+            busy={busy}
+            current={current}
+            runtime={runtime}
+            validationError={moduleValidation}
+            embedded={true}
+            onProfileRestored={(restored) => { setEditor(editorFromProfile(restored, definitions)); void reload(); }}
+          />
+          <section className="drawer-section">
+            <h3>{t("drawer.runtimeControl")}</h3>
+            <ModuleRuntime module={module} controls={runtimeControls} disabled={busy} />
+          </section>
+        </Disclosure>
 
         {dialog && <ConfigDialog {...dialog} onCancel={() => setDialog(null)} />}
       </div>

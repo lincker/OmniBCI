@@ -12,6 +12,7 @@ const {
   derivePipelineOverview,
   derivePreflightReport,
   isIndependentModule,
+  moduleActivity,
   processingInputErrors,
   recordingPathMissing,
   schemaErrors,
@@ -27,6 +28,46 @@ test("independent output classification separates stimulation/actuation from eng
   assert.equal(isIndependentModule("actuation"), true);
   assert.equal(isIndependentModule("acquisition"), false);
   assert.equal(isIndependentModule("processing"), false);
+});
+
+test("moduleActivity aligns active, started, connected, and stoppable across all module edge cases", () => {
+  // External stimulation connected but not yet enabled: not active/started (can start), but stoppable.
+  assert.deepEqual(
+    moduleActivity("stimulation", {
+      stimulation: { active: false, connected: true, process_alive: false, engine_linked: false, paradigm: null },
+    }),
+    { active: false, started: false, connected: true, stoppable: true },
+  );
+  // Managed stimulation launching (process alive, active=true, waiting for peer connect): started & stoppable, not yet active.
+  assert.deepEqual(
+    moduleActivity("stimulation", {
+      stimulation: { active: true, connected: false, process_alive: true, engine_linked: false, paradigm: "p" },
+    }),
+    { active: false, started: true, connected: false, stoppable: true },
+  );
+  // Prepared external actuation: stoppable but not started.
+  assert.deepEqual(
+    moduleActivity("actuation", {
+      actuation: { active: false, connected: false, process_alive: false, engine_linked: false, effector: null },
+      runtimeStatus: { running: false, generation: null, accepted: {}, applied: null, operations: {}, recovery: {}, errors: {}, actuation_state: "prepared" },
+    }),
+    { active: false, started: false, connected: false, stoppable: true },
+  );
+  // Acquisition connected while engine stopped: connected & stoppable, not active.
+  assert.deepEqual(
+    moduleActivity("acquisition", {
+      engine: { running: false, acquisition_alive: true, processor_alive: false },
+      acquisition: { connected: true, streaming: false, connection_id: "c1" },
+    }),
+    { active: false, started: false, connected: true, stoppable: true },
+  );
+  // Processing active only when both engine running and processor_alive.
+  assert.deepEqual(
+    moduleActivity("processing", {
+      engine: { running: true, acquisition_alive: true, processor_alive: true },
+    }),
+    { active: true, started: true, connected: true, stoppable: true },
+  );
 });
 
 test("stimulation running before engine reports waitingForEngine until engine_linked is true", () => {
@@ -86,25 +127,132 @@ test("stimulation running before engine reports waitingForEngine until engine_li
   assert.equal(linked.engineLinked, true);
 });
 
-test("pipeline overview derives nextStep, optional actuation, and engineNext accurately", () => {
+test("deriveModuleState covers acquisition, processing, and independent output action states", () => {
+  const baseInput = (overrides) => ({
+    name: "acquisition",
+    engine: { data: { running: true, acquisition_alive: true, processor_alive: false, stimulation_connected: false, actuation_connected: false }, error: null },
+    acquisition: { data: { connected: true, streaming: true, connection_id: "c1" }, error: null, readPending: false, stopReadPending: false },
+    stimulation: { data: { active: false, connected: false, engine_linked: false, process_alive: false, paradigm: null }, error: null },
+    actuation: { data: { active: false, connected: false, engine_linked: false, process_alive: false, effector: null }, error: null },
+    runtimeStatus: {
+      running: true,
+      generation: "g1",
+      accepted: { engine: null, acquisition: "r1", processing: "r1", stimulation: "r1", actuation: "r1" },
+      applied: { engine: null, acquisition: "r1", processing: "r1", stimulation: "r1", actuation: "r1" },
+      operations: {},
+      recovery: {},
+      errors: {},
+    },
+    runtimeError: null,
+    runtimeState: { inProgress: false, uncertain: false, recoveryRequired: false },
+    accepted: { module: "acquisition", revision: "r1", settings: {}, bindings: [] },
+    bindings: [],
+    entries: {},
+    settings: {},
+    changed: false,
+    readyForModule: true,
+    matchesApplied: true,
+    matchesAccepted: true,
+    currentReason: null,
+    moduleValidationError: null,
+    operationReason: () => null,
+    pendingModule: false,
+    enginePending: false,
+    startPending: false,
+    stopPending: false,
+    readActionPending: false,
+    stopReadActionPending: false,
+    t,
+    ...overrides,
+  });
+
+  const cases = [
+    {
+      label: "acquisition streaming blocks disconnect until stop reading and flags restartNeeded when edited",
+      input: baseInput({
+        name: "acquisition",
+        bindings: [{ slot: "acquisition.source", selection: { package_id: "OmniBCI.file_reader", contribution_id: "default", version: "0.1.0" }, parameters: { data_file_path: "/a.cnt" } }],
+        changed: true,
+      }),
+      expect: {
+        startLabel: "run.connect",
+        stopLabel: "run.disconnect",
+        startReason: t("run.reason.alreadyConnected"),
+        stopReason: t("run.reason.stopReading"),
+        readReason: t("run.reason.alreadyReading"),
+        stopReadReason: null,
+        restartNeeded: true,
+        reading: true,
+      },
+    },
+    {
+      label: "processing missing epoch detector explains missing detector and disables stop when idle",
+      input: baseInput({
+        name: "processing",
+        bindings: [{ slot: "processing.decoder", selection: { package_id: "OmniBCI.classic40_cca", contribution_id: "default", version: "0.1.0" }, parameters: {} }],
+      }),
+      expect: {
+        startLabel: "run.startProcessing",
+        stopLabel: "run.stopProcessing",
+        startReason: t("run.reason.missingDetector"),
+        stopReason: t("run.reason.processingStopped"),
+        restartNeeded: false,
+      },
+    },
+    {
+      label: "external stimulation connected but inactive offers Enable stimulation and Stop stimulation",
+      input: baseInput({
+        name: "stimulation",
+        stimulation: { data: { active: false, connected: true, engine_linked: false, process_alive: false, paradigm: null }, error: null },
+        bindings: [{ slot: "stimulation.paradigm", selection: { package_id: "OmniBCI.classic40SSVEP", contribution_id: "default", version: "0.1.0" }, parameters: {} }],
+        settings: { stimulation: { "STIMULATION.auto_spawn": false } },
+      }),
+      expect: {
+        startLabel: "run.enableStimulation",
+        stopLabel: "run.stopStimulation",
+        startReason: null,
+        stopReason: null,
+        status: t("runtime.connected"),
+      },
+    },
+    {
+      label: "external actuation not connected offers Prepare external actuation when effector is selected",
+      input: baseInput({
+        name: "actuation",
+        bindings: [{ slot: "actuation.effector", selection: { package_id: "OmniBCI.log_effector", contribution_id: "default", version: "0.1.0" }, parameters: {} }],
+        settings: { actuation: { "ACTUATION.auto_spawn": false } },
+      }),
+      expect: {
+        startLabel: "run.prepareExternalActuation",
+        stopLabel: "run.stopActuation",
+        startReason: null,
+        stopReason: t("run.reason.actuationStopped"),
+      },
+    },
+  ];
+
+  for (const item of cases) {
+    const derived = deriveModuleState(item.input);
+    for (const [key, expected] of Object.entries(item.expect)) {
+      assert.equal(derived[key], expected, `${item.label} -> ${key}`);
+    }
+  }
+});
+
+test("pipeline overview derives step phases and optional actuation accurately", () => {
   const idle = {
     active: false, connected: false, reading: false, readingLabel: "Not reading",
     status: "Stopped", progress: null, startPending: false, stopPending: false, hasError: false,
   };
   const stopped = derivePipelineOverview({
-    engineAvailable: true,
-    engineRunning: false,
     configuredByModule: { acquisition: true, processing: true, stimulation: true, actuation: false },
     modules: { acquisition: idle, processing: idle, stimulation: idle, actuation: idle },
     t,
   });
-  assert.equal(stopped.engineNext, true);
-  assert.equal(stopped.nextStep, null);
   assert.equal(stopped.steps.find((s) => s.id === "actuation").phase, "unconfigured");
+  assert.equal(stopped.steps.find((s) => s.id === "acquisition").phase, "waiting");
 
   const midRun = derivePipelineOverview({
-    engineAvailable: true,
-    engineRunning: true,
     configuredByModule: { acquisition: true, processing: true, stimulation: true, actuation: false },
     modules: {
       acquisition: { ...idle, active: true, connected: true, reading: true, readingLabel: "Reading" },
@@ -114,9 +262,9 @@ test("pipeline overview derives nextStep, optional actuation, and engineNext acc
     },
     t,
   });
-  assert.equal(midRun.engineNext, false);
-  assert.equal(midRun.nextStep, "processing");
-  assert.equal(midRun.allDone, false);
+  assert.equal(midRun.steps.find((s) => s.id === "acquisition").phase, "done");
+  assert.equal(midRun.steps.find((s) => s.id === "processing").phase, "waiting");
+  assert.equal(midRun.steps.find((s) => s.id === "stimulation").phase, "done");
 });
 
 test("preflight report flags missing recording paths and treats unconfigured actuation as optional", () => {
@@ -168,11 +316,11 @@ test("buildTrialBatch expands target sequences across repetitions and rejects in
   assert.deepEqual(buildTrialBatch(controls, { targets: "1", reps: "0" }), { ok: false, error: { name: "reps", label: "reps" } });
 });
 
-test("domain validators run without loading React components or CSS modules", () => {
+test("domain validators run without loading React components, hooks, or CSS modules", () => {
   assert.equal(
-    loadedBeforeI18n.some((id) => /react|SchemaForm|ProcessingInput|\.css/i.test(id)),
+    loadedBeforeI18n.some((id) => /react|SchemaForm|ProcessingInput|\/src\/hooks\/|\.css/i.test(id)),
     false,
-    `Unexpected UI/CSS modules loaded by domain: ${loadedBeforeI18n.join(", ")}`,
+    `Unexpected UI/hooks/CSS modules loaded by domain: ${loadedBeforeI18n.join(", ")}`,
   );
 
   const schema = {

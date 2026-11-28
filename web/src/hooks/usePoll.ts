@@ -15,13 +15,15 @@ export function usePoll<T>(fn: () => Promise<T>, intervalMs = 2000) {
   const fnRef = useRef(fn);
   fnRef.current = fn;
 
-  const fetchOnce = useCallback(async (): Promise<void> => {
+  const fetchOnce = useCallback(async (): Promise<T | null> => {
     const id = ++request.current;
     try {
       const value = await fnRef.current();
       if (id === request.current) { setData(value); setError(null); }
+      return value;
     } catch (e) {
       if (id === request.current) setError(e as Error);
+      return null;
     }
   }, []);
 

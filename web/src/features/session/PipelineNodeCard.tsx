@@ -80,10 +80,16 @@ export function PipelineNodeCard({
       : step.id === "acquisition" && state.reading ? state.stopRead
         : state.active ? state.stop : state.start;
 
-  const restartModule = async () => {
-    if (step.id === "acquisition" && state.reading) await state.stopRead.run();
-    await state.stop.run();
-    await state.start.run();
+  const restartBusy =
+    Boolean(state.restart?.pending) ||
+    state.stop.pending ||
+    state.start.pending ||
+    state.read.pending ||
+    state.stopRead.pending;
+
+  const restartModule = () => {
+    if (restartBusy) return;
+    void state.restart?.run();
   };
 
   const firstError = [
@@ -129,7 +135,7 @@ export function PipelineNodeCard({
       {step.restartNeeded && (
         <div className="node-restart-banner" role="status">
           <span>{t("session.restartNeeded")}</span>
-          <button type="button" onClick={() => void restartModule()}>
+          <button type="button" disabled={restartBusy} onClick={restartModule}>
             {t(step.id === "acquisition" ? "session.reconnectAction" : "session.restartAction")}
           </button>
         </div>
