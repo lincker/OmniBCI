@@ -38,7 +38,7 @@ Start the Server independently of either client:
 
 ```sh
 python -m omnibci.presentation.server --host 127.0.0.1 --port 8000
-npm --prefix frontend run dev
+npm --workspace web run dev
 ```
 
 Run those commands in separate terminals. Open the Web console at the address
@@ -179,15 +179,13 @@ their own notices in the app distribution.
 
 ## Local development
 
-Use Node.js 22.12 or newer and Python 3.14. Install the frontend and desktop tooling:
+Use Node.js 22.12 or newer and Python 3.14. Install the workspace tooling from the repository root:
 
 ```sh
-npm ci --prefix frontend
-npm ci --prefix desktop
-npm --prefix frontend run build
-npm --prefix desktop run build
-npm --prefix desktop run typecheck
-npm --prefix desktop test
+npm ci
+npm run build
+npm run typecheck
+npm test
 ```
 
 For fast iteration, install the server into a development environment and give
@@ -196,12 +194,12 @@ the desktop its **absolute** interpreter path:
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -e '.[dev]'
-OMNIBCI_DESKTOP_PYTHON="$PWD/.venv/bin/python" npm --prefix desktop run dev
+OMNIBCI_DESKTOP_PYTHON="$PWD/.venv/bin/python" npm --workspace desktop run dev
 ```
 
 In PowerShell, use `.venv\Scripts\python.exe` and set
-`$env:OMNIBCI_DESKTOP_PYTHON` to its absolute path before `npm --prefix desktop run dev`.
-For renderer hot reload, run `npm --prefix frontend run dev` separately and set
+`$env:OMNIBCI_DESKTOP_PYTHON` to its absolute path before `npm --workspace desktop run dev`.
+For renderer hot reload, run `npm --workspace web run dev` separately and set
 `OMNIBCI_DESKTOP_DEV_URL=http://localhost:5173`. That override is development-only.
 
 ## Build and verify an installable app
@@ -212,14 +210,13 @@ build environment, not the application runtime:
 
 ```sh
 python3 -m pip install uv==0.12.23
-npm ci --prefix frontend
-npm ci --prefix desktop
-npm --prefix frontend run build
+npm ci
+npm --workspace web run build
 python3 -B desktop/scripts/prepare-runtime.py
-npm --prefix desktop run package:dir
+npm --workspace desktop run package:dir
 python3 -B desktop/scripts/verify-runtime.py --packaged desktop/release
 node desktop/scripts/smoke.mjs --packaged desktop/release
-npm --prefix desktop run package
+npm --workspace desktop run package
 ```
 
 On a Linux build host install `libx11-dev`, the GUI/OpenGL libraries listed in the

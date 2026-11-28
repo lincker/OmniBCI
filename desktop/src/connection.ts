@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import WebSocket from "ws";
-import type { ConnectionInfo, ResultsEvent } from "./contracts.js";
+import type { ConnectionInfo, ResultsEvent } from "@omnibci/web/platform/contracts";
 
 type Fetch = (url: string, init?: RequestInit) => Promise<Response>;
 interface Target { url: string; token: string; instance: string; requireAuthentication: boolean }

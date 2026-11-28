@@ -1,7 +1,7 @@
 # Web and server contracts
 
-The React console in `frontend/` is shared by browsers and the Electron desktop
-application. The Python API owns configuration and runtime control. Acquisition
+The React console in `web/` (`@omnibci/web`) is shared by browsers and the Electron desktop
+application (`desktop/`), isolated behind a single `PlatformHost` port (`web/src/platform/contracts.ts`). The Python API owns configuration and runtime control. Acquisition
 and Signal Processing run in workers; Stimulation renders in a separate native
 process. The browser displays status and decoded results, and does not render the
 stimulus or process raw EEG.
@@ -149,7 +149,7 @@ clients must use Acquisition stream controls and `/results`.
 | `Ping` | No additional fields |
 
 The Python schema is `presentation/schemas/ws.py`; the manually maintained
-TypeScript mirror is `frontend/src/api/ws-types.ts`. Heavy epoch arrays are not
+TypeScript mirror is `web/src/api/ws-types.ts`. Heavy epoch arrays are not
 included. `TrialOutcome.to_dict()` supplies the classification fields, and
 `event_to_wire()` in `presentation/websockets/results.py` maps outbound events
 against those WebSocket schemas.
@@ -182,10 +182,10 @@ From the repository root, using the project Python environment:
 
 ```sh
 python scripts/export_openapi.py
-npm run codegen --prefix frontend
-npm run codegen:check --prefix frontend
-npm run typecheck --prefix frontend
-npm test --prefix frontend
+npm --workspace web run codegen
+npm --workspace web run codegen:check
+npm run typecheck
+npm test
 python -m pytest tests/presentation/test_results_router.py tests/presentation/test_websocket_results.py tests/presentation/test_openapi_contract.py
 ```
 

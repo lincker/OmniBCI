@@ -55,6 +55,82 @@ def copy_source(root, destination):
     shutil.copytree(root / "omnibci", destination / "omnibci", ignore=ignore)
 
 
+def canonical_name(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def parse_version_tuple(version):
+    match = re.match(r"^(\d+(?:\.\d+)*)", version.strip())
+    if not match:
+        raise ValueError(f"Unsupported version format: {version!r}")
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def compare_versions(left, right):
+    a = list(parse_version_tuple(left))
+    b = list(parse_version_tuple(right))
+    width = max(len(a), len(b))
+    a.extend([0] * (width - len(a)))
+    b.extend([0] * (width - len(b)))
+    return (a > b) - (a < b)
+
+
+def parse_lock_packages(lock_text):
+    return dict(re.findall(r"^([a-zA-Z0-9_.-]+)==([^\s;\\]+)", lock_text, re.MULTILINE))
+
+
+def validate_lock_requirements(project, lock_packages):
+    """Fail fast when locked versions drift from pyproject.toml runtime/stim pins."""
+    locked = {canonical_name(name): version for name, version in lock_packages.items()}
+    requirements = [
+        *project["project"].get("dependencies", ()),
+        *project["project"].get("optional-dependencies", {}).get("stim", ()),
+    ]
+    errors = []
+    for raw in requirements:
+        requirement = raw.split(";", 1)[0].strip()
+        match = re.match(r"^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(.*)$", requirement)
+        if not match:
+            continue
+        name = canonical_name(match.group(1))
+        specifiers = match.group(2).strip()
+        installed = locked.get(name)
+        if installed is None:
+            errors.append(f"{name}: missing from lock (requires {raw})")
+            continue
+        for clause in (item.strip() for item in specifiers.split(",") if item.strip()):
+            op_match = re.fullmatch(r"(==|!=|>=|<=|>|<)\s*(.+)", clause)
+            if not op_match:
+                continue
+            operator, target = op_match.groups()
+            if operator == "==":
+                ok = installed == target
+            elif operator == "!=":
+                ok = installed != target
+            else:
+                cmp = compare_versions(installed, target)
+                ok = {">=": cmp >= 0, "<=": cmp <= 0, ">": cmp > 0, "<": cmp < 0}[operator]
+            if not ok:
+                errors.append(f"{name}: lock has {installed}, pyproject.toml requires {clause}")
+    if errors:
+        raise RuntimeError("Runtime lock does not satisfy pyproject.toml:\n  " + "\n  ".join(errors))
+
+
+def build_environment(target, base=None):
+    environment = {
+        **(os.environ if base is None else base),
+        "UV_PYTHON_DOWNLOADS": "never",
+        "UV_LINK_MODE": "copy",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    if target.startswith("darwin-"):
+        environment["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
+        cxxflags = environment.get("CXXFLAGS", "").strip()
+        if not re.search(r"(?:^|\s)-std=", cxxflags):
+            environment["CXXFLAGS"] = f"{cxxflags} -std=c++17".strip()
+    return environment
+
+
 def main():
     versions = json.loads((INPUTS / "versions.json").read_text())
     parser = argparse.ArgumentParser(description=__doc__)
@@ -71,6 +147,15 @@ def main():
     installed_uv = subprocess.check_output([uv, "--version"], text=True).split()[1]
     if installed_uv != versions["uvVersion"]:
         parser.error(f"Expected uv {versions['uvVersion']}; found {installed_uv}")
+    lock = INPUTS / "locks" / f"{args.target}.txt"
+    packages = parse_lock_packages(lock.read_text())
+    if not packages or "pytest" in packages or "omnibci" in packages:
+        raise RuntimeError("Runtime dependency lock is empty or contains development/project requirements")
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    validate_lock_requirements(project, packages)
+    package = json.loads((DESKTOP / "package.json").read_text())
+    if package["version"] != project["project"]["version"]:
+        raise RuntimeError("Desktop and server application versions must match")
     output = args.output.resolve()
     if output.exists() and any(output.iterdir()) and not (output / "runtime-manifest.json").is_file():
         parser.error(f"Refusing to replace an unrecognized directory: {output}")
@@ -87,20 +172,14 @@ def main():
     )
     archive = cache / archive_name
     download(url, archive, config["sha256"])
-    lock = INPUTS / "locks" / f"{args.target}.txt"
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     dirty = bool(subprocess.check_output([
         "git", "status", "--porcelain", "--untracked-files=normal", "--",
-        "omnibci", "pyproject.toml", "desktop", "frontend",
+        "omnibci", "pyproject.toml", "desktop", "web",
     ], cwd=ROOT, text=True).strip())
-    packages = dict(re.findall(r"^([a-zA-Z0-9_.-]+)==([^\s;\\]+)", lock.read_text(), re.MULTILINE))
-    if not packages or "pytest" in packages or "omnibci" in packages:
-        raise RuntimeError("Runtime dependency lock is empty or contains development/project requirements")
     # Only these reviewed extensions may build from their hashed source archives.
     wheel_only = ",".join(sorted(set(packages) - set(versions["sourceBuilds"])))
-    environment = {**os.environ, "UV_PYTHON_DOWNLOADS": "never", "UV_LINK_MODE": "copy", "PYTHONDONTWRITEBYTECODE": "1"}
-    if args.target.startswith("darwin-"):
-        environment["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
+    environment = build_environment(args.target)
     with tempfile.TemporaryDirectory(prefix=".runtime-", dir=output.parent) as temporary:
         work = Path(temporary)
         stage = work / "resources"
@@ -132,10 +211,6 @@ def main():
         run([uv, "pip", "check", "--python", python], env=environment)
         # Keep package metadata and native libraries intact. The wheel includes only
         # omnibci packages, never repository tests, development tools, or sample data.
-        package = json.loads((DESKTOP / "package.json").read_text())
-        project = tomllib.loads((ROOT / "pyproject.toml").read_text())
-        if package["version"] != project["project"]["version"]:
-            raise RuntimeError("Desktop and server application versions must match")
         manifest = {
             "schemaVersion": 1,
             "applicationVersion": package["version"],

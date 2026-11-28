@@ -154,12 +154,10 @@ Install the visual-stimulation dependencies without development tools with:
 python -m pip install -e ".[stim]"
 ```
 
-### 2. Install the Frontend
+### 2. Install the Web Console
 
 ```bash
-cd frontend
 npm ci
-cd ..
 ```
 
 ### 3. Configure the Data Source
@@ -209,8 +207,7 @@ then connect Acquisition or start other modules independently.
 Open another terminal:
 
 ```bash
-cd frontend
-npm run dev
+npm --workspace web run dev
 ```
 
 Open <http://localhost:5173> and perform these steps:
@@ -238,8 +235,7 @@ Vite proxies `/api` and WebSocket traffic to
 `http://127.0.0.1:8000` by default. To use a server on another machine:
 
 ```bash
-cd frontend
-VITE_SERVER=http://192.168.1.10:8000 npm run dev
+VITE_SERVER=http://192.168.1.10:8000 npm --workspace web run dev
 ```
 
 The desktop can use this same Server: choose **Connect to existing service** and

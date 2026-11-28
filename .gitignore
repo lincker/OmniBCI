@@ -254,3 +254,7 @@ fabric.properties
 # .idea
 # macOS
 .DS_Store
+
+# Node workspaces
+node_modules/
+*.tsbuildinfo

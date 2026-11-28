@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { ConnectionInfo, ConnectionTarget, DesktopApi, ResultsEvent } from "./contracts.js";
+import type { ConnectionInfo, ConnectionTarget, DesktopApi, ResultsEvent } from "@omnibci/web/platform/contracts";
 
 let nextSubscription = 0;
 const api: DesktopApi = {

@@ -5,7 +5,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { ServerConnection, serverOrigin, handleApiRequest } from "./connection.js";
 import { LocalServer, type ControlResult } from "./local-server.js";
-import type { ConnectionTarget } from "./contracts.js";
+import type { ConnectionTarget } from "@omnibci/web/platform/contracts";
 import { desktopText } from "./i18n.js";
 
 protocol.registerSchemesAsPrivileged([{ scheme: "app", privileges: { standard: true, secure: true, supportFetchAPI: true } }]);
