@@ -18,9 +18,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 import logging
 import math
+from multiprocessing import parent_process
+from pathlib import Path
 import signal
 import sys
-from threading import RLock, current_thread, main_thread
+from threading import Event, RLock, Thread, current_thread, main_thread
 import time
 from typing import Any, Callable
 
@@ -30,6 +32,7 @@ from omnibci.application.configuration.definitions import (
 )
 from omnibci.application.plugin_management.execution import PluginExecutionReceipt
 from omnibci.infrastructure.plugin_management.preparation import execution_receipt
+from omnibci.infrastructure.storage import worker_root_locks
 
 logger = logging.getLogger(__name__)
 
@@ -317,6 +320,44 @@ def ignore_console_interrupts():
             signal.signal(sig, handler)
 
 
+@contextmanager
+def managed_worker_lifetime(module: str, roots: tuple[Path, ...], stop_event=None):
+    """Retain both roots through teardown and expose a process-local stop signal."""
+    with worker_root_locks(roots, module):
+        parent = parent_process()
+        if parent is None:
+            yield stop_event
+            return
+        # Recheck after taking both locks. A delayed spawn from a dead controller
+        # must never open a device after its replacement has probed these locks.
+        if not parent.is_alive():
+            raise RuntimeError("Controller exited before worker startup")
+        stopped = Event()
+
+        def watch_parent():
+            parent.join()
+            stopped.set()
+
+        def watch_stop():
+            # Registering a multiprocessing.Event waiter here would strand a
+            # dead waiter if the worker exited through another shutdown path.
+            while not stopped.is_set():
+                if stop_event.is_set():
+                    stopped.set()
+                    return
+                stopped.wait(_POLL_INTERVAL_S)
+
+        # Parent death must wake the worker even if the shared event's lock was
+        # held by the controller when it died.
+        Thread(target=watch_parent, name=f"{module}-parent-exit", daemon=True).start()
+        if stop_event is not None:
+            Thread(target=watch_stop, name=f"{module}-stop", daemon=True).start()
+        try:
+            yield stopped
+        finally:
+            stopped.set()
+
+
 def run_managed_child(
     app_factory: Callable[..., Any],
     *,
@@ -325,6 +366,7 @@ def run_managed_child(
     stop_event: Any = None,
     startup_connection: Any = None,
     settings_snapshot: dict,
+    controller_roots: tuple[Path, ...] = (),
 ) -> None:
     """Run a spawned output-host application with structured startup reporting."""
     with ignore_console_interrupts():
@@ -341,11 +383,12 @@ def run_managed_child(
         )
         app = None
         try:
-            kwargs = {"stop_event": stop_event, "settings_snapshot": settings_snapshot}
-            if reporter is not None:
-                kwargs["startup_reporter"] = reporter
-            app = app_factory(**kwargs)
-            app.run()
+            with managed_worker_lifetime(module, controller_roots, stop_event) as stopped:
+                kwargs = {"stop_event": stopped, "settings_snapshot": settings_snapshot}
+                if reporter is not None:
+                    kwargs["startup_reporter"] = reporter
+                app = app_factory(**kwargs)
+                app.run()
         except BaseException as exc:
             if reporter is not None:
                 reporter.failed("entrypoint", exc)
@@ -384,11 +427,13 @@ class ManagedOutputProcessManager:
         startup_timeout_s: float | None = None,
         allow_process_termination: bool = True,
         record_execution=None,
+        controller_roots: tuple[Path, ...] = (),
     ) -> None:
         timeout = self._STARTUP_TIMEOUT_S if startup_timeout_s is None else startup_timeout_s
         if timeout <= 0:
             raise ValueError("startup_timeout_s must be greater than zero")
         self._record_execution = record_execution
+        self._controller_roots = controller_roots
         self._auto_spawn = True
         self._settings_snapshot: dict | None = None
         self.execution_receipt = None
@@ -488,7 +533,10 @@ class ManagedOutputProcessManager:
         process = mp_ctx.Process(
             target=self._process_target(),
             args=(stop_event, startup_sender),
-            kwargs={"settings_snapshot": module_runtime_settings(snapshot, self._MODULE_NAME)},
+            kwargs={
+                "settings_snapshot": module_runtime_settings(snapshot, self._MODULE_NAME),
+                "controller_roots": self._controller_roots,
+            },
             name=self._PROCESS_NAME,
             daemon=self._allow_process_termination,
         )

@@ -99,9 +99,10 @@ async def test_host_mode_does_not_override_current_snapshot_default(monkeypatch,
 
 
 @pytest.mark.parametrize(("module", "manager_class", "component", "key"), MANAGERS)
-def test_snapshot_transport_and_revision_restart(monkeypatch, module, manager_class, component, key):
+def test_snapshot_transport_and_revision_restart(monkeypatch, tmp_path, module, manager_class, component, key):
     factory = _mock_spawning(monkeypatch, module, component)
-    manager = manager_class()
+    roots = (tmp_path / "config", tmp_path / "plugins")
+    manager = manager_class(controller_roots=roots)
     saved = _snapshot(key)
     original = deepcopy(saved)
     manager.start(settings_snapshot=saved)
@@ -112,7 +113,11 @@ def test_snapshot_transport_and_revision_restart(monkeypatch, module, manager_cl
         assert manager.current_paradigm == "OmniBCI.classic40SSVEP/default@0.1.0"
     else:
         assert manager.current_effector == "test.effector/default@1.0.0"
-    assert pickle.loads(pickle.dumps(spawned["kwargs"])) == {"settings_snapshot": {**module_runtime_settings(original, component.lower()), "CONFIG.operation_id": manager._settings_snapshot["CONFIG.operation_id"]}}
+    assert pickle.loads(pickle.dumps(spawned["kwargs"])) == {
+        "settings_snapshot": {**module_runtime_settings(original, component.lower()),
+                              "CONFIG.operation_id": manager._settings_snapshot["CONFIG.operation_id"]},
+        "controller_roots": roots,
+    }
 
     saved["CONFIG.module_revisions"][component.lower()] = "b" * 64
     saved["PLUGINS.bindings"][0]["parameters"]["level"] = 2
@@ -228,7 +233,7 @@ def _report_plugin_directory(connection):
         connection.send(os.environ.get("OMNIBCI_PLUGIN_DIR"))
 
 
-def _ready_with_current_plugin_directory(*args, settings_snapshot, component, expected_directory):
+def _ready_with_current_plugin_directory(*args, settings_snapshot, controller_roots, component, expected_directory):
     stop_event, connection = args[-2:]
     reporter = StartupReporter(
         connection, component=component,

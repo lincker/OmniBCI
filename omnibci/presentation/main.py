@@ -27,7 +27,7 @@ from omnibci.presentation.security import ApiAccessMiddleware, RequestGate
 from omnibci.application.services.shutdown_service import ServerShutdownService
 from omnibci.presentation.websockets.results import results_broadcaster, results_ws_endpoint
 from omnibci.bootstrap import (
-    server_plugin_environment, build_container, create_server_logging, load_host_settings, register_engine_listeners,
+    server_plugin_environment, build_container, create_server_logging, load_host_settings,
 )
 from omnibci.presentation.errors import register_exception_handlers
 from omnibci.presentation.schemas.common import ErrorResponse
@@ -78,6 +78,7 @@ async def _services_lifespan(app: FastAPI, host_settings: dict):
         host_settings=host_settings,
         allow_process_termination=app.state.allow_process_termination,
     )
+    app.state.container = container
 
     app.state.shutdown_service = ServerShutdownService(
         engine=container.engine_service,
@@ -87,8 +88,14 @@ async def _services_lifespan(app: FastAPI, host_settings: dict):
     status_task = None
     body_error: BaseException | None = None
     try:
-        container.ipc_runtime.start()
-        app.state.container = container
+        registered = await container.start_async(
+            ipc_subscriptions=[
+                (EventType.StimulationAck, results_broadcaster.on_stimulation_ack),
+            ],
+            engine_subscriptions=[
+                (EventType.TrialCompleted, results_broadcaster.on_trial_completed),
+            ],
+        )
         app.state.engine_service = container.engine_service
         app.state.acquisition_service = container.acquisition_service
         app.state.stimulation_service = container.stimulation_service
@@ -101,16 +108,8 @@ async def _services_lifespan(app: FastAPI, host_settings: dict):
         # browser detect a silently dead feed (it cannot see protocol-level pings).
         results_broadcaster.start_heartbeat()
 
-        # Record EventBus listeners now; the graph is built at engine start.
-        # Presentation subscriptions are injected here so bootstrap stays free
-        # of any presentation import.
-        broadcaster_subscriptions = [
-            (EventType.TrialCompleted, results_broadcaster.on_trial_completed),
-        ]
-        container.ipc_runtime.subscribe(EventType.StimulationAck, results_broadcaster.on_stimulation_ack)
         status_task = asyncio.create_task(results_broadcaster.publish_stimulation_status(
             lambda: container.stimulation_service.status(container.engine_service.is_engine_ready)))
-        registered = register_engine_listeners(container, broadcaster_subscriptions)
 
         logger.info("OmniBCI API server started (engine listeners registered: %d)", registered)
         yield
@@ -135,11 +134,7 @@ async def _services_lifespan(app: FastAPI, host_settings: dict):
             await app.state.request_gate.prepare()
             errors.extend(await app.state.shutdown_service.prepare(progress=progress))
         finally:
-            if container.ipc_runtime.has_owned_resources:
-                try:
-                    await asyncio.to_thread(container.ipc_runtime.stop)
-                except Exception as exc:
-                    errors.append(f"IPC runtime: {exc}")
+            errors.extend(await container.stop())
         app.state.shutdown_errors = errors
         if errors:
             if body_error is not None:

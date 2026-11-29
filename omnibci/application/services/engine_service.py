@@ -8,6 +8,7 @@ command / query objects.  The API layer never touches NeuroEngine directly.
 import asyncio
 import inspect
 import logging
+from concurrent.futures import Future
 from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from threading import RLock, Thread
@@ -79,6 +80,7 @@ class NeuroEngineService(EnginePort):
         self._engine: Optional[EngineHandle] = None
         self._initialized = False
         self._engine_thread: Optional[Thread] = None
+        self._thread_exit: Future[None] | None = None
         self._running = False
         # Runtime command admission is intentionally separate from ownership.
         # A timed-out stop keeps _running=True so a second graph cannot start,
@@ -123,6 +125,16 @@ class NeuroEngineService(EnginePort):
     async def shutdown(self) -> None:
         """Stop everything cleanly."""
         await self.handle_stop_engine(StopEngineCommand())
+
+    def after_thread_exit(self, callback: Callable[[], None]) -> bool:
+        """Run the callback once the current graph thread finishes. Return whether it was deferred."""
+        exited = self._thread_exit
+        thread = self._engine_thread
+        if thread is not None and thread.is_alive() and exited is not None and not exited.done():
+            exited.add_done_callback(lambda _: callback())
+            return True
+        callback()
+        return False
 
     # ------------------------------------------------------------------
     # Command handlers
@@ -174,7 +186,9 @@ class NeuroEngineService(EnginePort):
         # thread.  Starting the OS thread is not readiness: wait for the engine's
         # explicit barrier so parent-loop IPC/listener bind failures reach this
         # caller. Output modules acknowledge their own readiness when used.
-        self._engine_thread = Thread(target=self._run_engine, daemon=True, name="neuro-engine")
+        exited = Future()
+        self._engine_thread = Thread(target=self._run_engine, args=(exited,), daemon=True, name="neuro-engine")
+        self._thread_exit = exited
         self._engine_thread.start()
         try:
             await asyncio.to_thread(
@@ -206,15 +220,19 @@ class NeuroEngineService(EnginePort):
             self._accepting_commands = True
         logger.info("NeuroEngine started")
 
+    def bind_output_peers(self, *, stimulation=None, actuation=None) -> None:
+        """Bind independent output peer owners without mutating private attributes."""
+        self._stimulation = stimulation
+        self._actuation = actuation
+
     def configure_modules(self, acquisition, commands, signal_setup, snapshot_provider,
                           *, stimulation=None, actuation=None):
         """Wire module-specific preparation after the application services exist."""
         self._acquisition = acquisition
         self._commands = commands
-        self._actuation = actuation
         self._signal_setup = signal_setup
         self._module_snapshot_provider = snapshot_provider
-        self._stimulation = stimulation
+        self.bind_output_peers(stimulation=stimulation, actuation=actuation)
 
     def is_module_running(self, module: str) -> bool:
         if module == "stimulation":
@@ -607,7 +625,7 @@ class NeuroEngineService(EnginePort):
     # Internal
     # ------------------------------------------------------------------
 
-    def _run_engine(self):
+    def _run_engine(self, exited: Future[None]):
         try:
             self._engine.run()
         except BaseException as exc:
@@ -618,3 +636,4 @@ class NeuroEngineService(EnginePort):
             logger.exception("NeuroEngine execution failed")
         finally:
             self._accepting_commands = False
+            exited.set_result(None)

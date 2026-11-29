@@ -42,6 +42,13 @@ class IpcRuntime:
     def has_owned_resources(self):
         return self._thread is not None and not self.shutdown_complete
 
+    def on_shutdown_complete(self, callback):
+        """Run the callback only after the runtime has released its resources."""
+        def finished(result):
+            if result.exception() is None:
+                callback()
+        self._finished.add_done_callback(finished)
+
     def start(self):
         with self._lifecycle:
             if self._closing:

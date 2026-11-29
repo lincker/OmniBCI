@@ -225,6 +225,7 @@ class TestProcessorWiring:
             generation=None,
             processing_revision=None, acquisition_revision=None, engine_revision=None,
             settings_snapshot=worker.settings_snapshot, runtime_counters=None, record_execution=None,
+            stop_event=worker._stop_event,
         )
         assert worker.signal_processor is processor
         processor.run.assert_called_once_with()

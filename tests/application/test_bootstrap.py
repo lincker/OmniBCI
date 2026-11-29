@@ -105,12 +105,57 @@ class TestAssemble:
         engine.generation = "next-generation"
         assert c.results_service.snapshot()["generation"] == "next-generation"
 
+    @pytest.mark.asyncio
+    async def test_container_start_and_stop_encapsulate_ipc_and_listeners(self):
+        from unittest.mock import MagicMock
+
+        engine = FakeEngine(initialized=True)
+        ipc = MagicMock()
+        ipc.has_owned_resources = True
+        container = assemble(engine, ipc_runtime=ipc)
+        ack_handler = lambda _event: None
+        trial_handler = lambda _event: None
+
+        registered = container.start(
+            ipc_subscriptions=[(EventType.StimulationAck, ack_handler)],
+            engine_subscriptions=[(EventType.TrialCompleted, trial_handler)],
+        )
+        assert registered == 6
+        ipc.start.assert_called_once()
+        assert (EventType.StimulationAck, ack_handler) in [call.args for call in ipc.subscribe.call_args_list]
+        assert (EventType.TrialCompleted, trial_handler) in engine.subscriptions
+
+        errors = await container.stop()
+        assert errors == []
+        ipc.stop.assert_called_once()
+
 
 # ---------------------------------------------------------------------------
 # register_engine_listeners()
 # ---------------------------------------------------------------------------
 
 class TestRegisterListeners:
+    @pytest.mark.asyncio
+    async def test_repeated_container_start_cannot_duplicate_trial_forwarding(self):
+        from unittest.mock import Mock
+        from omnibci.application.events import TrialOutcome
+        from omnibci.domain.classification import Classification
+
+        engine = FakeEngine(ready=True)
+        container = assemble(engine, ipc_runtime=Mock(has_owned_resources=False))
+        container.actuation_service.on_trial_completed = Mock()
+        container.stimulation_service.on_trial_completed = Mock()
+        container.start()
+        with pytest.raises(RuntimeError, match="already"):
+            container.start()
+        event = Event(EventType.TrialCompleted, TrialOutcome(engine.generation, 1, Classification(1, 1)))
+        for kind, handler in engine.subscriptions:
+            if kind == event.type:
+                handler(event)
+        container.actuation_service.on_trial_completed.assert_called_once()
+        container.stimulation_service.on_trial_completed.assert_called_once()
+        await container.stop()
+
     def test_processing_input_fault_updates_its_read_model(self):
         from unittest.mock import Mock
 
@@ -483,15 +528,19 @@ async def test_bootstrap_shares_pinned_plugin_selection_between_status_and_engin
 
 
 def test_failed_final_shutdown_does_not_block_subsequent_startup(tmp_path, monkeypatch):
-    from unittest.mock import AsyncMock
+    from unittest.mock import Mock
     from fastapi.testclient import TestClient
     from omnibci.presentation.main import create_app
 
     app = create_app()
-    with pytest.raises(RuntimeError, match="resources still held"):
+    with pytest.raises(RuntimeError, match="NeuroEngine stopped with unreleased resources"):
         with TestClient(app):
-            monkeypatch.setattr(app.state.engine_service, "shutdown",
-                                AsyncMock(side_effect=RuntimeError("resources still held")))
+            engine = app.state.engine_service
+            monkeypatch.setattr(engine, "_engine", Mock(shutdown_complete=False))
+            monkeypatch.setattr(engine, "_running", True)
+    assert engine.restart_blocked
+    assert not app.state.shutdown_complete
+    assert app.state.container.ipc_runtime.shutdown_complete
     state_dir = tmp_path / "plugins" / "state"
     assert not (state_dir / ".controller.active").exists()
     assert not (state_dir / ".controller.lock").exists()
@@ -501,6 +550,155 @@ def test_failed_final_shutdown_does_not_block_subsequent_startup(tmp_path, monke
     with TestClient(restarted) as client:
         assert client.get("/healthz").status_code == 200
     assert restarted.state.shutdown_complete is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_registration", [False, True])
+async def test_container_keeps_both_roots_until_failed_ipc_cleanup_can_be_retried(monkeypatch, during_registration):
+    from unittest.mock import Mock
+    from omnibci import bootstrap
+    from omnibci.infrastructure.storage import acquire_controller_locks, ControllerOwnershipError
+
+    container = await bootstrap.build_container()
+    ipc = Mock(has_owned_resources=True)
+    ipc.stop.side_effect = TimeoutError("still stopping")
+    container.ipc_runtime = ipc
+    if during_registration:
+        monkeypatch.setattr(bootstrap, "register_engine_listeners", Mock(side_effect=ValueError("bad listener")))
+        with pytest.raises(ValueError, match="bad listener"):
+            container.start()
+        ipc.stop.assert_called_once()
+    else:
+        container.start()
+        assert await container.stop() == ["IPC runtime: still stopping"]
+    for root in container.controller_roots:
+        with pytest.raises(ControllerOwnershipError):
+            with acquire_controller_locks([root]):
+                pass
+    ipc.stop.side_effect = lambda: setattr(ipc, "has_owned_resources", False)
+    assert await container.stop() == []
+    with acquire_controller_locks(container.controller_roots):
+        pass
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_disconnected_actuation_keeps_listener_for_prepare_and_releases_it_on_final_exit(unused_tcp_port):
+    import asyncio
+    from omnibci.infrastructure.ipc.peer_configs import actuation_client_config
+    from omnibci.infrastructure.plugin_management.preparation import execution_receipt
+    from omnibci.infrastructure.storage import acquire_controller_locks, ControllerOwnershipError
+    from omnibci.presentation.main import create_app
+    from tests.plugin_configuration_helpers import accept_profiles, prepared_snapshot
+
+    app = create_app(desktop=True)
+    reason = "actuation: Reconnect the external Actuation node to confirm settlement"
+    with pytest.raises(RuntimeError, match=reason):
+        async with app.router.lifespan_context(app):
+            container = app.state.container
+            runtime = container.ipc_runtime
+            accept_profiles(container.configuration_service, [("actuation.effector", "effector", "logger", {})],
+                            module_settings={"actuation": {"ACTUATION.auto_spawn": False,
+                                                           "ACTUATION.server_ip": "127.0.0.1",
+                                                           "ACTUATION.server_port": unused_tcp_port}})
+            owner = container.actuation_service
+            owner.prepare_external()
+            snapshot = prepared_snapshot(owner.applied_snapshot)
+            receipt = execution_receipt(snapshot, "actuation", snapshot["CONFIG.operation_id"])
+            node = actuation_client_config("127.0.0.1", unused_tcp_port, receipt=receipt, reconnect=False).transport
+            try:
+                await node.start()
+                async with asyncio.timeout(3):
+                    while not (node.is_connected and runtime.is_peer_connected("actuation")):
+                        await asyncio.sleep(0.005)
+            finally:
+                await node.stop()
+            async with asyncio.timeout(3):
+                while runtime.is_peer_connected("actuation"):
+                    await asyncio.sleep(0.005)
+
+            assert await app.state.shutdown_service.prepare() == [reason]
+            app.state.shutdown_service.resume()
+            assert runtime.is_peer_ready("actuation")
+            for root in container.controller_roots:
+                with pytest.raises(ControllerOwnershipError), acquire_controller_locks([root]):
+                    pass
+
+    assert runtime.shutdown_complete and not runtime._thread.is_alive()
+    assert app.state.shutdown_errors == [reason]
+    assert not app.state.shutdown_complete
+    restarted = create_app()
+    async with restarted.router.lifespan_context(restarted):
+        restarted.state.actuation_service.prepare_external()
+        assert restarted.state.actuation_service.applied_snapshot["ACTUATION.server_port"] == unused_tcp_port
+        assert restarted.state.container.ipc_runtime.is_peer_ready("actuation")
+
+
+@pytest.mark.asyncio
+async def test_final_exit_holds_roots_until_the_engine_thread_finishes(monkeypatch):
+    import asyncio
+    from threading import Event as Signal
+    from unittest.mock import Mock
+    from omnibci.application.commands.engine_commands import StartEngineCommand
+    from omnibci.infrastructure.storage import acquire_controller_locks, ControllerOwnershipError
+    from omnibci.presentation.main import create_app
+
+    app = create_app()
+    finish = Signal()
+    try:
+        with pytest.raises(RuntimeError, match="NeuroEngine thread did not stop"):
+            async with app.router.lifespan_context(app):
+                container = app.state.container
+                engine = container.engine_service
+                graph = Mock(shutdown_complete=True)
+                graph.run.side_effect = finish.wait
+                monkeypatch.setattr(engine, "_engine", graph)
+                monkeypatch.setattr(engine, "_SHUTDOWN_TIMEOUT_S", 0.05)
+                await engine.handle_start_engine(StartEngineCommand())
+        assert container.ipc_runtime.shutdown_complete
+        for root in container.controller_roots:
+            with pytest.raises(ControllerOwnershipError), acquire_controller_locks([root]):
+                pass
+    finally:
+        finish.set()
+        await asyncio.to_thread(engine._engine_thread.join, 3)
+    assert not engine._engine_thread.is_alive()
+    with acquire_controller_locks(container.controller_roots):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_final_exit_releases_roots_when_timed_out_ipc_finishes(monkeypatch):
+    import asyncio
+    from threading import Event as Signal
+    from omnibci.infrastructure.storage import acquire_controller_locks, ControllerOwnershipError
+    from omnibci.presentation.main import create_app
+
+    app = create_app()
+    finish = Signal()
+    try:
+        with pytest.raises(RuntimeError, match="IPC runtime did not stop"):
+            async with app.router.lifespan_context(app):
+                container = app.state.container
+                runtime = container.ipc_runtime
+                stop = runtime._gateway.stop
+
+                async def delayed_stop():
+                    await asyncio.to_thread(finish.wait)
+                    await stop()
+
+                monkeypatch.setattr(runtime._gateway, "stop", delayed_stop)
+                monkeypatch.setattr(runtime, "_TIMEOUT", 0.05)
+        assert not app.state.shutdown_complete
+        for root in container.controller_roots:
+            with pytest.raises(ControllerOwnershipError), acquire_controller_locks([root]):
+                pass
+    finally:
+        finish.set()
+        await asyncio.to_thread(runtime._thread.join, 3)
+    assert runtime.shutdown_complete
+    with acquire_controller_locks(container.controller_roots):
+        pass
 
 
 def test_stale_legacy_markers_and_controller_binding_do_not_block_startup(tmp_path):
@@ -526,10 +724,10 @@ def test_stale_legacy_markers_and_controller_binding_do_not_block_startup(tmp_pa
 def test_presentation_startup_failure_leaves_no_runtime_state_files(tmp_path, monkeypatch):
     from unittest.mock import Mock
     from fastapi.testclient import TestClient
-    from omnibci.presentation import main
+    from omnibci import bootstrap
     from omnibci.presentation.main import create_app
 
-    monkeypatch.setattr(main, "register_engine_listeners",
+    monkeypatch.setattr(bootstrap, "register_engine_listeners",
                         Mock(side_effect=RuntimeError("listener registration failed")))
     with pytest.raises(RuntimeError, match="listener registration failed"):
         with TestClient(create_app()):

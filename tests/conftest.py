@@ -192,8 +192,7 @@ def api_client(engine_service, acquisition_service, stimulation_service, actuati
 
         # Inject mock services before first request
         with TestClient(app, raise_server_exceptions=True) as client:
-            engine_service._stimulation = stimulation_service
-            engine_service._actuation = actuation_service
+            engine_service.bind_output_peers(stimulation=stimulation_service, actuation=actuation_service)
             app.state.engine_service = engine_service
             app.state.acquisition_service = acquisition_service
             app.state.stimulation_service = stimulation_service
