@@ -12,7 +12,7 @@ from typing import Optional
 
 from omnibci.infrastructure.plugin_management.execution_history import PluginExecutionHistory
 from omnibci.infrastructure.signal_processing.signal_processor import SignalProcessor
-from omnibci.infrastructure.process_lifecycle import StartupReporter
+from omnibci.infrastructure.process_lifecycle import StartupReporter, ignore_console_interrupts
 
 logger = logging.getLogger(__name__)
 
@@ -43,16 +43,17 @@ class SignalProcessingWorker(mp.Process):
         self.execution_history_root = execution_history_root.resolve() if execution_history_root is not None else None
 
     def run(self) -> None:
-        try:
-            self._startup_stage = "processor"
-            self._run_processor()
-        except BaseException as exc:
-            if self.startup_reporter is not None:
-                self.startup_reporter.failed(self._startup_stage, exc)
-            raise
-        finally:
-            if self.startup_reporter is not None:
-                self.startup_reporter.close()
+        with ignore_console_interrupts():
+            try:
+                self._startup_stage = "processor"
+                self._run_processor()
+            except BaseException as exc:
+                if self.startup_reporter is not None:
+                    self.startup_reporter.failed(self._startup_stage, exc)
+                raise
+            finally:
+                if self.startup_reporter is not None:
+                    self.startup_reporter.close()
 
     def _run_processor(self) -> None:
         record_execution = (PluginExecutionHistory(self.execution_history_root).record

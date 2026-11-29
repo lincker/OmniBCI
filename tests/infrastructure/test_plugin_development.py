@@ -164,10 +164,12 @@ def test_launch_cleanup_uses_child_exit_code_and_never_locks_workspace(developme
     def spawn(command, **kwargs):
         run = Path(command[-2])
         starts.append(run)
+        assert command[1:5] == ["-I", "-B", "-X", "utf8"]
+        assert kwargs["cwd"] == project / ".omnibci-dev"
         assert kwargs["env"]["OMNIBCI_PLUGIN_DIR"] == str(run / "plugins")
         assert kwargs["env"]["OMNIBCI_CONFIG_DIR"] == str(run / "configuration")
         code = next(codes)
-        return SimpleNamespace(wait=lambda: code)
+        return SimpleNamespace(wait=lambda timeout=None: code)
 
     monkeypatch.setattr(development.subprocess, "Popen", spawn)
     if exit_code == 0:
@@ -188,12 +190,28 @@ def test_launch_cleanup_uses_child_exit_code_and_never_locks_workspace(developme
     assert dict(os.environ) == before
 
 
-def test_repeated_interrupts_request_cleanup_once_and_join_the_host(development):
+@pytest.mark.parametrize(("os_name", "expected_signal"), [
+    ("posix", None),
+    ("nt", 21),
+])
+def test_repeated_interrupts_request_cleanup_once_and_join_the_host(development, monkeypatch, os_name, expected_signal):
     from unittest.mock import Mock
+
+    expected = development.signal.SIGINT if expected_signal is None else expected_signal
+    monkeypatch.setattr(development.os, "name", os_name)
+    if expected_signal is not None:
+        monkeypatch.setattr(development.signal, "CTRL_BREAK_EVENT", expected_signal, raising=False)
     process = Mock()
-    process.wait.side_effect = [KeyboardInterrupt, KeyboardInterrupt, 0]
+    process.wait.side_effect = [
+        development.subprocess.TimeoutExpired("host", 0.2),
+        KeyboardInterrupt,
+        development.subprocess.TimeoutExpired("host", 0.2),
+        KeyboardInterrupt,
+        0,
+    ]
     assert development._wait_host(process) == 0
-    process.send_signal.assert_called_once()
+    process.send_signal.assert_called_once_with(expected)
+    assert all(call.kwargs == {"timeout": 0.2} for call in process.wait.call_args_list)
 
 
 def test_failed_preparation_does_not_leave_artifacts_or_state(development, tmp_path):
@@ -215,7 +233,7 @@ def test_interrupted_process_creation_retains_failed_snapshot_without_blocking_r
         attempts += 1
         if attempts == 1:
             raise KeyboardInterrupt
-        return SimpleNamespace(wait=lambda: 0)
+        return SimpleNamespace(wait=lambda timeout=None: 0)
 
     monkeypatch.setattr(development.subprocess, "Popen", spawn)
     with pytest.raises(KeyboardInterrupt):

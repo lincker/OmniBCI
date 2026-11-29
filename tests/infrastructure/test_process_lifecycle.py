@@ -362,3 +362,42 @@ async def test_repeated_shutdown_does_not_ignore_a_retained_failed_graph():
         await service.shutdown()
     assert service._engine is engine
     assert service._restart_blocked is True
+
+
+def test_managed_children_ignore_console_interrupts_and_restore_handlers(monkeypatch):
+    import signal
+    from threading import Thread
+    from omnibci.infrastructure.process_lifecycle import ignore_console_interrupts, run_managed_child
+
+    fake_sigbreak = getattr(signal, "SIGBREAK", signal.SIGTERM)
+    monkeypatch.setattr(signal, "SIGBREAK", fake_sigbreak, raising=False)
+    original_sigint = signal.getsignal(signal.SIGINT)
+    original_sigbreak = signal.getsignal(fake_sigbreak)
+
+    observed = {}
+
+    class App:
+        def __init__(self, **_):
+            pass
+
+        def run(self):
+            observed["sigint"] = signal.getsignal(signal.SIGINT)
+            observed["sigbreak"] = signal.getsignal(fake_sigbreak)
+
+    run_managed_child(App, component="Actuation", module="actuation", settings_snapshot={})
+    assert observed == {"sigint": signal.SIG_IGN, "sigbreak": signal.SIG_IGN}
+    assert signal.getsignal(signal.SIGINT) == original_sigint
+    assert signal.getsignal(fake_sigbreak) == original_sigbreak
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with ignore_console_interrupts():
+            assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+            raise RuntimeError("boom")
+    assert signal.getsignal(signal.SIGINT) == original_sigint
+    assert signal.getsignal(fake_sigbreak) == original_sigbreak
+
+    thread_ok = []
+    worker = Thread(target=lambda: (ignore_console_interrupts().__enter__(), thread_ok.append(True)))
+    worker.start()
+    worker.join(timeout=2)
+    assert thread_ok == [True]

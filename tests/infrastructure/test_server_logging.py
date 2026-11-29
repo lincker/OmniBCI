@@ -381,11 +381,16 @@ def test_log_tail_discards_partial_first_line_and_reads_only_bounded_bytes(isola
     assert sum(read_sizes) <= 64 * 1024
 
 
-def test_log_tail_keeps_a_complete_line_at_the_byte_boundary(isolated_logging):
+@pytest.mark.parametrize(("ending", "reserved"), [
+    ("\n", 1),
+    ("\r\n", 1),
+    ("\r\n", 2),
+])
+def test_log_tail_keeps_a_complete_line_at_the_byte_boundary(isolated_logging, ending, reserved):
     service = ServerLogging({})
-    latest = "current" * 9362
-    service.file_path.write_text("old\n" + latest + "\n", encoding="utf-8")
-    assert len((latest + "\n").encode()) == 64 * 1024 - 1
+    latest = "x" * (64 * 1024 - reserved - len(ending))
+    service.file_path.write_bytes(("old" + ending + latest + ending).encode("utf-8"))
+    assert len((latest + ending).encode("utf-8")) == 64 * 1024 - reserved
     assert service.read_tail() == ([latest], True)
 
 

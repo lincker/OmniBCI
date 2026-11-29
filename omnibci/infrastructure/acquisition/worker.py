@@ -10,7 +10,7 @@ from typing import Optional
 
 from omnibci.application.processing_source import source_id_for
 from omnibci.domain.ports.acquisition import SignalSource
-from omnibci.infrastructure.process_lifecycle import StartupReporter
+from omnibci.infrastructure.process_lifecycle import StartupReporter, ignore_console_interrupts
 from omnibci.infrastructure.plugin_management.preparation import execution_receipt
 from omnibci.infrastructure.acquisition.logging import AcquisitionLogForwarder
 from omnibci.infrastructure.acquisition.acquisition import (
@@ -60,18 +60,19 @@ class AcquisitionWorker(mp.Process):
         self.stop_event = stop_event
 
     def run(self) -> None:
-        try:
-            self._startup_stage = "signal_source"
-            self._load_data_source()
-            self._startup_stage = "acquisition"
-            self._run()
-        except BaseException as exc:
-            if self.startup_reporter is not None:
-                self.startup_reporter.failed(self._startup_stage, exc)
-            raise
-        finally:
-            if self.startup_reporter is not None:
-                self.startup_reporter.close()
+        with ignore_console_interrupts():
+            try:
+                self._startup_stage = "signal_source"
+                self._load_data_source()
+                self._startup_stage = "acquisition"
+                self._run()
+            except BaseException as exc:
+                if self.startup_reporter is not None:
+                    self.startup_reporter.failed(self._startup_stage, exc)
+                raise
+            finally:
+                if self.startup_reporter is not None:
+                    self.startup_reporter.close()
 
     def _run(self) -> None:
         snapshot = self.settings_snapshot

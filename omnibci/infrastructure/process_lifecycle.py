@@ -12,13 +12,15 @@ exceptions are not guaranteed to be pickleable.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
 import logging
 import math
+import signal
 import sys
-from threading import RLock
+from threading import RLock, current_thread, main_thread
 import time
 from typing import Any, Callable
 
@@ -297,6 +299,24 @@ def wait_for_startup_report(
             )
 
 
+@contextmanager
+def ignore_console_interrupts():
+    """Defer console Ctrl+C and Ctrl+Break handling to the owning host process."""
+    if current_thread() is not main_thread():
+        yield
+        return
+    previous = {}
+    for name in ("SIGINT", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            previous[sig] = signal.signal(sig, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def run_managed_child(
     app_factory: Callable[..., Any],
     *,
@@ -307,34 +327,35 @@ def run_managed_child(
     settings_snapshot: dict,
 ) -> None:
     """Run a spawned output-host application with structured startup reporting."""
-    reporter = (
-        StartupReporter(
-            startup_connection,
-            component=component,
-            module_revisions={module: settings_snapshot.get("CONFIG.module_revisions", {}).get(module)},
-            engine_revision=settings_snapshot.get("CONFIG.engine_revision"),
-            generation=settings_snapshot.get("CONFIG.generation"),
+    with ignore_console_interrupts():
+        reporter = (
+            StartupReporter(
+                startup_connection,
+                component=component,
+                module_revisions={module: settings_snapshot.get("CONFIG.module_revisions", {}).get(module)},
+                engine_revision=settings_snapshot.get("CONFIG.engine_revision"),
+                generation=settings_snapshot.get("CONFIG.generation"),
+            )
+            if startup_connection is not None
+            else None
         )
-        if startup_connection is not None
-        else None
-    )
-    app = None
-    try:
-        kwargs = {"stop_event": stop_event, "settings_snapshot": settings_snapshot}
-        if reporter is not None:
-            kwargs["startup_reporter"] = reporter
-        app = app_factory(**kwargs)
-        app.run()
-    except BaseException as exc:
-        if reporter is not None:
-            reporter.failed("entrypoint", exc)
-        if getattr(app, "cleanup_confirmed", False) is True:
-            logger.exception("%s subprocess failed with confirmed cleanup", component)
-            raise SystemExit(CLEAN_FAILURE_EXITCODE) from exc
-        raise
-    finally:
-        if reporter is not None:
-            reporter.close()
+        app = None
+        try:
+            kwargs = {"stop_event": stop_event, "settings_snapshot": settings_snapshot}
+            if reporter is not None:
+                kwargs["startup_reporter"] = reporter
+            app = app_factory(**kwargs)
+            app.run()
+        except BaseException as exc:
+            if reporter is not None:
+                reporter.failed("entrypoint", exc)
+            if getattr(app, "cleanup_confirmed", False) is True:
+                logger.exception("%s subprocess failed with confirmed cleanup", component)
+                raise SystemExit(CLEAN_FAILURE_EXITCODE) from exc
+            raise
+        finally:
+            if reporter is not None:
+                reporter.close()
 
 
 class ManagedOutputProcessManager:
