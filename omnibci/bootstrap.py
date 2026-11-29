@@ -33,7 +33,7 @@ from omnibci.infrastructure.repositories.configuration_repository import TomlCon
 from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter, user_plugins_dir
 from omnibci.infrastructure.plugin_management.store import ManagedPluginPackageStore
 from omnibci.infrastructure.plugin_management.execution_history import PluginExecutionHistory
-from omnibci.infrastructure.plugin_management.market import configured_market_service
+from omnibci.infrastructure.plugin_management.market import configured_market_repository
 from omnibci.infrastructure.plugin_management.preparation import PluginArtifactPreparer
 from omnibci.infrastructure.stimulation.process_manager import StimulationProcessManager
 from omnibci.infrastructure.actuation.feedback import ActuationFeedbackHandler
@@ -91,6 +91,17 @@ class AppContainer:
     plugin_market_service: PluginMarketService | None = None
     signal_setup_service: SignalSetupService | None = None
     ipc_runtime: IpcRuntime | None = None
+
+
+def configured_market_service(installation: PluginPackageService, *, environ=None) -> PluginMarketService | None:
+    """Assemble the market application service around a configured repository adapter."""
+    repository = configured_market_repository(
+        max_archive_bytes=installation.max_archive_bytes,
+        environ=environ,
+    )
+    if repository is None:
+        return None
+    return PluginMarketService(repository, installation)
 
 
 # ---------------------------------------------------------------------------

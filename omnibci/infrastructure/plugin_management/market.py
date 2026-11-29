@@ -409,11 +409,10 @@ class MarketRepositoryAdapter:
             return self.repository.verify_prepared(prepared)
 
 
-def configured_market_service(installation, *, environ=None):
+def configured_market_repository(*, max_archive_bytes: int | None = None, environ=None):
     """No configuration means disabled; partial/invalid trust configuration fails closed."""
     from platformdirs import user_cache_dir
     from omnibci.application.plugin_management.market import PluginMarketError
-    from omnibci.application.plugin_management.market_service import PluginMarketService
 
     environment = os.environ if environ is None else environ
     names = ("OMNIBCI_MARKET_URL", "OMNIBCI_MARKET_REPOSITORY_ID", "OMNIBCI_MARKET_TRUSTED_KEYS")
@@ -437,9 +436,11 @@ def configured_market_service(installation, *, environ=None):
     if cache is not None and (not isinstance(cache, str) or not cache.strip() or "\0" in cache):
         raise PluginMarketError("OMNIBCI_MARKET_CACHE_DIR must name a local cache directory")
     cache_dir = Path(cache).expanduser() if cache is not None else Path(user_cache_dir("OmniBCI", "OmniBCI")) / "plugin-market"
-    limits = MarketLimits(max_download_bytes=min(MarketLimits().max_download_bytes, installation.max_archive_bytes))
+    default_limit = MarketLimits().max_download_bytes
+    download_limit = default_limit if max_archive_bytes is None else min(default_limit, max_archive_bytes)
+    limits = MarketLimits(max_download_bytes=download_limit)
     with _market_errors():
         repository = StaticMarketRepository(
             url, keys, cache_dir, expected_repository_id=repository_id, limits=limits,
         )
-    return PluginMarketService(MarketRepositoryAdapter(repository), installation)
+    return MarketRepositoryAdapter(repository)

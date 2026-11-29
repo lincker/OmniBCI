@@ -3,8 +3,9 @@ Effector — domain port (plugin contract for the actuation subsystem).
 
 An Effector is the pluggable device driver the actuation subsystem loads to
 carry out decoded intent — the output-side analogue of a stimulation Paradigm
-(actuation : Effector :: stimulation : Paradigm). The engine emits
-ActuationCommand events (neuroengine/actuation_translator); the actuation
+(actuation : Effector :: stimulation : Paradigm). The application layer translates
+completed trials into ActuationCommand events (application/commands/actuation_commands.py
+and application/services/actuation_service.py); the actuation
 subsystem (infrastructure/actuation), started independently with its selected
 Effector, receives them over the actuation peer
 channel and drives the concrete device through this interface.

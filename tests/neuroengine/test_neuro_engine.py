@@ -463,84 +463,90 @@ class TestEngineStimulationFeedback:
         assert isinstance(eng.stim_feedback, StimulationFeedbackHandler)
 
 
-class _TranslatorBus:
-    def __init__(self):
-        self.put = []
+def _active_actuation_service():
+    from omnibci.application.services.actuation_service import ActuationAppService
 
-    def put_event(self, event):
-        self.put.append(event)
+    host = MagicMock()
+    host.is_peer_connected.return_value = True
+    host.peer_connection_token.return_value = "conn-1"
+    process_manager = MagicMock(is_alive=True)
+    results = MagicMock()
+    service = ActuationAppService(host, process_manager, results)
+    service._start({"ACTUATION.auto_spawn": True, "CONFIG.module_revisions": {"actuation": "a" * 64}})
+    return service, host
 
 
 class TestActuationCommandTranslator:
     def test_trial_outcome_payload_emits_command(self):
+        from omnibci.application.commands.actuation_commands import intent_from_trial
         from omnibci.application.events import TrialOutcome
         from omnibci.domain.classification import Classification
-        from omnibci.infrastructure.neuroengine.actuation_translator import ActuationCommandTranslator
 
-        bus = _TranslatorBus()
-        tr = ActuationCommandTranslator(bus)
+        service, host = _active_actuation_service()
         outcome = TrialOutcome(
             generation="run-1",
             trial_number=3,
             classification=Classification(target_id=5, event_id=2, confidence=0.9),
         )
-        tr.on_trial_completed(Event(EventType.TrialCompleted, outcome))
-        assert len(bus.put) == 1
-        cmd = bus.put[0]
+        mapped = intent_from_trial(outcome)
+        assert mapped.parameters == {"target_id": 5, "event_id": 2, "confidence": 0.9}
+
+        service.on_trial_completed(Event(EventType.TrialCompleted, outcome), lambda: True)
+        assert host.forward_to_peer.call_count == 1
+        cmd = host.forward_to_peer.call_args.args[1]
         assert cmd.type == EventType.ActuationCommand
         assert cmd.data.parameters["target_id"] == 5
         assert cmd.data.parameters["event_id"] == 2
         assert cmd.data.parameters["confidence"] == 0.9
 
     def test_bare_classification_payload_is_rejected(self):
+        from omnibci.application.commands.actuation_commands import intent_from_trial
         from omnibci.domain.classification import Classification
-        from omnibci.infrastructure.neuroengine.actuation_translator import ActuationCommandTranslator
 
-        bus = _TranslatorBus()
-        tr = ActuationCommandTranslator(bus)
-        tr.on_trial_completed(Event(EventType.TrialCompleted, Classification(5, 2, 0.9)))
-        assert bus.put == []
+        with pytest.raises((TypeError, ValueError)):
+            intent_from_trial(Classification(5, 2, 0.9))
+
+        service, host = _active_actuation_service()
+        service.on_trial_completed(Event(EventType.TrialCompleted, Classification(5, 2, 0.9)), lambda: True)
+        host.forward_to_peer.assert_not_called()
 
     def test_payload_without_target_id_emits_nothing(self):
-        from omnibci.infrastructure.neuroengine.actuation_translator import ActuationCommandTranslator
-
-        bus = _TranslatorBus()
-        tr = ActuationCommandTranslator(bus)
-        tr.on_trial_completed(Event(EventType.TrialCompleted, object()))
-        assert bus.put == []
+        service, host = _active_actuation_service()
+        service.on_trial_completed(Event(EventType.TrialCompleted, object()), lambda: True)
+        host.forward_to_peer.assert_not_called()
 
     def test_commands_carry_unique_identity_and_issued_at(self):
+        from omnibci.application.commands.actuation_commands import intent_from_trial
         from omnibci.application.events import TrialOutcome
         from omnibci.domain.classification import Classification
-        from omnibci.infrastructure.neuroengine.actuation_translator import ActuationCommandTranslator
 
-        bus = _TranslatorBus()
-        tr = ActuationCommandTranslator(bus)
         before = time.time()
-        for tid in (1, 2, 3):
-            tr.on_trial_completed(Event(EventType.TrialCompleted,
-                TrialOutcome("run", tid, Classification(tid, 1, 0.9))))
+        intents = [
+            intent_from_trial(TrialOutcome("run", tid, Classification(tid, 1, 0.9)))
+            for tid in (1, 2, 3)
+        ]
         after = time.time()
-        assert len({event.data.command_id for event in bus.put}) == 3
-        for event in bus.put:
-            assert before <= event.data.issued_at <= after
+        assert len({intent.command_id for intent in intents}) == 3
+        for intent in intents:
+            assert before <= intent.issued_at <= after
 
     def test_skipped_payload_does_not_emit_an_intent(self):
         from omnibci.application.events import TrialOutcome
         from omnibci.domain.classification import Classification
-        from omnibci.infrastructure.neuroengine.actuation_translator import ActuationCommandTranslator
 
-        bus = _TranslatorBus()
-        tr = ActuationCommandTranslator(bus)
-        tr.on_trial_completed(Event(EventType.TrialCompleted, object()))
-        tr.on_trial_completed(Event(EventType.TrialCompleted, TrialOutcome("run", 1, Classification(1, 1))))
-        assert len(bus.put) == 1
-        assert bus.put[0].data.origin["trial_number"] == 1
+        service, host = _active_actuation_service()
+        service.on_trial_completed(Event(EventType.TrialCompleted, object()), lambda: True)
+        service.on_trial_completed(
+            Event(EventType.TrialCompleted, TrialOutcome("run", 1, Classification(1, 1))),
+            lambda: True,
+        )
+        assert host.forward_to_peer.call_count == 1
+        assert host.forward_to_peer.call_args.args[1].data.origin["trial_number"] == 1
 
 
 class TestActuationFeedbackHandler:
     def test_ack_state_fault_accounting(self):
-        from omnibci.infrastructure.neuroengine.actuation_feedback import ActuationFeedbackHandler
+        from omnibci.infrastructure.actuation.feedback import ActuationFeedbackHandler
 
         h = ActuationFeedbackHandler()
         h.on_feedback(Event(EventType.ActuationAck, {"status": "ok", "command_id": "1"}))
@@ -552,7 +558,7 @@ class TestActuationFeedbackHandler:
         assert h.last_fault == {"code": "ESTOP"}
 
     def test_acks_bucketed_by_status(self):
-        from omnibci.infrastructure.neuroengine.actuation_feedback import ActuationFeedbackHandler
+        from omnibci.infrastructure.actuation.feedback import ActuationFeedbackHandler
 
         h = ActuationFeedbackHandler()
         h.on_feedback(Event(EventType.ActuationAck, {"status": "ok", "command_id": "1"}))
@@ -564,7 +570,7 @@ class TestActuationFeedbackHandler:
         assert h.last_acked_command_id == "4"
 
     def test_ack_without_status_and_identity_is_rejected(self):
-        from omnibci.infrastructure.neuroengine.actuation_feedback import ActuationFeedbackHandler
+        from omnibci.infrastructure.actuation.feedback import ActuationFeedbackHandler
 
         h = ActuationFeedbackHandler()
         h.on_feedback(Event(EventType.ActuationAck, {"ok": True}))
@@ -572,14 +578,14 @@ class TestActuationFeedbackHandler:
 
     @pytest.mark.parametrize("status", [[], {}, None, True])
     def test_malformed_ack_status_is_ignored(self, status):
-        from omnibci.infrastructure.neuroengine.actuation_feedback import ActuationFeedbackHandler
+        from omnibci.infrastructure.actuation.feedback import ActuationFeedbackHandler
 
         handler = ActuationFeedbackHandler()
         handler.on_feedback(Event(EventType.ActuationAck, {"status": status, "command_id": "1"}))
         assert handler.ack_count == 0
 
     def test_last_command_identity_is_retained(self):
-        from omnibci.infrastructure.neuroengine.actuation_feedback import ActuationFeedbackHandler
+        from omnibci.infrastructure.actuation.feedback import ActuationFeedbackHandler
 
         h = ActuationFeedbackHandler()
         h.on_feedback(Event(EventType.ActuationAck, {"status": "ok", "command_id": "1"}))
@@ -590,7 +596,7 @@ class TestActuationFeedbackHandler:
 class TestActuationPeerConfig:
     def test_routes_and_transport(self):
         from omnibci.infrastructure.ipc.peer_transport import ListenTransport
-        from omnibci.infrastructure.neuroengine.gateway.peers import ACTUATION, actuation_peer_config
+        from omnibci.infrastructure.ipc.peer_configs import ACTUATION, actuation_peer_config
 
         cfg = actuation_peer_config(host="127.0.0.1", port=8001)
         assert cfg.name == ACTUATION

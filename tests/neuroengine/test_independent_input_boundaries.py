@@ -13,7 +13,7 @@ from omnibci.application.events import SignalPreparationReceipt, CommandRequest,
 from omnibci.domain.signal import SignalChunk
 from omnibci.infrastructure.acquisition.acquisition import AcquisitionCommand, AcquisitionRuntime
 from omnibci.infrastructure.ipc.data_manager import DataManager
-from omnibci.infrastructure.neuroengine.gateway.peer_gateway import PeerGateway
+from omnibci.infrastructure.ipc.peer_gateway import PeerGateway
 from tests.neuroengine.test_module_peer_reconfiguration import config
 from tests.neuroengine.test_peer_gateway import FakeBus, FakeTransport
 from tests.neuroengine.test_channel_mapping import _observation, _plan, _processor, _receipt
