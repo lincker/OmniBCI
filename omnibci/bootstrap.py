@@ -140,6 +140,7 @@ def assemble(
     ipc_runtime.subscribe(EventType.CommandResult, output_results.on_result)
     ipc_runtime.subscribe(EventType.PeerDeliveryFault, stimulation.on_peer_delivery_fault)
     ipc_runtime.subscribe(EventType.PeerDeliveryFault, actuation.on_peer_delivery_fault)
+    ipc_runtime.subscribe(EventType.ActuationFault, actuation.on_actuation_fault)
     feedback = ActuationFeedbackHandler()
     for event_type in (EventType.ActuationAck, EventType.ActuationState, EventType.ActuationFault):
         ipc_runtime.subscribe(event_type, feedback.on_feedback)

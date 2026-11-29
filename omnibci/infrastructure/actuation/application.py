@@ -14,10 +14,13 @@ loaded Effector plugin. Differences from stimulation:
   - a heartbeat task publishes ActuationState every watchdog_timeout_s / 2 —
     the server's link watchdog treats inbound silence past the timeout as
     LINK_LOST, so a dialled-in peer must keep talking;
-  - one failed command → ActuationFault + keep serving; only a failed
-    setup() exits the process (with a Fault as its last word). SettleActuation
-    pauses commands and confirms device quiescence; ResumeActuation accepts
-    new commands. A managed stop also releases the subprocess.
+  - validation rejects only the malformed intent with INVALID_COMMAND before
+    enqueue. If execute() raises, the node pauses device commands, cancels
+    queued intents, and emits an ActuationFault with code COMMAND_FAILED.
+    The controller quarantines the affected actuation session.
+  - SettleActuation waits for any active command to finish and calls quiesce()
+    to confirm that device outputs have settled. The node stays paused until
+    ResumeActuation succeeds. A managed stop also releases the subprocess.
 """
 
 import asyncio
@@ -304,23 +307,29 @@ class Actuation:
             # not erase its outcome or claim an executed command was cancelled.
             task = self._execution_task
             if task.cancelled():
-                reply = Event(EventType.ActuationFault, make_actuation_fault(
-                    "COMMAND_INTERRUPTED", command=command, message="Device execution completion is unconfirmed"))
+                reply = self._execution_fault("COMMAND_INTERRUPTED", command, "Device execution completion is unconfirmed")
             elif (error := task.exception()) is not None:
-                reply = Event(EventType.ActuationFault, make_actuation_fault(
-                    "COMMAND_FAILED", command=command, message=str(error)))
+                reply = self._execution_fault("COMMAND_FAILED", command, str(error))
             else:
                 reply = Event(EventType.ActuationAck, make_actuation_ack(command))
             self._publish_command_outcome(reply)
             raise
         except Exception as exc:
             logger.error("Effector command failed (target_id=%s): %s", target, exc)
-            reply = Event(EventType.ActuationFault,
-                          make_actuation_fault("COMMAND_FAILED", command=command, message=str(exc)))
+            reply = self._execution_fault("COMMAND_FAILED", command, str(exc))
         finally:
             self._execution_task = None
         # PeerChannel's outbound subscription forwards these to server IPC.
         self._publish_command_outcome(reply)
+
+    def _execution_fault(self, code, command, message):
+        # A driver can write before raising. Block queued and incoming commands
+        # locally while the control plane receives the fault and requests settlement.
+        self._paused = True
+        if not self._outputs_settled:
+            self._settlement_error = RuntimeError(message)
+        self._cancel_pending()
+        return Event(EventType.ActuationFault, make_actuation_fault(code, command=command, message=message))
 
     def _publish_command_outcome(self, event):
         snapshot = self._runtime_snapshot

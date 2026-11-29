@@ -17,6 +17,13 @@ class ActuationAppService(OutputSession[ActuationProcess]):
     _enabled_connection = None
     _activation = None
     _settled_connection = None
+    _unsettled = False
+    _last_command_fault = None
+
+    @property
+    def last_command_fault(self):
+        with self._state_lock:
+            return dict(self._last_command_fault) if self._last_command_fault is not None else None
 
     @property
     def current_effector(self):
@@ -96,7 +103,15 @@ class ActuationAppService(OutputSession[ActuationProcess]):
             snapshot = self._prepare(selected)
             if self.is_active:
                 return "started"
-            if snapshot.get(self.auto_spawn_key, True):
+            managed = snapshot.get(self.auto_spawn_key, True)
+            connection = None if managed else self._host.peer_connection_token(self.role)
+            if not managed and not connection:
+                return "prepared"
+            with self._state_lock:
+                self._stop_confirmed = False
+                self._settled_connection = None
+                self._unsettled = True
+            if managed:
                 try:
                     if self._process_manager is None:
                         raise RuntimeError("No managed Actuation process is available")
@@ -108,11 +123,6 @@ class ActuationAppService(OutputSession[ActuationProcess]):
                         raise RuntimeError(f"Actuation startup failed: {exc}. Cleanup failed: {cleanup}") from exc
                     raise
             else:
-                connection = self._host.peer_connection_token(self.role)
-                if not connection:
-                    return "prepared"
-                self._stop_confirmed = False
-                self._settled_connection = None
                 try:
                     self._control(EventType.ResumeActuation, snapshot, "resumed")
                     if self._host.peer_connection_token(self.role) != connection:
@@ -120,8 +130,10 @@ class ActuationAppService(OutputSession[ActuationProcess]):
                 except Exception as exc:
                     self._admission.quarantine(str(exc), self.role)
                     raise
-                self._enabled_connection = connection
             with self._state_lock:
+                if self._admission.requires_recovery(self.role):
+                    raise RuntimeError("Actuation requires settlement after a fault during startup")
+                self._enabled_connection = connection
                 self._enabled = True
                 self._activation = object()
             return "started"
@@ -144,7 +156,42 @@ class ActuationAppService(OutputSession[ActuationProcess]):
     def _clear(self):
         with self._state_lock:
             self._activation = self._enabled_connection = self._settled_connection = None
+            self._unsettled = False
+            self._last_command_fault = None
             super()._clear()
+
+    def on_actuation_fault(self, event):
+        fault = event.data
+        if not isinstance(fault, dict) or fault.get("peer") != self.role:
+            return
+        code = fault.get("code")
+        execution = fault.get("execution")
+        with self._state_lock:
+            snapshot = self._snapshot
+            if snapshot is None or not self._host.is_current_peer_channel(self.role, fault.get("channel_id")):
+                return
+            if isinstance(execution, dict) and (
+                execution.get("generation") != snapshot.get("CONFIG.generation")
+                or execution.get("operation_id") != snapshot.get("CONFIG.operation_id")
+            ):
+                return
+            # Only validation failures are known to precede the device call.
+            if code == "INVALID_COMMAND":
+                self._last_command_fault = {
+                    "code": code,
+                    "command_id": fault.get("command_id"),
+                    "message": fault.get("message"),
+                }
+                return
+            if not self._unsettled and (code == "LINK_LOST" or not self._enabled):
+                return
+            self._enabled = False
+            self._enabled_connection = None
+            self._activation = None
+            message = fault.get("message")
+            reason = (f"Actuation fault ({code}): {message}" if isinstance(message, str) and message
+                      else f"Actuation fault ({code or 'UNKNOWN'}) requires settlement confirmation")
+            self._admission.quarantine(reason, self.role)
 
     def _release_session(self):
         self._stop(release=True)
@@ -207,6 +254,8 @@ class ActuationAppService(OutputSession[ActuationProcess]):
             self._settle(snapshot)
             if self._host.peer_connection_token(self.role) != connection:
                 raise RuntimeError("Actuation connection changed during settlement")
-            self._settled_connection = connection
-            self._stop_confirmed = True
+            with self._state_lock:
+                self._settled_connection = connection
+                self._stop_confirmed = True
+                self._unsettled = False
         return True

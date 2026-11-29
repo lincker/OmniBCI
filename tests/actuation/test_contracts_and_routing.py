@@ -8,12 +8,15 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from omnibci.application.commands.actuation_commands import InvalidActuationCommand, validate_actuation_command
+from omnibci.application.commands.actuation_commands import (
+    InvalidActuationCommand,
+    intent_from_trial,
+    validate_actuation_command,
+)
 from omnibci.application.events import TrialOutcome
 from omnibci.domain.classification import Classification
 from omnibci.infrastructure.actuation.engine_channel import engine_peer_config
-from omnibci.infrastructure.neuroengine.actuation_translator import ActuationCommandTranslator
-from omnibci.infrastructure.neuroengine.gateway.peers import actuation_peer_config
+from omnibci.infrastructure.ipc.peer_configs import actuation_peer_config
 from omnibci.infrastructure.outbound import payload_to_jsonable
 from omnibci.shared.events import Event, EventType
 from tests.actuation.test_application import _app, _run
@@ -120,11 +123,8 @@ class TestInvalidCommand:
 
 
 def test_translator_preserves_trial_origin_without_giving_it_to_the_device():
-    bus = MagicMock()
-    translator = ActuationCommandTranslator(bus)
     outcome = TrialOutcome("run", 17, Classification(3, 4, 0.25, forced=True), "p", "a")
-    translator.on_trial_completed(Event(EventType.TrialCompleted, outcome))
-    intent = bus.put_event.call_args.args[0].data
+    intent = intent_from_trial(outcome)
     assert type(intent).__name__ == "ActuationIntent"
     wire = payload_to_jsonable(intent)
     assert wire["origin"] == {
@@ -133,17 +133,16 @@ def test_translator_preserves_trial_origin_without_giving_it_to_the_device():
         "produced_at": outcome.classification.produced_at.isoformat(),
     }
     assert wire["parameters"] == {"target_id": 3, "event_id": 4, "confidence": 0.25}
-    translator.on_trial_completed(Event(EventType.TrialCompleted, outcome))
-    assert payload_to_jsonable(bus.put_event.call_args.args[0].data)["command_id"] != wire["command_id"]
+    second = intent_from_trial(outcome)
+    assert payload_to_jsonable(second)["command_id"] != wire["command_id"]
     assert validate_actuation_command(wire).origin == wire["origin"]
 
 
 @pytest.mark.parametrize("value", [Classification(1, 1), SimpleNamespace(target_id=True),
                                     SimpleNamespace(target_id=1.9)])
 def test_translator_rejects_noncanonical_trial(value):
-    bus = MagicMock()
-    ActuationCommandTranslator(bus).on_trial_completed(Event(EventType.TrialCompleted, value))
-    bus.put_event.assert_not_called()
+    with pytest.raises((TypeError, ValueError)):
+        intent_from_trial(value)
 
 
 @pytest.mark.parametrize("status", ["ok", "superseded", "stale", "cancelled", "fault"])

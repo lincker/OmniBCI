@@ -496,6 +496,12 @@ class PeerChannel:
                 result = CommandResult.from_value(event.data)
                 if result is None or EventType.__members__.get(result.command) not in self._config.routes.outbound:
                     return False
+            if event.type == EventType.ActuationFault and isinstance(event.data, dict):
+                event = Event(EventType.ActuationFault, {
+                    **event.data,
+                    "peer": self.name,
+                    "channel_id": self.channel_id,
+                })
             self._bus.put_event(event)
             return True
 
@@ -581,4 +587,13 @@ class PeerChannel:
         if self._config.failsafe is None:
             return
         for event in self._config.failsafe():
+            if event.type == EventType.ActuationFault and isinstance(event.data, dict):
+                payload = {
+                    **event.data,
+                    "peer": self.name,
+                    "channel_id": self.channel_id,
+                }
+                if payload.get("message") is None:
+                    payload["message"] = reason
+                event = Event(EventType.ActuationFault, payload)
             self._bus.put_event(event)

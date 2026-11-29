@@ -113,10 +113,15 @@ class TestCommandExecution:
         assert len(acks) == 1 and acks[0].data["target_id"] == 5
         assert acks[0].data["status"] == "ok"
 
-    def test_failed_command_faults_but_loop_survives(self):
-        # Sequential arrivals (not a backlog): 7 fails, the loop survives and
-        # the later 8 executes normally.
-        app = _app(fail_on={7})
+    def test_partial_device_write_blocks_followup_until_settled_and_resumed(self):
+        from omnibci.application.events import CommandRequest
+
+        app = _app()
+        def partial_write(command):
+            app.actuator.executed.append(dict(command))
+            if command["target_id"] == 7:
+                raise OSError("write acknowledgement lost")
+        app.actuator.execute = partial_write
         app._enqueue_command(Event(EventType.ActuationCommand, actuation_payload({'target_id': 7})))
         _run(app.execute_command())
         app._enqueue_command(Event(EventType.ActuationCommand, actuation_payload({'target_id': 8})))
@@ -124,9 +129,16 @@ class TestCommandExecution:
         faults = _typed(app.event_bus, EventType.ActuationFault)
         assert len(faults) == 1
         assert faults[0].data["code"] == "COMMAND_FAILED" and faults[0].data["target_id"] == 7
-        # the next command still executed and acked
-        assert app.actuator.executed == [{"target_id": 8}]
-        assert len(_typed(app.event_bus, EventType.ActuationAck)) == 1
+        assert app.actuator.executed == [{"target_id": 7}]
+        assert _typed(app.event_bus, EventType.ActuationAck)[0].data["status"] == "cancelled"
+        resume = Event(EventType.ResumeActuation, CommandRequest("resume"))
+        _run(app._resume_actuation(resume))
+        assert not _typed(app.event_bus, EventType.CommandResult)[-1].data.ok
+        _run(app._settle_actuation(Event(EventType.SettleActuation, CommandRequest("settle"))))
+        _run(app._resume_actuation(resume))
+        app._enqueue_command(Event(EventType.ActuationCommand, actuation_payload({"target_id": 8})))
+        _run(app.execute_command())
+        assert app.actuator.executed == [{"target_id": 7}, {"target_id": 8}]
 
     def test_queued_failing_command_is_superseded_not_executed(self):
         # Backlog semantics: a failing command that was already superseded in

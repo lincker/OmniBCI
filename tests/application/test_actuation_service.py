@@ -217,3 +217,113 @@ async def test_status_blocked_on_process_manager_lock_does_not_stall_ipc_eligibi
         release.set()
         thread.join(2.0)
     assert status_done.is_set()
+
+
+@pytest.mark.asyncio
+async def test_invalid_command_fault_is_recorded_without_quarantining_session(actuation_service, actuation_host):
+    owner = actuation_service
+    actuation_host.is_peer_connected.return_value = True
+    actuation_host.is_current_peer_channel.side_effect = lambda role, cid: role == "actuation" and cid == "ch-current"
+    assert await owner.start(selection()) == "started"
+
+    owner.on_actuation_fault(Event(EventType.ActuationFault, {
+        "peer": "actuation",
+        "channel_id": "ch-current",
+        "code": "INVALID_COMMAND",
+        "command_id": "cmd-bad-1",
+        "message": "confidence out of range",
+    }))
+    assert not owner._admission.requires_recovery("actuation")
+    assert owner.last_command_fault == {
+        "code": "INVALID_COMMAND",
+        "command_id": "cmd-bad-1",
+        "message": "confidence out of range",
+    }
+
+    trial = Event(EventType.TrialCompleted, TrialOutcome("graph", 1, Classification(2, 1)))
+    owner.on_trial_completed(trial, lambda: True)
+    actuation_host.forward_to_peer.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_link_lost_quarantines_unsettled_session_even_after_reconnect_but_ignores_settled_or_stale_channel(
+    actuation_service, actuation_host,
+):
+    owner = actuation_service
+    actuation_host.cancel_unaccepted_peer.return_value = False
+    actuation_host.is_peer_connected.return_value = True
+    actuation_host.is_current_peer_channel.side_effect = lambda role, cid: role == "actuation" and cid == "ch-1"
+    assert await owner.start(selection()) == "started"
+
+    # Alarm from a replaced channel is ignored.
+    owner.on_actuation_fault(Event(EventType.ActuationFault, {
+        "peer": "actuation",
+        "channel_id": "ch-old",
+        "code": "LINK_LOST",
+        "message": "heartbeat timeout",
+    }))
+    assert owner.is_active and not owner._admission.requires_recovery("actuation")
+
+    # Watchdog marks channel disconnected first, then emits LINK_LOST for ch-1.
+    actuation_host.is_peer_connected.return_value = False
+    assert not owner.is_active
+    owner.on_actuation_fault(Event(EventType.ActuationFault, {
+        "peer": "actuation",
+        "channel_id": "ch-1",
+        "code": "LINK_LOST",
+        "message": "heartbeat timeout (1.100s)",
+    }))
+    assert owner._admission.requires_recovery("actuation")
+
+    # Even if the external peer reconnects before settlement, zero new intents forward.
+    actuation_host.is_peer_connected.return_value = True
+    owner.on_trial_completed(Event(EventType.TrialCompleted, TrialOutcome("graph", 2, Classification(1, 1))), lambda: True)
+    actuation_host.forward_to_peer.assert_not_called()
+
+    # Stop settles and clears recovery; a subsequent LINK_LOST after settlement is ignored.
+    await owner.stop()
+    assert not owner._admission.requires_recovery("actuation")
+    actuation_host.is_peer_connected.return_value = False
+    owner.on_actuation_fault(Event(EventType.ActuationFault, {
+        "peer": "actuation",
+        "channel_id": "ch-1",
+        "code": "LINK_LOST",
+        "message": "link lost",
+    }))
+    assert not owner._admission.requires_recovery("actuation")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["COMMAND_FAILED", "COMMAND_INTERRUPTED"])
+async def test_device_execution_fault_quarantines_session_without_optional_flags(actuation_service, actuation_host, code):
+    owner = actuation_service
+    actuation_host.is_peer_connected.return_value = True
+    actuation_host.is_current_peer_channel.side_effect = lambda role, cid: role == "actuation" and cid == "ch-1"
+    assert await owner.start(selection(True)) == "started"
+
+    owner.on_actuation_fault(Event(EventType.ActuationFault, {
+        "peer": "actuation",
+        "channel_id": "ch-1",
+        "code": code,
+        "command_id": "cmd-7",
+        "message": "Device completion is unconfirmed",
+    }))
+    assert owner._admission.requires_recovery("actuation")
+    assert not owner.is_active
+    owner.on_trial_completed(Event(EventType.TrialCompleted, TrialOutcome("graph", 2, Classification(1, 1))), lambda: True)
+    actuation_host.forward_to_peer.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_fault_arriving_during_managed_start_cannot_be_overwritten_by_readiness(actuation_service, actuation_host):
+    owner = actuation_service
+    actuation_host.is_current_peer_channel.return_value = True
+    def lose_link(*, settings_snapshot):
+        owner.on_actuation_fault(Event(EventType.ActuationFault, {
+            "peer": "actuation", "channel_id": "current", "code": "LINK_LOST",
+        }))
+    owner._process_manager.start.side_effect = lose_link
+    with pytest.raises(RuntimeError, match="settlement"):
+        await owner.start(selection(True))
+    assert owner._admission.requires_recovery("actuation")
+    assert not owner.is_active
