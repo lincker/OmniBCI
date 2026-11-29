@@ -2,6 +2,7 @@
 from queue import Empty, Full
 from time import monotonic
 
+import numpy as np
 import pytest
 
 from omnibci.application.acquisition_preview import MAX_FRAME_BYTES, PREVIEW_QUEUE_SIZE
@@ -110,18 +111,34 @@ def test_close_is_local_idempotent_and_does_not_wait_for_the_lock(channel):
         channel._lock.release()
 
 
-def _cache_frame(sequence=0, capture="a", generation="g", values=None):
-    import pickle
+def _cache_frame(sequence=0, capture="a", generation="g", values=None, **metadata):
     import numpy as np
+    from omnibci.infrastructure.acquisition.preview_codec import encode_preview_frame
 
-    return pickle.dumps(dict(
+    arr = np.array([[1, 2], [0, 1]]) if values is None else values
+    frame = dict(
         capture_id=capture, generation=generation, sequence_id=sequence,
-        timestamp_ns="1800000000000000001", original_shape=[2, 2],
-        dtype="float64", row_indices=[0, 1], sample_start=0, sample_count=2,
-        values=np.array([[1, 2], [0, 1]]) if values is None else values,
+        timestamp_ns="1800000000000000001", original_shape=list(arr.shape),
+        dtype=str(arr.dtype), row_indices=list(range(arr.shape[0])), sample_start=0, sample_count=arr.shape[1],
+        values=arr,
         descriptor=None, connection_id="c", source_id="s", acquisition_revision="r", engine_revision="engine",
-        trigger_row_index=1,
-    ))
+        trigger_row_index=max(0, arr.shape[0] - 1),
+    )
+    return encode_preview_frame({**frame, **metadata})
+
+
+@pytest.mark.parametrize("metadata", [
+    {"row_indices": [0, 2]}, {"row_indices": [1, 1]}, {"row_indices": []},
+    {"trigger_row_index": 0}, {"sample_start": 1}, {"dtype": "float32"},
+])
+def test_cache_rejects_metadata_inconsistent_with_original_samples(metadata):
+    from queue import Queue
+    from omnibci.infrastructure.acquisition.preview_cache import PreviewCache
+
+    cache = PreviewCache(Queue(), generation="g")
+    with pytest.raises(ValueError):
+        cache.accept(_cache_frame(**metadata))
+    assert cache.read("a")["received"] == 0
 
 
 def test_cache_is_bounded_and_filters_captures_and_generations():
@@ -178,3 +195,82 @@ async def test_consumer_stops_with_empty_queue_and_isolates_malformed_frame():
     await asyncio.wait_for(cache.stop(), 1)
     await cache.stop()
     assert cache.stopped
+
+
+@pytest.mark.parametrize("dtype,samples", [
+    (np.dtype("float16"), [[1.5, -0.25], [0.0, 1.0]]),
+    (np.dtype("<i2"), [[-300, 1024], [0, 7]]),
+    (np.dtype(">i2"), [[-300, 1024], [0, 7]]),
+    (np.dtype("bool"), [[True, False], [False, True]]),
+    (np.dtype(">i2"), [[], []]),
+])
+def test_binary_codec_preserves_endianness_float16_bool_and_empty_slices(dtype, samples):
+    from queue import Queue
+    import numpy as np
+    from omnibci.infrastructure.acquisition.preview_cache import PreviewCache
+
+    arr = np.array(samples, dtype=dtype).reshape(2, len(samples[0]))
+    cache = PreviewCache(Queue(), generation="g")
+    cache.accept(_cache_frame(0, values=arr))
+    detail = cache.read("a", 0)["chunk"]
+    assert detail["dtype"] == str(arr.dtype)
+    assert detail["sample_count"] == arr.shape[1]
+    assert detail["values"] == arr.tolist()
+
+
+@pytest.mark.parametrize(("field_json", "encoding"), [
+    pytest.param('{"unit":"V","unit":"mV"}', "utf-8", id="nested-duplicate-key"),
+    ("NaN", "utf-8"), ("Infinity", "utf-8"), ("-Infinity", "utf-8"),
+    ("1", "utf-16"), ("1", "utf-32"),
+])
+def test_binary_codec_requires_strict_utf8_header_json(field_json, encoding):
+    import struct
+    from omnibci.infrastructure.acquisition.preview_codec import parse_preview_frame
+
+    frame = _cache_frame(descriptor={"channel": "HEADER_VALUE"})
+    prefix = struct.Struct(">4sI")
+    magic, header_length = prefix.unpack_from(frame)
+    raw_offset = prefix.size + header_length
+    header_text = frame[prefix.size:raw_offset].decode("utf-8")
+    header = header_text.replace('"HEADER_VALUE"', field_json).encode(encoding)
+    payload = prefix.pack(magic, len(header)) + header + frame[raw_offset:]
+
+    with pytest.raises(ValueError, match="^Invalid preview frame header JSON$"):
+        parse_preview_frame(payload)
+
+
+def test_binary_codec_rejects_bad_versions_disallowed_dtypes_and_mismatched_lengths():
+    import json
+    import struct
+    from queue import Queue
+    from omnibci.infrastructure.acquisition.preview_cache import PreviewCache
+
+    cache = PreviewCache(Queue(), generation="g")
+    valid = _cache_frame(0)
+
+    # Bad magic / version
+    with pytest.raises(ValueError, match="version"):
+        cache.accept(b"OBP\x02" + valid[4:])
+
+    # Truncated header
+    with pytest.raises(ValueError, match="header"):
+        cache.accept(struct.pack(">4sI", b"OBP\x01", 9999) + b"{}")
+
+    # Disallowed object wire dtype
+    bad_header = json.dumps({
+        "capture_id": "a", "generation": "g", "sequence_id": 1, "timestamp_ns": "0",
+        "original_shape": [2, 2], "dtype": "object", "wire_dtype": "|O",
+        "row_indices": [0, 1], "sample_start": 0, "sample_count": 2, "trigger_row_index": 1,
+    }).encode("utf-8")
+    with pytest.raises(ValueError, match="dtype"):
+        cache.accept(struct.pack(">4sI", b"OBP\x01", len(bad_header)) + bad_header)
+
+    # Mismatched raw byte length (1 extra byte and 1 missing byte)
+    with pytest.raises(ValueError, match="byte length"):
+        cache.accept(valid + b"\x00")
+    with pytest.raises(ValueError, match="byte length"):
+        cache.accept(valid[:-1])
+
+    # Subsequent valid frame still succeeds cleanly.
+    cache.accept(_cache_frame(2))
+    assert [item["sequence_id"] for item in cache.read("a")["chunks"]] == [2]

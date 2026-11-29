@@ -7072,6 +7072,19 @@
             "type": "integer",
             "title": "Enqueued"
           },
+          "last_enqueued_sequence": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Enqueued Sequence",
+            "description": "Sequence of the last preview chunk successfully enqueued for this capture."
+          },
           "dropped": {
             "type": "integer",
             "title": "Dropped"
@@ -7136,6 +7149,7 @@
           "selection",
           "observed",
           "enqueued",
+          "last_enqueued_sequence",
           "dropped",
           "oversized",
           "enqueued_bytes",

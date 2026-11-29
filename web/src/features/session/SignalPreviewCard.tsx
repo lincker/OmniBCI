@@ -1,8 +1,9 @@
 /** Bounded discrete chunk preview with lightweight single-chunk Canvas sparklines. */
 import { useEffect, useRef, useState } from "react";
-import { api, type AcquisitionPreviewChunk } from "../../api/client";
+import type { AcquisitionPreviewChunk } from "../../api/client";
 import { AcquisitionPreview } from "../../AcquisitionPreview";
 import { useConsole } from "../../app/ConsoleProvider";
+import { CARD_POLL_MS, usePreviewPoll, usePreviewWaveform } from "../../hooks/useAcquisitionPreview";
 import { useI18n } from "../../i18n";
 import { Disclosure } from "../../shared/ui";
 
@@ -75,36 +76,23 @@ export function SignalPreviewCard() {
   const revision = runtime.status?.applied?.acquisition;
   const streaming = !!acquisition.data?.streaming;
   const [expanded, setExpanded] = useState(false);
-  const [latestChunk, setLatestChunk] = useState<AcquisitionPreviewChunk | null>(null);
-
-  useEffect(() => {
-    if (!expanded || !generation || !streaming) {
-      if (!running) setLatestChunk(null);
-      return;
-    }
-    let alive = true;
-    const poll = async () => {
-      try {
-        const preview = await api.acqPreview(generation);
-        const tail = preview?.chunks.at(-1);
-        if (!alive || !preview?.capture_id || !tail) return;
-        const detail = await api.acqPreviewChunk(generation, preview.capture_id, tail.sequence_id);
-        if (alive && detail) setLatestChunk(detail);
-      } catch {
-        // Discrete table below surfaces explicit errors when opened.
-      }
-    };
-    void poll();
-    const timer = setInterval(() => { void poll(); }, 1500);
-    return () => { alive = false; clearInterval(timer); };
-  }, [expanded, generation, streaming, running]);
+  const [inspecting, setInspecting] = useState(false);
+  const activeGeneration = expanded ? generation : null;
+  const { chunk, onPreview, readChunk } = usePreviewWaveform(activeGeneration);
+  usePreviewPoll(inspecting && revision ? null : activeGeneration, streaming, CARD_POLL_MS, onPreview);
 
   return (
-    <Disclosure title={t("preview.title")} onToggle={setExpanded}>
+    <Disclosure title={t("preview.title")} onToggle={(open) => {
+      setExpanded(open);
+      if (!open) setInspecting(false);
+    }}>
       {expanded && (
         <>
-          {latestChunk && latestChunk.generation === generation && <ChunkSparkline chunk={latestChunk} />}
+          {chunk && chunk.generation === generation && <ChunkSparkline chunk={chunk} />}
           <AcquisitionPreview
+            onPreview={onPreview}
+            readChunk={readChunk}
+            onOpenChange={setInspecting}
             generation={generation}
             revision={revision}
             connectionId={acquisition.data?.connection_id ?? null}

@@ -133,6 +133,9 @@ class AcquisitionPreviewResponse(BaseModel):
     selection: AcquisitionPreviewSelectionModel | None
     observed: int
     enqueued: int
+    last_enqueued_sequence: int | None = Field(
+        ge=0, description="Sequence of the last preview chunk successfully enqueued for this capture."
+    )
     dropped: int
     oversized: int
     enqueued_bytes: int

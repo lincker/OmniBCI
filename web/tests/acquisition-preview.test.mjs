@@ -8,6 +8,7 @@ import { createServer } from "vite";
 const server = await createServer({ server: { middlewareMode: true, hmr: false, ws: false, watch: null } });
 after(() => server.close());
 const { AcquisitionPreview, PreviewChunkTable, PreviewChunkDetail, PreviewChunks, parsePreviewSelection, previewValueKey } = await server.ssrLoadModule("/src/AcquisitionPreview.tsx");
+const { SignalPreviewCard } = await server.ssrLoadModule("/src/features/session/SignalPreviewCard.tsx");
 const { api } = await server.ssrLoadModule("/src/api/client.ts");
 const { translate } = await server.ssrLoadModule("/src/i18n.tsx");
 const english = { language: "en", t: (key, params) => translate("en", key, params) };
@@ -38,7 +39,7 @@ const snapshot = (chunks, changes = {}) => ({
   acquisition_revision: "a".repeat(64), source_id: "source-original", connection_id: "connection-original",
   status: "capturing", reason: null, continuous: true, available: true, cache_errors: 0,
   dropped: 0, oversized: 0, stream_chunk_count: chunks.length, stream_sample_count: chunks.length * 3,
-  last_sequence: chunks.at(-1)?.sequence_id ?? -1, limits,
+  last_sequence: chunks.at(-1)?.sequence_id ?? -1, last_enqueued_sequence: chunks.at(-1)?.sequence_id ?? null, limits,
   selection: { rows: [2], sample_start: 5, sample_count: 3, chunk_count: 32, include_trigger: true },
   observed: chunks.length, enqueued: chunks.length, received: chunks.length, ...changes,
 });
@@ -168,12 +169,12 @@ test("sample text is inert and an empty retained selection creates no synthetic 
 const sameDependencies = (left, right) => !!left && !!right && left.length === right.length
   && left.every((value, index) => Object.is(value, right[index]));
 
-function previewHarness(Component, initialProps) {
+function previewHarness(Component, initialProps, context = english) {
   const hooks = [];
   let cursor = 0, dirty = true, tree, pendingEffects = [];
   const props = { ...initialProps };
   const dispatcher = {
-    useContext: () => english,
+    useContext: () => context,
     useState(initial) {
       const index = cursor++;
       hooks[index] ??= { value: typeof initial === "function" ? initial() : initial };
@@ -229,6 +230,9 @@ async function panelHarness() {
     connectionId: "connection-original", streaming: true, disabled: false };
   const preview = previewHarness(AcquisitionPreview, props);
   await preview.settle();
+  assert.equal(component(preview.tree, "CapturePanel"), undefined);
+  preview.tree.props.onToggle({ currentTarget: { open: true } });
+  await preview.settle();
   const element = component(preview.tree, "CapturePanel");
   const panel = previewHarness(element.type, element.props);
   await panel.settle();
@@ -254,11 +258,12 @@ function polling(responses) {
   };
   return {
     requests,
-    async next() {
+    get pending() { return timers.filter((item) => !item.cancelled).length; },
+    async next(delay = 250) {
       const timer = timers.find((item) => !item.cancelled);
       assert.ok(timer, "No preview poll was scheduled");
       timer.cancelled = true;
-      assert.equal(timer.delay, 250);
+      assert.equal(timer.delay, delay);
       await timer.callback();
     },
     restore() {
@@ -271,7 +276,140 @@ function polling(responses) {
   };
 }
 
-test("live preview opens automatically and polling does not overwrite edited matrix selection", async () => {
+function previewCard(t, streaming, responses) {
+  const context = { ...english, engine: { data: { running: true } },
+    runtime: { status: { generation: "generation-original", applied: { acquisition: "revision" } } },
+    acquisition: { data: { streaming, connection_id: "connection-original" } },
+    runtimeControls: { operationReason: () => null } };
+  const polls = polling(responses);
+  const card = previewHarness(SignalPreviewCard, {}, context);
+  t.after(() => { card.dispose(); polls.restore(); });
+  return { card, polls, context };
+}
+
+test("idle preview stops polling, wakes on streaming and stops again after an empty capture", async (t) => {
+  const idle = snapshot([], { status: "idle", capture_id: null });
+  const live = snapshot([summary(0)]);
+  const { card, polls, context } = previewCard(t, false, [idle, live, live, snapshot([], { status: "finished" })]);
+  const detail = t.mock.method(api, "acqPreviewChunk", async () => chunk({ sequence_id: 0 }));
+  await card.settle();
+  assert.equal(card.tree.props.children, false);
+  assert.equal(polls.requests.length, 0);
+  card.tree.props.onToggle(true); await card.settle();
+  assert.equal(polls.requests.length, 1);
+  assert.equal(polls.pending, 0, "An idle snapshot ends background polling");
+  context.acquisition.data.streaming = true;
+  card.update({}); await card.settle();
+  await polls.next(1500); await card.settle();
+  assert.equal(polls.requests.length, 3);
+  assert.equal(detail.mock.callCount(), 1, "An unchanged retained tail is fetched once");
+  context.acquisition.data.streaming = false;
+  card.update({}); await card.settle();
+  assert.equal(polls.requests.length, 4);
+  assert.equal(polls.pending, 0);
+  card.tree.props.onToggle(false); await card.settle();
+  assert.equal(card.tree.props.children, false);
+});
+
+test("an open inspector also sleeps while idle and resumes its 250 ms updates on restart", async () => {
+  const { preview, panel } = await panelHarness();
+  const live = snapshot([summary(41)]);
+  const polls = polling([snapshot([], { status: "idle", capture_id: null }), live, live, { ...live, status: "finished" }]);
+  const element = component(panel.tree, "PreviewStatus");
+  const status = previewHarness(element.type, { ...element.props, streaming: false });
+  try {
+    await status.settle();
+    assert.equal(polls.pending, 0);
+    status.update({ streaming: true }); await status.settle();
+    await polls.next(250); await status.settle();
+    status.update({ streaming: false }); await status.settle();
+    assert.equal(polls.requests.length, 4);
+    assert.equal(polls.pending, 0);
+    assert.equal(component(status.tree, "PreviewChunks").props.snapshot.status, "finished");
+  } finally { status.dispose(); panel.dispose(); preview.dispose(); polls.restore(); }
+});
+
+test("a stopped rolling preview follows the last enqueued sequence through a late frame and a detail retry", async (t) => {
+  const window = (last) => snapshot(Array.from({ length: 32 }, (_, i) => summary(last - 31 + i)), {
+    status: "finished", observed: 45, enqueued: 40, received: 32, dropped: 5,
+    last_sequence: 44, last_enqueued_sequence: 39,
+  });
+  const stopping = { ...window(38), status: "capturing", enqueued: 39, last_enqueued_sequence: 38 };
+  const { card, polls } = previewCard(t, false, [stopping, stopping, stopping, window(38), window(38), window(39), window(39)]);
+  const reads = [];
+  t.mock.method(api, "acqPreviewChunk", async (_generation, _capture, sequence) => {
+    reads.push(sequence);
+    if (sequence === 39 && reads.filter(item => item === 39).length === 1) throw new Error("Tail unavailable");
+    return chunk({ sequence_id: sequence });
+  });
+  await card.settle(); card.tree.props.onToggle(true); await card.settle();
+  for (let i = 0; i < 6; i++) { await polls.next(1500); await card.settle(); }
+  assert.deepEqual(reads, [38, 39, 39]);
+  assert.equal(component(card.tree, "ChunkSparkline").props.chunk.sequence_id, 39);
+  assert.equal(polls.pending, 0, "Retained count will never catch up with enqueued count");
+});
+
+for (const failure of ["status", "missing tail", "detail"]) {
+  test(`stopped preview bounds retries after a persistent ${failure} failure`, async (t) => {
+    const value = failure === "status" ? new Error("Worker unavailable") :
+      snapshot(failure === "detail" ? [summary(0)] : [], { status: "finished", enqueued: 1, last_enqueued_sequence: 0 });
+    const { card, polls } = previewCard(t, false, Array(9).fill(value));
+    const detail = t.mock.method(api, "acqPreviewChunk", async () => { throw new Error("Detail unavailable"); });
+    await card.settle(); card.tree.props.onToggle(true); await card.settle();
+    for (let i = 0; i < 8 && polls.pending; i++) { await polls.next(1500); await card.settle(); }
+    assert.equal(polls.pending, 0);
+    assert.equal(polls.requests.length, 4, "One initial read and three retries");
+    assert.equal(detail.mock.callCount(), failure === "detail" ? 4 : 0);
+  });
+}
+
+test("inspector publishes status and shares a pending tail with the selected matrix", async (t) => {
+  const first = snapshot([summary(41)]), next = snapshot([summary(41), summary(42)]);
+  const { card, polls } = previewCard(t, true, [first, first, next, next]);
+  const slow = deferred();
+  const reads = [];
+  t.mock.method(api, "acqPreviewChunk", async (_generation, _capture, sequence) => {
+    reads.push(sequence);
+    if (sequence === 41) await slow.promise;
+    return chunk({ sequence_id: sequence });
+  });
+  const mount = async (element) => {
+    const view = previewHarness(element.type, element.props);
+    t.after(() => view.dispose());
+    await view.settle();
+    return view;
+  };
+  await card.settle(); card.tree.props.onToggle(true); await card.settle();
+  const inspector = await mount(component(card.tree, "AcquisitionPreview"));
+  inspector.tree.props.onToggle({ currentTarget: { open: true } });
+  await inspector.settle(); await card.settle();
+  assert.equal(polls.pending, 0, "Opening the inspector cancels the card timer");
+  const panel = await mount(component(inspector.tree, "CapturePanel"));
+  const status = await mount(component(panel.tree, "PreviewStatus"));
+  const retained = component(status.tree, "PreviewChunks");
+  assert.ok(retained, "Metadata is rendered before the waveform request resolves");
+  const chunks = await mount(retained);
+  chunkButtons(chunks.tree)[0].props.onClick(); await chunks.settle();
+  const matrix = await mount(selectedDetail(chunks.tree));
+  assert.deepEqual(reads, [41]);
+  await polls.next(); await status.settle();
+  assert.equal(component(status.tree, "PreviewChunks").props.snapshot, next);
+  assert.deepEqual(reads, [41], "Only one automatic waveform read is in flight");
+  slow.resolve(); await matrix.settle(); await card.settle();
+  assert.equal(matrix.shown.sequence_id, 41);
+  assert.deepEqual(reads, [41, 42], "The latest tail is loaded as soon as the slow read completes");
+  await polls.next(); await card.settle();
+  assert.deepEqual(reads, [41, 42]);
+  assert.equal(component(card.tree, "ChunkSparkline").props.chunk.sequence_id, 42);
+  assert.equal(matrix.shown.sequence_id, 41);
+  chunks.update(component(status.tree, "PreviewChunks").props); await chunks.settle();
+  chunkButtons(chunks.tree)[1].props.onClick(); await chunks.settle();
+  matrix.update(selectedDetail(chunks.tree).props); await matrix.settle();
+  assert.equal(matrix.shown.sequence_id, 42);
+  assert.deepEqual(reads, [41, 42], "Selecting the completed waveform reuses its detail");
+});
+
+test("opening the inspector starts live preview and polling preserves edited matrix selection", async () => {
   const original = api.acqPreviewStart;
   const requests = [];
   api.acqPreviewStart = async (body) => {

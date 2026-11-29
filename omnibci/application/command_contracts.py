@@ -97,13 +97,19 @@ def _preview_request(value, *, action):
 def _preview_receipt(value):
     identities = {"capture_id", "generation", "acquisition_revision", "engine_revision", "source_id", "connection_id"}
     counts = {"observed", "enqueued", "dropped", "oversized", "enqueued_bytes", "stream_chunk_count", "stream_sample_count"}
-    data = _record(value, identities | counts | {"status", "reason", "continuous", "selection", "limits", "last_sequence"})
+    data = _record(value, identities | counts | {"status", "reason", "continuous", "selection", "limits",
+                                                 "last_sequence", "last_enqueued_sequence"})
     for key in identities:
         if data[key] is not None:
             _text(data[key])
     for key in counts:
         _integer(data[key])
     _integer(data["last_sequence"], -1)
+    tail = data["last_enqueued_sequence"]
+    if tail is not None:
+        _integer(tail)
+    if (tail is None) != (data["enqueued"] == 0):
+        raise ValueError("Preview tail must identify the last successfully enqueued chunk")
     if (data["status"] not in {"idle", "capturing", "finished"}
             or type(data["continuous"]) is not bool
             or data["reason"] is not None and not isinstance(data["reason"], str)

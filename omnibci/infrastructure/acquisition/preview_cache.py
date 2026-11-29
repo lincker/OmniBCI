@@ -4,11 +4,11 @@ from collections import OrderedDict
 from copy import deepcopy
 import logging
 import math
-import pickle
 from queue import Empty
 from threading import Lock
 
 from omnibci.application.acquisition_preview import MAX_CACHE_BYTES, MAX_CHUNKS, MAX_FRAME_BYTES
+from omnibci.infrastructure.acquisition.preview_codec import decode_preview_values, parse_preview_frame
 
 logger = logging.getLogger(__name__)
 
@@ -68,12 +68,11 @@ class PreviewCache:
     def accept(self, payload: bytes) -> None:
         if type(payload) is not bytes or len(payload) > MAX_FRAME_BYTES:
             raise ValueError("Invalid preview frame size")
-        # Only the trusted acquisition child writes to this private IPC queue.
-        frame = pickle.loads(payload)
-        if frame["generation"] != self._generation:
+        header, raw_offset, dtype = parse_preview_frame(payload)
+        if header["generation"] != self._generation:
             return
-        key = (frame["capture_id"], frame["sequence_id"])
-        summary = {name: frame[name] for name in (
+        key = (header["capture_id"], header["sequence_id"])
+        summary = {name: header[name] for name in (
             "sequence_id", "timestamp_ns", "original_shape", "dtype",
             "row_indices", "sample_start", "sample_count", "trigger_row_index",
         )}
@@ -82,11 +81,11 @@ class PreviewCache:
             previous = self._frames.pop(key, None)
             if previous is not None:
                 self._bytes -= len(previous[0])
-            self._frames[key] = (payload, summary)
+            self._frames[key] = (payload, summary, header, raw_offset, dtype)
             self._bytes += len(payload)
             while len(self._frames) > MAX_CHUNKS or self._bytes > MAX_CACHE_BYTES:
-                _, (removed, _) = self._frames.popitem(last=False)
-                self._bytes -= len(removed)
+                _, removed_entry = self._frames.popitem(last=False)
+                self._bytes -= len(removed_entry[0])
 
     def read(self, capture_id: str | None, sequence_id: int | None = None) -> dict:
         with self._lock:
@@ -98,9 +97,15 @@ class PreviewCache:
                 "chunks": deepcopy([value[1] for _, value in entries]),
             }
         if sequence_id is not None:
-            # Decode and format outside the lock; each reader owns its result.
-            frame = pickle.loads(selected[0]) if selected is not None else None
-            if frame is not None:
-                frame["values"] = [[_json_number(value) for value in row] for row in frame["values"].tolist()]
+            # Decode values and format outside the lock; metadata was validated once on accept().
+            frame = None
+            if selected is not None:
+                payload, _, header, raw_offset, dtype = selected
+                shape = (len(header["row_indices"]), header["sample_count"])
+                values = decode_preview_values(payload, raw_offset, dtype, shape)
+                frame = {
+                    **deepcopy(header),
+                    "values": [[_json_number(value) for value in row] for row in values.tolist()],
+                }
             result["chunk"] = frame
         return result

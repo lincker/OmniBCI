@@ -1,6 +1,5 @@
 """Acquisition previews never become a second signal consumer."""
 import asyncio
-import pickle
 from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -15,6 +14,7 @@ from omnibci.application.events import CommandRequest
 from omnibci.domain.signal import SignalChunk
 from omnibci.infrastructure.acquisition.acquisition import AcquisitionCommand, AcquisitionRuntime
 from omnibci.infrastructure.acquisition.preview_capture import PreviewCapture
+from omnibci.infrastructure.acquisition.preview_codec import decode_preview_frame
 from omnibci.infrastructure.ipc.data_manager import DataManager
 
 
@@ -49,7 +49,7 @@ def test_selection_is_owned_bounded_and_preserves_trigger_and_short_tail():
     expected = original.raw_data[[1, 0, 2], 3:].copy()
     producer.offer(original, IDENTITY, descriptor={"source_id": "source"})
     original.raw_data[:] = -1
-    frame = pickle.loads(frames.get_nowait())
+    frame = decode_preview_frame(frames.get_nowait())
     assert frame["row_indices"] == [1, 0, 2]
     assert frame["original_shape"] == [3, 5]
     assert frame["sample_start"] == 3 and frame["sample_count"] == 2
@@ -62,7 +62,7 @@ def test_selection_is_owned_bounded_and_preserves_trigger_and_short_tail():
 def test_sample_start_beyond_a_short_chunk_has_an_explicit_empty_slice():
     producer, frames = capture(selection=PreviewSelection(sample_start=20))
     producer.offer(chunk(), IDENTITY)
-    frame = pickle.loads(frames.get_nowait())
+    frame = decode_preview_frame(frames.get_nowait())
     assert frame["sample_start"] == 20 and frame["sample_count"] == 0
     assert frame["values"].shape == (2, 0)
 
@@ -219,8 +219,8 @@ async def test_disabled_preview_does_not_copy_encode_or_describe_samples(monkeyp
         return chunk().raw_data.view(NoCopy)
     source.read_chunk = read
     acquisition._descriptor = SimpleNamespace(to_dict=Mock(side_effect=AssertionError("metadata copy")))
-    encode = Mock(side_effect=AssertionError("pickle copy"))
-    monkeypatch.setattr("omnibci.infrastructure.acquisition.preview_capture.pickle.dumps", encode)
+    encode = Mock(side_effect=AssertionError("preview frame encode"))
+    monkeypatch.setattr("omnibci.infrastructure.acquisition.preview_capture.encode_preview_frame", encode)
     await acquisition.fetch()
     assert acquisition._fetch_failure is None and main.qsize() == 3
     acquisition._descriptor.to_dict.assert_not_called()
@@ -316,7 +316,7 @@ def test_continuous_capture_survives_chunk_time_and_cumulative_byte_limits():
     for sequence in range(70):
         now[0] += 1
         producer.offer(SignalChunk(sequence, sequence, raw), IDENTITY)
-        frame = pickle.loads(frames.get_nowait())
+        frame = decode_preview_frame(frames.get_nowait())
         assert frame["row_indices"] == list(range(MAX_ROWS + 1))
         assert frame["sample_count"] == min(MAX_SAMPLES, MAX_VALUES // 17)
         assert frame["values"].size <= MAX_VALUES
@@ -338,7 +338,7 @@ def test_automatic_selection_preserves_small_matrices_and_original_trigger_row(r
     expected = raw[expected_rows].copy()
     producer.offer(SignalChunk(123, 0, raw), IDENTITY)
     raw[:] = -1
-    frame = pickle.loads(frames.get_nowait())
+    frame = decode_preview_frame(frames.get_nowait())
     assert frame["row_indices"] == expected_rows
     assert frame["sample_count"] == 5
     np.testing.assert_array_equal(frame["values"], expected)
@@ -347,12 +347,19 @@ def test_automatic_selection_preserves_small_matrices_and_original_trigger_row(r
 def test_full_continuous_channel_drops_frames_without_ending_capture():
     frames = Queue(maxsize=1)
     producer = PreviewCapture(frames)
+    assert producer.snapshot()["last_enqueued_sequence"] is None
     producer.start("continuous", None, IDENTITY, continuous=True)
-    for sequence in range(40):
+    for sequence in range(40, 80):
         producer.offer(chunk(sequence), IDENTITY)
     status = producer.snapshot()
     assert (status["observed"], status["enqueued"], status["dropped"]) == (40, 1, 39)
     assert status["status"] == "capturing"
+    assert status["last_enqueued_sequence"] == 40
+    frames.get_nowait()
+    producer.offer(chunk(80), IDENTITY)
+    producer.finish("source_stopped")
+    assert producer.snapshot()["last_enqueued_sequence"] == 80
+    assert producer.start("next", None, IDENTITY, continuous=True)["last_enqueued_sequence"] is None
 
 
 def test_continuous_capture_can_be_replaced_but_finite_capture_cannot():
@@ -392,7 +399,7 @@ async def test_each_stream_automatically_captures_its_first_chunk_and_retains_eo
     assert first_capture and acquisition.preview.snapshot()["continuous"] is True
     await acquisition.fetch_task
     assert main.qsize() == frames.qsize() == 3
-    assert pickle.loads(frames.get_nowait())["sequence_id"] == 0
+    assert decode_preview_frame(frames.get_nowait())["sequence_id"] == 0
     assert acquisition.preview.snapshot()["reason"] == "source_eof"
     assert acquisition.preview.snapshot()["capture_id"] == first_capture
     source.reads = 2
@@ -401,7 +408,7 @@ async def test_each_stream_automatically_captures_its_first_chunk_and_retains_eo
     assert second_capture != first_capture
     await acquisition.fetch_task
     assert main.qsize() == 5 and acquisition.preview.snapshot()["observed"] == 2
-    remaining = [pickle.loads(frames.get_nowait()) for _ in range(frames.qsize())]
+    remaining = [decode_preview_frame(frames.get_nowait()) for _ in range(frames.qsize())]
     assert [item["sequence_id"] for item in remaining if item["capture_id"] == second_capture] == [3, 4]
 
 
@@ -451,7 +458,7 @@ async def test_stopping_stream_retains_its_automatic_capture():
     assert status["capture_id"] == capture_id and status["reason"] == "source_stopped"
     assert status["status"] == "finished" and status["observed"] == 1
     assert main.qsize() == frames.qsize() == 1
-    assert pickle.loads(frames.get_nowait())["capture_id"] == capture_id
+    assert decode_preview_frame(frames.get_nowait())["capture_id"] == capture_id
 
 
 @pytest.mark.asyncio

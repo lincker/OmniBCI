@@ -1083,6 +1083,11 @@ export interface components {
             observed: number;
             /** Enqueued */
             enqueued: number;
+            /**
+             * Last Enqueued Sequence
+             * @description Sequence of the last preview chunk successfully enqueued for this capture.
+             */
+            last_enqueued_sequence: number | null;
             /** Dropped */
             dropped: number;
             /** Oversized */
