@@ -31,7 +31,7 @@ export const en = {
   "feedback.busy": "Wait for the current action to finish.",
   "feedback.confirming": "Confirming the last operation. Check its result before trying another change.",
   "feedback.applying": "Applying configuration. Wait for the operation to finish.",
-  "feedback.recovery": "Recovery is required. Use the stop controls in Run and inspect the reported failure.",
+  "feedback.recovery": "Recovery is required. Use the stop controls in Session and inspect the reported failure.",
   "feedback.runtimeUnavailable": "Runtime status is unavailable. Wait for the server connection to recover.",
   "feedback.submitting": "Submitting the reviewed configuration…",
   "feedback.queued": "Configuration change queued…",

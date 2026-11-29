@@ -2,7 +2,7 @@
 
 Updated: 2026-11-29.
 
-This document describes the **current implemented architecture** of OmniBCI across its Python backend, multi-process real-time runtime, IPC protocols, plugin system, React web console, and Electron desktop application. For planned architectural improvements, see [refactor-architecture.md](refactor-architecture.md).
+This document describes the **current implemented architecture** of OmniBCI across its Python backend, multi-process real-time runtime, IPC protocols, plugin system, React web console, and Electron desktop application.
 
 ---
 
@@ -444,4 +444,3 @@ sequenceDiagram
 | Web/Server REST, auth & WebSocket contracts | [frontend-separation.md](frontend-separation.md), [openapi.json](openapi.json) |
 | Electron desktop packaging & runtime verification | [desktop.md](desktop.md) |
 | Test suites & hardware/display validation gates | [validation.md](validation.md) |
-| Ongoing architecture review & refactoring plan | [refactor-architecture.md](refactor-architecture.md) |

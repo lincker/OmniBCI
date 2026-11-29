@@ -246,7 +246,7 @@ normal first-open approval. This is not a public distribution signing setup.
 ## CI and dependency updates
 
 [desktop.yml](../.github/workflows/desktop.yml) runs inexpensive contract, unit and
-packaging-input checks on relevant main/dev/feat-ui pushes and pull requests.
+packaging-input checks on relevant main/dev pushes and pull requests.
 Relevant pull requests and manual dispatch also run four independent native jobs.
 Each native job builds the UI and runtime,
 packages an unpacked app, verifies relocated Python and exercises the actual app.

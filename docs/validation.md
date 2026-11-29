@@ -17,7 +17,7 @@ Three GitHub Actions workflows guard repository changes:
     contributions across all seven kinds, the 18 canonical `omnibci.sdk` exports, the
     `omnibci-plugin` entry point (`validate` and deterministic `package` against
     [examples/decoder_plugin](../examples/decoder_plugin)), Engine and module settings
-    defaults, all 281 Classic40 SSVEP frame-pack entries, 11 Command10 SSVEP label
+    defaults, all 321 Classic40 SSVEP frame-pack entries, 11 Command10 SSVEP label
     textures, and 10 synthetic Command10 FBCCA target predictions. Build release wheels
     from a clean checkout so stale `build/lib` trees cannot leak deleted files.
   - `integration` (`ubuntu-latest`, `macos-latest`, `windows-latest`, Python 3.14):

@@ -68,7 +68,7 @@ export function DecoderDeveloperGuide() {
         <li>{t("guide.in")}<strong>{t("guide.setupLocation")}</strong>{t("guide.configureCurrent")}</li>
         <li>{t("guide.verifyInput")}</li>
       </ol>
-      <p>{t("guide.installationChecks")}<code>package.host_version</code>{t("guide.and")}<code>[package.requires]</code>{t("guide.exactVersions")}</p>
+      <p>{t("guide.installationChecks")}<code>package.engines.omnibci</code>, <code>package.host_version</code>{t("guide.and")}<code>[package.requires]</code>{t("guide.exactVersions")}</p>
       <p>{t("guide.completeGuideHelp")}</p>
     </section>
   </article>;

@@ -197,7 +197,7 @@ def verify_inside(root, collect):
         manifest["nativeCompatibility"] = native
         (root / "runtime-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     assert (root / "third-party-licenses" / "python-packages.json").is_file()
-    print(f"Runtime verified: {manifest['target']}, CPython {manifest['pythonVersion']}, {len(expected)} distributions, {count} plugins, 281 frames, spawn")
+    print(f"Runtime verified: {manifest['target']}, CPython {manifest['pythonVersion']}, {len(expected)} distributions, {count} plugins, 321 frames, spawn")
 
 
 def main():
