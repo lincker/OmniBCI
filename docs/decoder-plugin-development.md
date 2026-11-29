@@ -95,9 +95,9 @@ Use the complete current-configuration example in [the development workflow](plu
 omnibci-plugin develop examples/decoder_plugin --contribution oz-polarity --configuration /absolute/path/development.json --command-timeout 60
 ```
 
-This connects the explicitly configured source and starts Processing through normal hosts in separate inventory/configuration. It does not start reading. The constructor sees the frozen snapshot's resources and prepared input. Press Ctrl+C, wait for confirmed cleanup, edit and restart; the same development version can produce a fresh snapshot. Unknown cleanup retains files and blocks restart.
+This connects the explicitly configured source and starts Processing through normal hosts in separate inventory/configuration. It does not start reading. The constructor sees the frozen snapshot's resources and prepared input. Press Ctrl+C (or Ctrl+Break on Windows), wait for confirmed cleanup, edit and restart; the same development version can produce a fresh snapshot. Unconfirmed cleanup retains that isolated run directory for diagnostics without blocking subsequent runs.
 
-For ordinary use, open **Plugins → Install ZIP…**, install and enable the exact version. In **Setup → Signal Processing → Decoder**, select the Contribution and edit current parameters and mapping. Saving a Profile is optional. Connect Acquisition, inspect metadata, preview the mapped input, start Processing and then start reading. Choose an epoch detector matching the recording's event semantics. Targets must agree with the selected paradigm/effector when those modules are used.
+For ordinary use, open **Plugins → Install ZIP…**, install and enable the exact version. In **Session**, open the **Signal Processing** configuration drawer (**Decoder** slot), select the Contribution, and edit current parameters and channel mapping. Saving a Profile is optional. Connect Acquisition, inspect metadata, preview the mapped input, start Processing and then start reading. Choose an epoch detector matching the recording's event semantics. Targets must agree with the selected paradigm/effector when those modules are used.
 
 ## Verify behavior
 

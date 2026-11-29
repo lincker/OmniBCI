@@ -1,108 +1,123 @@
 # Validation
 
-This document describes the current checks. Test counts and results belong to
-the commit being reviewed, not to a permanent architecture specification.
+This document describes the current verification checks and their scope. Test counts
+and pass/fail outcomes belong to the commit being reviewed, not to a static
+specification.
 
 ## Automated checks
 
-[tests.yml](../.github/workflows/tests.yml) runs Python 3.14 headless and
-integration jobs on Linux, macOS, and Windows. Integration tests use real
-subprocesses, local IPC, and checked-in signal fixtures. The same workflow checks
-frontend tests and builds, generated REST types, and architecture imports.
+Three GitHub Actions workflows guard repository changes:
 
-The headless jobs build and install a wheel, then run
-[check_installed_wheel.py](../.github/scripts/check_installed_wheel.py) in isolated
-Python. It verifies API v1 manifests, schemas, settings defaults, the 18 canonical
-SDK exports, the author CLI entry point, deterministic starter packaging and all
-281 Classic40 stimulus frames, 11 Command10 label textures and ten synthetic
-Command10 FBCCA predictions without importing the editable checkout. The two
-Command10 packages are checked for identical target protocols. Build release wheels from a
-clean checkout to avoid retaining deleted files in an old `build/lib` directory.
+- **[tests.yml](../.github/workflows/tests.yml)** runs four check groups:
+  - `headless` (`ubuntu-latest`, `macos-latest`, `windows-latest`, Python 3.14):
+    executes the unit and headless suite (`not gui and not hardware and not integration`),
+    builds a release wheel, force-reinstalls it over the editable checkout, and runs
+    [check_installed_wheel.py](../.github/scripts/check_installed_wheel.py) under
+    `python -I`. That isolated smoke check verifies all 13 built-in Plugin API v1
+    contributions across all seven kinds, the 18 canonical `omnibci.sdk` exports, the
+    `omnibci-plugin` entry point (`validate` and deterministic `package` against
+    [examples/decoder_plugin](../examples/decoder_plugin)), Engine and module settings
+    defaults, all 281 Classic40 SSVEP frame-pack entries, 11 Command10 SSVEP label
+    textures, and 10 synthetic Command10 FBCCA target predictions. Build release wheels
+    from a clean checkout so stale `build/lib` trees cannot leak deleted files.
+  - `integration` (`ubuntu-latest`, `macos-latest`, `windows-latest`, Python 3.14):
+    exercises real spawned workers, loopback TCP IPC, private desktop control pipes,
+    isolated `omnibci-plugin develop` hosts, and checked-in CNT fixtures
+    (`integration and not gui and not hardware`).
+  - `frontend` (`ubuntu-latest`, Node 22): verifies `web/src/api/rest-types.ts` stays in
+    sync with [openapi.json](openapi.json), runs `@omnibci/web` tests, and builds the
+    web console.
+  - `architecture` (`ubuntu-latest`, Python 3.14): enforces Clean Architecture and DDD
+    layering contracts with `lint-imports`.
+- **[contract.yml](../.github/workflows/contract.yml)** re-exports the FastAPI schema on
+  Python 3.14 (`python scripts/export_openapi.py docs/openapi.json`) and fails if
+  [openapi.json](openapi.json) differs from the committed specification. Presentation
+  route or schema changes must update [openapi.json](openapi.json) and
+  `web/src/api/rest-types.ts` together.
+- **[desktop.yml](../.github/workflows/desktop.yml)** validates the Electron desktop
+  workspace and standalone Python runtime packaging:
+  - `desktop contracts` runs on push, pull request, and manual dispatch to check
+    `@omnibci/web` tests and build, `omnibci-desktop` typecheck and unit tests, and
+    [test_packaging.py](../desktop/runtime/test_packaging.py) (lockfile, manifest, and
+    build-isolation contracts).
+  - `package` (`win32-x64`, `darwin-arm64`, `darwin-x64`, `linux-x64` on pull requests
+    and `workflow_dispatch`) stages the locked standalone Python 3.14 runtime, builds
+    the unpacked Electron app, verifies relocated Python imports, copies the bundle to a
+    read-only path containing spaces and Unicode, runs packaged end-to-end smoke checks
+    via [smoke.mjs](../desktop/scripts/smoke.mjs), and optionally builds and verifies
+    native installers.
 
-[contract.yml](../.github/workflows/contract.yml) regenerates OpenAPI and compares
-it with [openapi.json](openapi.json). API changes must update that contract and
-`web/src/api/rest-types.ts` together.
-
-A configured CI matrix does not prove that every platform passed. Inspect the
-workflow results for the actual commit. Local results establish only the behavior
-on the machine where those checks ran.
+A configured CI matrix does not prove that every platform passed; inspect the workflow
+run for the commit under review. Local runs establish behavior only on the machine and
+operating system where they executed.
 
 ## Local commands
 
-Run from the repository root with the project's Python environment active:
+Run from the repository root with the project's Python 3.14 and Node 22+ environments
+active:
 
 ```sh
 python -m pytest -m "not gui and not hardware and not integration"
 python -m pytest -m "integration and not gui and not hardware"
 lint-imports
 python scripts/export_openapi.py
-npm run codegen --workspace @omnibci/web
+npm run codegen
 npm run codegen:check
 npm test
 npm run typecheck
 npm run build
+python -B desktop/runtime/test_packaging.py
 ```
 
-Tests use isolated configuration and log directories. Local IPC integration tests
-need permission to bind loopback ports. They must not use real user configuration
-files as fixtures.
+Tests use isolated temporary configuration, plugin, and log directories, and never read
+real user configuration files as fixtures. Local IPC, plugin-development host, and
+desktop connection tests bind loopback TCP ports.
 
-## Configuration and runtime coverage
+## Runtime and configuration coverage
 
-The current regression suite checks:
+The automated suites verify the following contracts:
 
-- Unified configuration management with independent module/Profile storage, history and revision conflicts.
-- Server/Engine value validation and revisions remain independent under one settings-file lock.
-- Spawned runtime components consume explicit snapshots without reading configuration storage.
-- One plugin catalog endpoint for all seven plugin kinds; retired discovery routes
-  return 404 without redirects, and stimulation trial controls remain available.
-- Engine and Server fields sharing one user settings file without lost updates,
-  including failed writes and rollback after a concurrent Server save.
-- Direct application of current values, without requiring a saved Profile or a
-  separate Engine Save action.
-- Startup snapshots, server restart requirements, and pending settings remaining
-  separate from the running Engine and module state.
-- Server routes and version 1 desktop/node protocols, with removed routes,
-  obsolete fields and unsupported protocol versions rejected.
-- Shared Web/desktop Server connections, Bearer and browser-cookie authentication,
-  same-origin validation, and client disconnection without stopping shared runtime.
-- Concurrent acquisition preview reads and runtime transitions, preserving capture
-  identity checks without reserving module operations for a read-only viewer.
-- Strict peer decoding and accepted-message liveness, uniform worker command
-  pairs, current SDK signal descriptors and declared processing input contracts.
-- Engine foundation startup and independent module start/stop, processing input
-  attachment, FIFO drain boundaries, and recovery after failures.
-- Bounded signal delivery and output sender queues. A full Processing input queue
-  closes that input and marks Processing for recovery while Acquisition continues
-  reading and previewing.
-- Static source validation/packaging through the shared installer, fixed development
-  snapshots, explicit companion packages and fresh normal hosts. Source edits cannot
-  change a running snapshot; non-zero host exit retains isolated run artifacts for
-  diagnostics without blocking subsequent runs. Development command-timeout overrides
-  affect only isolated settings.
-- File Reader → packaged starter Decoder → Logger through real HTTP/module paths,
-  joining trial/configuration identity to output acknowledgement and private
-  execution history, then confirming normal shutdown.
-- Host-owned artifact/environment readiness receipts, candidate replacement and
-  cancelled preparation; successful preparation does not imply activation or
-  physical device delivery.
-- Plugins navigation and downloadable API v1 guide/starter consistency.
-- Frontend edit preservation during operations, explicit conflict handling,
-  uncertain responses, and partial refresh failures.
+- **Configuration and settings ownership**: independent module and Profile storage with
+  history and optimistic revision checks; Engine and Server settings sharing one locked
+  `settings.toml` with atomic writes and rollback on failure; direct application of
+  current module configurations without requiring saved Profiles; and explicit runtime
+  snapshots isolated from subsequent disk edits or pending restart-only Server settings.
+- **Plugin API v1 and development snapshots**: one unified catalog across all seven
+  contribution kinds (`acquisition`, `decoder`, `filter`, `epoch_detector`, `paradigm`,
+  `trigger`, `effector`); static ZIP validation and deterministic source packaging
+  without executing plugin code; host-owned preparation and execution-history receipts;
+  and isolated `omnibci-plugin develop` hosts that defer console interrupt signals in
+  managed children to host shutdown, remove clean run directories, and retain artifacts
+  only when shutdown is unconfirmed.
+- **Engine, IPC, and module lifecycles**: independent Acquisition, Processing,
+  Stimulation, and Actuation start/stop transitions; strict versioned peer framing,
+  handshake receipts, and accepted-message liveness; bounded signal and output queues
+  with explicit FIFO drain recovery when Processing detaches or overflows; concurrent
+  read-only Acquisition preview polling; and end-to-end File Reader → Decoder → Logger
+  pipelines preserving generation, revision, and trial identities through clean
+  teardown.
+- **Web, desktop, and server boundaries**: unified error envelopes and rejection of
+  retired routes or unsupported protocol versions; Bearer token and `SameSite=Strict`
+  browser-cookie authentication with same-origin enforcement; bounded asynchronous
+  server file logging (`GET /api/v1/server/logs` reading at most 64 KiB / 200 lines from
+  the current server log across LF and CRLF line endings); private `--desktop` JSONL
+  control lifecycle and Windows Job Object process-tree ownership; and frontend draft
+  preservation, conflict handling, and connection-switch isolation.
 
-The authoritative runtime and configuration description is
-[module-config.md](module-config.md). Plugin signal contracts are documented in
-[the SDK contract](plugin-manifest.md#sdk-and-construction-api); REST and WebSocket payloads are documented
-in [frontend-separation.md](frontend-separation.md).
+Authoritative specifications live in [architecture.md](architecture.md),
+[plugin-api-v1.md](plugin-api-v1.md), [plugin-manifest.md](plugin-manifest.md),
+[plugin-development.md](plugin-development.md),
+[frontend-separation.md](frontend-separation.md), and [desktop.md](desktop.md).
 
 ## Performance and physical-device checks
 
-`python scripts/benchmark_epoch_buffer.py` compares the processing buffer with
-repeated NumPy append operations. It checks output and dtype equality, measures
-wall time and allocated memory, and isolates buffering from decoding and IPC.
-It is a local microbenchmark, not an end-to-end latency guarantee.
+`python scripts/benchmark_epoch_buffer.py` compares the processing epoch buffer against
+repeated NumPy append operations for output/dtype equality, wall time, and memory
+allocation. It is a local microbenchmark isolating buffering from decoding and IPC, not
+an end-to-end latency guarantee.
 
-Headless and simulated-device tests do not establish physical EEG connectivity,
-parallel-port marker timing, display refresh/VSync behavior, or physical actuator
-stopping. Validate those on the intended device and display. Tests marked `gui`
-or `hardware` are excluded from the automated headless and integration jobs.
+Headless and simulated-device suites do not establish physical EEG amplifier
+connectivity, parallel-port hardware trigger jitter, display refresh/VSync timing, or
+physical actuator stopping behavior. Validate those properties directly on the target
+hardware and display. Tests marked `gui` or `hardware` are excluded from the automated
+`headless` and `integration` CI jobs.

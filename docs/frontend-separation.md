@@ -1,10 +1,16 @@
 # Web and server contracts
 
 The React console in `web/` (`@omnibci/web`) is shared by browsers and the Electron desktop
-application (`desktop/`), isolated behind a single `PlatformHost` port (`web/src/platform/contracts.ts`). The Python API owns configuration and runtime control. Acquisition
-and Signal Processing run in workers; Stimulation renders in a separate native
-process. The browser displays status and decoded results, and does not render the
-stimulus or process raw EEG.
+application (`desktop/`), isolated behind a single `PlatformHost` port
+(`web/src/platform/contracts.ts`). Navigation is organized into four top-level workspaces:
+**Session** (`#session`, with legacy `#acquisition`, `#processing`, `#stimulation`,
+`#actuation`, and `#run` hashes redirecting into the matching Session drawer/view),
+**Results** (`#results`), **Plugins** (`#plugins`), and **Settings** (`#general`, `#logs`).
+
+The Python API owns configuration and runtime control. Acquisition and Signal Processing
+run in workers managed by `NeuroEngine`; Stimulation and Actuation run in independent
+processes or remote nodes over `IpcRuntime`. The console displays status, bounded chunk
+previews, and decoded results without rendering stimuli or processing raw continuous EEG.
 
 ## Minimal data flow
 
@@ -16,23 +22,24 @@ Acquisition source
   -> filters and decoder
   -> TrialCompleted
   -> live result snapshot and WebSocket
-  -> Run / Results pages
+  -> Session / Results workspaces
 ```
 
-Reading and decoding have no experiment-session lifecycle. The console does not
-create a session, select a subject, or wait for a session state before showing
-results. It displays completed classifications, not a count of raw trigger pulses.
-A trigger must open an epoch with enough usable samples for the selected decoder
-before a result appears.
+Reading and decoding require no persistent subject or recording database. Although the
+primary console workspace is named **Session**, the server tracks no persistent
+experiment-session entity: it displays completed classifications for the active Engine
+`generation`, not raw trigger pulse counts. A trigger must open an epoch with enough
+usable samples for the selected decoder before a result appears.
 
 Acquisition, Signal Processing, Stimulation and Actuation have separate plugin
 profiles and independent current values. Saving preserves a reusable Profile;
 loading copies its values into the editor. Connect applies current Acquisition
 values. Start processing, Launch stimulation, and Start actuation apply their own
-current values independently. Start engine provides shared infrastructure only.
+current values independently. Start engine initializes the shared `NeuroEngine`
+foundation without starting modules; stopping the Engine stops Acquisition and
+Processing while leaving independent Stimulation and Actuation sessions running.
 Starting reading starts the Acquisition stream independently of Processing.
-See [module operation](module-config.md#independent-modules-on-neuroengine)
-for lifecycle and input preparation behavior.
+See [system architecture](architecture.md) for lifecycle and input preparation behavior.
 
 Settings / General separates Engine current values from Server startup values.
 Engine review posts explicit `settings` to `/config/apply-plan` with
@@ -43,9 +50,11 @@ for each Server field; PATCH reports `server_restart_required`. Restarting only
 the Engine does not apply pending Server startup values. Sharing a file does not
 combine their revision checks or the four module configurations.
 
-Server diagnostics use `/server/info` and `/server/logs`. Desktop connections
-require `desktop_api_version: 1`; Engine configuration and status use the
-`engine` section and `engine_revision` fields throughout.
+Server diagnostics use `/server/info` and `/server/logs` (returning at most the last
+200 lines within the trailing 64 KiB of the current server process log, with
+`Cache-Control: no-store`). Desktop connections require `desktop_api_version: 1`;
+Engine configuration and status use the `engine` section and `engine_revision`
+fields throughout.
 
 ## Shared clients and authentication
 
@@ -77,19 +86,19 @@ on the error code and show the reported detail without inventing a runtime state
 `GET /healthz` is the health endpoint and returns its own small JSON response.
 
 Plugin discovery uses `GET /config/plugin-catalog/{kind}` for Acquisition,
-Decoder, Epoch Detector, Filter, Paradigm, Trigger and Effector. Setup and Run
-consume the same `PluginConfigurationResponse` list, including exact selections,
-parameter schemas, platform availability and trial controls. The removed
-`/plugins/{category}` and `/stimulation/paradigms` routes return 404 without
-redirects or compatibility aliases.
+Decoder, Epoch Detector, Filter, Paradigm, Trigger and Effector. Configuration
+drawers and trial controls consume the same `PluginConfigurationResponse` list,
+including exact selections, parameter schemas, platform availability and trial
+controls. The removed `/plugins/{category}` and `/stimulation/paradigms` routes
+return 404 without redirects or compatibility aliases.
 
-The complete contract is generated in [openapi.json](openapi.json). Principal Run
-operations are:
+The complete contract is generated in [openapi.json](openapi.json). Principal
+runtime control and result endpoints are:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| POST | `/engine/start` | Start shared infrastructure without starting modules |
-| POST | `/engine/stop` | Stop all modules and the engine |
+| POST | `/engine/start` | Start shared `NeuroEngine` infrastructure without starting modules |
+| POST | `/engine/stop` | Stop Acquisition, Processing, and the `NeuroEngine` foundation (independent Stimulation and Actuation sessions remain running) |
 | GET | `/engine/status` | Read foundation readiness, A/P workers, and peer connection state |
 | POST | `/acquisition/connect` | Submit current Acquisition and connect in one owned operation |
 | POST | `/acquisition/disconnect` | Disconnect the source and stop Acquisition |
@@ -98,6 +107,8 @@ operations are:
 | GET | `/acquisition/status` | Read connection and stream state |
 | GET | `/acquisition/metadata` | Read cached source metadata and descriptor without device I/O |
 | POST | `/acquisition/metadata/refresh` | Actively refresh source metadata while stopped |
+| GET | `/acquisition/preview` | Read bounded capture metadata and latest preview sequence |
+| GET | `/acquisition/preview/chunks/{sequence_id}` | Read one bounded preview chunk slice |
 | POST | `/processing/start` | Submit current Processing and start its worker |
 | POST | `/processing/stop` | Stop Processing while leaving Acquisition running |
 | GET | `/stimulation/status` | Read Stimulation state, process liveness, peer connection, and paradigm |
@@ -119,13 +130,12 @@ Both keys are always present. Each trial contains `generation`, `trial_number`,
 limited to the latest 200 trials. Restarting the engine clears them. This is not a
 persistent history or export API.
 
-The Run page's **Epoch processing** card separately shows every closed epoch,
-including decoded, no-result, interrupted and failed processing. Epoch numbers
-count all opened epochs; trial numbers still count decoded results only. The
-card refreshes once per second and pages through the whole run, rather than
-retaining only the latest 200 entries. A new engine generation clears this
-history. An epoch appears when it closes; the currently collecting epoch has no
-terminal record yet.
+The **Epoch processing** view (in **Session** and **Results**) separately shows every
+closed epoch, including decoded, no-result, interrupted and failed processing. Epoch
+numbers count all opened epochs; trial numbers still count decoded results only. The
+view refreshes once per second and pages through the whole run, rather than retaining
+only the latest 200 entries. A new engine generation clears this history. An epoch
+appears when it closes; the currently collecting epoch has no terminal record yet.
 
 `GET /results/epochs?offset=0&limit=25` returns `generation`, `total`, `offset`,
 `limit` and `epochs` in descending epoch-number order. The page limit is 100.
@@ -135,7 +145,7 @@ matrices, and there is no epoch-data detail endpoint. The internal
 `EpochProcessed` event is separate from `TrialCompleted` and is not forwarded to
 stimulation or actuation.
 
-The previous session and recording-control endpoints have been removed. External
+The previous session-entity and recording-control endpoints have been removed. External
 clients must use Acquisition stream controls and `/results`.
 
 ## WebSocket results
@@ -146,6 +156,7 @@ clients must use Acquisition stream controls and `/results`.
 | --- | --- |
 | `TrialCompleted` | `generation`, `trial_number`, classification fields, optional `processing_revision` and `acquisition_revision` |
 | `StimulationAck` | `command`, `trial_params`, `status`, `message` |
+| `StimulationStatus` | `data` (`StimulationStatusResponse`, pushed when local Stimulation state changes) |
 | `Ping` | No additional fields |
 
 The Python schema is `presentation/schemas/ws.py`; the manually maintained
@@ -182,8 +193,8 @@ From the repository root, using the project Python environment:
 
 ```sh
 python scripts/export_openapi.py
-npm --workspace web run codegen
-npm --workspace web run codegen:check
+npm run codegen
+npm run codegen:check
 npm run typecheck
 npm test
 python -m pytest tests/presentation/test_results_router.py tests/presentation/test_websocket_results.py tests/presentation/test_openapi_contract.py
