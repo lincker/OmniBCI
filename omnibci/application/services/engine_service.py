@@ -138,11 +138,6 @@ class NeuroEngineService(EnginePort):
     # Lifecycle
     # ------------------------------------------------------------------
 
-    def on_stimulation_ack(self, event: Event) -> None:
-        with self._configuration_lock:
-            if event.type == EventType.StimulationAck and self.is_engine_ready:
-                self._engine.dispatch(event)
-
     def read_acquisition_preview(self, capture_id: str | None, sequence_id: int | None = None) -> dict:
         """Read the current graph's independent cache without consuming signal data."""
         with self._configuration_lock:

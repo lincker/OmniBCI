@@ -20,7 +20,6 @@ from omnibci.shared.events import Event, EventType
 from omnibci.infrastructure.async_lifecycle import await_owned
 from omnibci.infrastructure.signal_processing.signal_processor import SignalProcessorCommand
 from omnibci.infrastructure.signal_processing.worker import SignalProcessingWorker
-from omnibci.infrastructure.neuroengine.stimulation_feedback import StimulationFeedbackHandler
 from omnibci.infrastructure.process_lifecycle import (
     ChildProcessStartupError, StartupChannel, wait_for_startup_report,
 )
@@ -106,8 +105,6 @@ class NeuroEngine:
         self._engine_revision = engine_revision
         self._generation = generation
         self._allow_process_termination = allow_process_termination
-        # Engine-side consumer of stimulation → engine feedback (StimulationAck).
-        self.stim_feedback = StimulationFeedbackHandler()
         self._debug = debug
         # The public stop flag wakes the engine loop across thread boundaries.
         self._should_stop = False
@@ -850,11 +847,6 @@ class NeuroEngine:
                 )
             )
         self.event_bus.register_event_listener(EventType.ProcessingInputFault, self._on_processing_input_fault)
-        # Stimulation → engine inbound feedback (routed in by the stimulation
-        # PeerChannel). The engine now consumes acks, not just the UI.
-        self.event_bus.register_event_listener(
-            EventType.StimulationAck, self.stim_feedback.on_ack
-        )
 
     @staticmethod
     def _make_command_router(queue: mp.Queue, command,

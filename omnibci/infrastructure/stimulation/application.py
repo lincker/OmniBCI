@@ -15,7 +15,7 @@ from omnibci.infrastructure.ipc.output_node_host import OutputNodeHost
 from omnibci.shared.events import Event, EventType
 from omnibci.infrastructure.outbound import make_stimulation_ack
 from omnibci.infrastructure.process_lifecycle import StartupReporter
-from omnibci.infrastructure.stimulation.engine_channel import engine_peer_config
+from omnibci.infrastructure.ipc.peer_configs import stimulation_client_config
 from omnibci.infrastructure.stimulation.stimulator import Stimulator
 
 logger = logging.getLogger(__name__)
@@ -43,7 +43,7 @@ class Stimulation(OutputNodeHost):
     ):
         self._init_host(
             settings_snapshot=settings_snapshot,
-            peer_config_factory=engine_peer_config,
+            peer_config_factory=stimulation_client_config,
             stop_event=stop_event,
             startup_reporter=startup_reporter,
         )

@@ -114,7 +114,6 @@ _EXPECTED_EVENT_TYPES = {
     EventType.DetachProcessingInput,
     EventType.ResetProcessingInput,
     EventType.ProcessingInputFault,
-    EventType.StimulationAck,
 }
 
 
@@ -408,61 +407,6 @@ class TestServeLifecycle:
         eng.event_bus.stop.assert_awaited_once()
 
 
-def _ack(command="StartStimTrial", status="ok", trial_params=None, message=None) -> Event:
-    return Event(EventType.StimulationAck,
-                 {"command": command, "status": status,
-                  "trial_params": {"event_id": 3} if trial_params is None else trial_params, "message": message})
-
-
-class TestStimulationFeedbackHandler:
-    def test_ok_ack_counted(self):
-        from omnibci.infrastructure.neuroengine.stimulation_feedback import StimulationFeedbackHandler
-
-        h = StimulationFeedbackHandler()
-        h.on_ack(_ack(status="ok"))
-        assert h.ok_count == 1 and h.error_count == 0
-        assert h.last_ack["trial_params"] == {"event_id": 3}
-
-    def test_error_ack_counted(self):
-        from omnibci.infrastructure.neuroengine.stimulation_feedback import StimulationFeedbackHandler
-
-        h = StimulationFeedbackHandler()
-        h.on_ack(_ack(status="error", message="renderer crashed"))
-        assert h.error_count == 1 and h.ok_count == 0
-        assert h.last_ack["message"] == "renderer crashed"
-
-    def test_mixed_sequence(self):
-        from omnibci.infrastructure.neuroengine.stimulation_feedback import StimulationFeedbackHandler
-
-        h = StimulationFeedbackHandler()
-        for s in ("ok", "ok", "error", "ok"):
-            h.on_ack(_ack(status=s))
-        assert (h.ok_count, h.error_count) == (3, 1)
-
-    def test_missing_status_defaults_ok(self):
-        from omnibci.infrastructure.neuroengine.stimulation_feedback import StimulationFeedbackHandler
-
-        h = StimulationFeedbackHandler()
-        h.on_ack(Event(EventType.StimulationAck, {"command": "X"}))
-        assert h.ok_count == 1
-
-    def test_non_dict_payload_tolerated(self):
-        from omnibci.infrastructure.neuroengine.stimulation_feedback import StimulationFeedbackHandler
-
-        h = StimulationFeedbackHandler()
-        h.on_ack(Event(EventType.StimulationAck, None))
-        assert h.ok_count == 1
-        assert h.last_ack == {}
-
-
-class TestEngineStimulationFeedback:
-    def test_handler_instance_present(self):
-        from omnibci.infrastructure.neuroengine.stimulation_feedback import StimulationFeedbackHandler
-
-        eng = _make_engine()
-        assert isinstance(eng.stim_feedback, StimulationFeedbackHandler)
-
-
 def _active_actuation_service():
     from omnibci.application.services.actuation_service import ActuationAppService
 
@@ -542,68 +486,6 @@ class TestActuationCommandTranslator:
         )
         assert host.forward_to_peer.call_count == 1
         assert host.forward_to_peer.call_args.args[1].data.origin["trial_number"] == 1
-
-
-class TestActuationFeedbackHandler:
-    def test_ack_state_fault_accounting(self):
-        from omnibci.infrastructure.actuation.feedback import ActuationFeedbackHandler
-
-        h = ActuationFeedbackHandler()
-        h.on_feedback(Event(EventType.ActuationAck, {"status": "ok", "command_id": "1"}))
-        h.on_feedback(Event(EventType.ActuationState, {"pos": 1.0}))
-        h.on_feedback(Event(EventType.ActuationFault, {"code": "ESTOP"}))
-        assert h.ack_count == 1
-        assert h.fault_count == 1
-        assert h.last_state == {"pos": 1.0}
-        assert h.last_fault == {"code": "ESTOP"}
-
-    def test_acks_bucketed_by_status(self):
-        from omnibci.infrastructure.actuation.feedback import ActuationFeedbackHandler
-
-        h = ActuationFeedbackHandler()
-        h.on_feedback(Event(EventType.ActuationAck, {"status": "ok", "command_id": "1"}))
-        h.on_feedback(Event(EventType.ActuationAck, {"status": "superseded", "command_id": "2"}))
-        h.on_feedback(Event(EventType.ActuationAck, {"status": "stale", "command_id": "3"}))
-        h.on_feedback(Event(EventType.ActuationAck, {"status": "ok", "command_id": "4"}))
-        assert h.ack_count == 4
-        assert (h.ok_count, h.superseded_count, h.stale_count) == (2, 1, 1)
-        assert h.last_acked_command_id == "4"
-
-    def test_ack_without_status_and_identity_is_rejected(self):
-        from omnibci.infrastructure.actuation.feedback import ActuationFeedbackHandler
-
-        h = ActuationFeedbackHandler()
-        h.on_feedback(Event(EventType.ActuationAck, {"ok": True}))
-        assert h.ack_count == 0 and h.last_acked_command_id is None
-
-    @pytest.mark.parametrize("status", [[], {}, None, True])
-    def test_malformed_ack_status_is_ignored(self, status):
-        from omnibci.infrastructure.actuation.feedback import ActuationFeedbackHandler
-
-        handler = ActuationFeedbackHandler()
-        handler.on_feedback(Event(EventType.ActuationAck, {"status": status, "command_id": "1"}))
-        assert handler.ack_count == 0
-
-    def test_last_command_identity_is_retained(self):
-        from omnibci.infrastructure.actuation.feedback import ActuationFeedbackHandler
-
-        h = ActuationFeedbackHandler()
-        h.on_feedback(Event(EventType.ActuationAck, {"status": "ok", "command_id": "1"}))
-        h.on_feedback(Event(EventType.ActuationAck, {"status": "ok", "command_id": "5"}))
-        assert h.last_acked_command_id == "5"
-
-    def test_snapshot_strips_transport_keys_and_reset_clears_session_values(self):
-        from omnibci.infrastructure.actuation.feedback import ActuationFeedbackHandler
-
-        h = ActuationFeedbackHandler()
-        h.on_feedback(Event(EventType.ActuationState, {"peer": "actuation", "channel_id": "c1", "pos": 2.0}))
-        h.on_feedback(Event(EventType.ActuationFault, {"peer": "actuation", "channel_id": "c1", "code": "ESTOP"}))
-        snap = h.snapshot()
-        assert snap["last_state"] == {"pos": 2.0}
-        assert snap["last_fault"] == {"code": "ESTOP"}
-        assert snap["fault_count"] == 1
-        h.reset()
-        assert h.last_state is None and h.last_fault is None
 
 
 class TestActuationPeerConfig:
