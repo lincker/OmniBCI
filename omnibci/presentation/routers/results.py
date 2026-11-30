@@ -16,7 +16,7 @@ def get_results(svc: ResultsService = Depends(get_results_service)):
 
 
 @router.get("/epochs", response_model=ApiResponse[EpochListResponse],
-            summary="List all processed epochs in the current engine run")
+            summary="List retained processed epochs in the current engine run (latest 2,000)")
 def get_epochs(offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100),
                svc: ResultsService = Depends(get_results_service)):
     return ApiResponse(data=svc.epochs(offset=offset, limit=limit))

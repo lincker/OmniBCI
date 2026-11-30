@@ -74,3 +74,32 @@ def test_epoch_page_is_empty_before_engine_start(api_client):
 @pytest.mark.parametrize("query", ["offset=-1", "limit=0", "limit=101"])
 def test_epoch_page_rejects_invalid_selection(api_client, query):
     assert api_client.get(f"/api/v1/results/epochs?{query}").status_code == 422
+
+
+def test_epoch_page_returns_empty_200_for_sys_maxsize_offset(api_client):
+    from omnibci.application.events import EpochProcessed
+    from omnibci.application.services.results_service import ResultsService
+    from omnibci.shared.events import Event, EventType
+
+    service = ResultsService(lambda: "run")
+    service.on_epoch_processed(Event(EventType.EpochProcessed, EpochProcessed(
+        generation="run", epoch_number=1, event_id=8,
+        processing_revision="rev", sample_rate=1000, channel_count=9,
+        sample_count=100, pre_trigger_samples=10,
+        started_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        completed_at=datetime(2026, 1, 1, 0, 0, 1, tzinfo=timezone.utc),
+        status="no_result", reason="end_marker",
+    )))
+    api_client.app.dependency_overrides[get_results_service] = lambda: service
+    try:
+        response = api_client.get("/api/v1/results/epochs?offset=9223372036854775807&limit=25")
+    finally:
+        api_client.app.dependency_overrides.pop(get_results_service, None)
+    assert response.status_code == 200, response.text
+    assert response.json()["data"] == {
+        "generation": "run",
+        "total": 1,
+        "offset": 9223372036854775807,
+        "limit": 25,
+        "epochs": [],
+    }

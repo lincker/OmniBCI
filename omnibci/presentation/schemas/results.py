@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class TrialResponse(BaseModel):
@@ -51,7 +51,7 @@ class EpochSummary(BaseModel):
 
 class EpochListResponse(BaseModel):
     generation: str | None
-    total: int
+    total: int = Field(description="Number of closed epochs currently retained in memory (up to 2,000).")
     offset: int
     limit: int
     epochs: list[EpochSummary]

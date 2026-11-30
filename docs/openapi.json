@@ -3233,7 +3233,7 @@
         "tags": [
           "Results"
         ],
-        "summary": "List all processed epochs in the current engine run",
+        "summary": "List retained processed epochs in the current engine run (latest 2,000)",
         "operationId": "get_epochs_api_v1_results_epochs_get",
         "parameters": [
           {
@@ -8887,7 +8887,8 @@
           },
           "total": {
             "type": "integer",
-            "title": "Total"
+            "title": "Total",
+            "description": "Number of closed epochs currently retained in memory (up to 2,000)."
           },
           "offset": {
             "type": "integer",
