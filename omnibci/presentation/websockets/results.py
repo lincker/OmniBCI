@@ -214,14 +214,15 @@ class ResultsBroadcaster:
             self.disconnect(ws)
 
 
-results_broadcaster = ResultsBroadcaster()
-
-
-async def results_ws_endpoint(websocket: WebSocket) -> None:
+async def results_ws_endpoint(
+    websocket: WebSocket,
+    broadcaster: ResultsBroadcaster | None = None,
+) -> None:
     """FastAPI WebSocket handler — mounted at /api/v1/ws/results."""
-    await results_broadcaster.connect(websocket)
+    target = broadcaster or websocket.app.state.results_broadcaster
+    await target.connect(websocket)
     try:
         while True:
             await websocket.receive_text()
     except WebSocketDisconnect:
-        results_broadcaster.disconnect(websocket)
+        target.disconnect(websocket)

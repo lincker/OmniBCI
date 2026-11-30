@@ -26,7 +26,7 @@ from omnibci.presentation.routers import server
 from omnibci.presentation.security import ApiAccessMiddleware, RequestGate
 from omnibci.application.services.runtime_state_projection import RuntimeStateProjection
 from omnibci.application.services.shutdown_service import ServerShutdownService
-from omnibci.presentation.websockets.results import results_broadcaster, results_ws_endpoint
+from omnibci.presentation.websockets.results import ResultsBroadcaster, results_ws_endpoint
 from omnibci.bootstrap import (
     server_plugin_environment, build_container, create_server_logging, load_host_settings,
 )
@@ -86,15 +86,16 @@ async def _services_lifespan(app: FastAPI, host_settings: dict):
         configuration=container.runtime_configuration, stimulation=container.stimulation_service,
         actuation=container.actuation_service,
     )
+    broadcaster: ResultsBroadcaster = app.state.results_broadcaster
     status_task = None
     body_error: BaseException | None = None
     try:
         registered = await container.start_async(
             ipc_subscriptions=[
-                (EventType.StimulationAck, results_broadcaster.on_stimulation_ack),
+                (EventType.StimulationAck, broadcaster.on_stimulation_ack),
             ],
             engine_subscriptions=[
-                (EventType.TrialCompleted, results_broadcaster.on_trial_completed),
+                (EventType.TrialCompleted, broadcaster.on_trial_completed),
             ],
         )
         app.state.engine_service = container.engine_service
@@ -106,7 +107,7 @@ async def _services_lifespan(app: FastAPI, host_settings: dict):
 
         add_actuation_telemetry = getattr(container.actuation_service, "add_telemetry_listener", None)
         if callable(add_actuation_telemetry):
-            add_actuation_telemetry(results_broadcaster.on_actuation_telemetry)
+            add_actuation_telemetry(broadcaster.on_actuation_telemetry)
 
         projection = RuntimeStateProjection(
             instance_id=app.state.instance_id,
@@ -124,12 +125,12 @@ async def _services_lifespan(app: FastAPI, host_settings: dict):
         )
         app.state.runtime_state_projection = projection
 
-        results_broadcaster.set_loop(asyncio.get_running_loop())
+        broadcaster.set_loop(asyncio.get_running_loop())
         # Heartbeat: reaps dead WS connections during idle periods and lets the
         # browser detect a silently dead feed (it cannot see protocol-level pings).
-        results_broadcaster.start_heartbeat()
+        broadcaster.start_heartbeat()
 
-        status_task = asyncio.create_task(results_broadcaster.publish_runtime_state(projection))
+        status_task = asyncio.create_task(broadcaster.publish_runtime_state(projection))
 
         logger.info("OmniBCI API server started (engine listeners registered: %d)", registered)
         yield
@@ -146,7 +147,7 @@ async def _services_lifespan(app: FastAPI, host_settings: dict):
                 pass
             except Exception as exc:
                 errors.append(f"Status publisher: {exc}")
-        results_broadcaster.stop_heartbeat()
+        broadcaster.stop_heartbeat()
         progress = app.state.shutdown_progress
         if progress is not None:
             progress("waiting_for_requests")
@@ -179,6 +180,7 @@ def create_app(*, api_token: str | None = None, desktop: bool = False) -> FastAP
     app.state.session_token = secrets.token_urlsafe(32)
     app.state.allow_process_termination = not desktop
     app.state.request_gate = RequestGate()
+    app.state.results_broadcaster = ResultsBroadcaster()
     app.state.shutdown_errors = []
     app.state.shutdown_complete = False
     app.state.shutdown_progress = None
@@ -208,7 +210,7 @@ def create_app(*, api_token: str | None = None, desktop: bool = False) -> FastAP
 
     @app.websocket("/api/v1/ws/results")
     async def ws_results(websocket: WebSocket):
-        await results_ws_endpoint(websocket)
+        await results_ws_endpoint(websocket, app.state.results_broadcaster)
 
     @app.get("/healthz", tags=["Health"])
     def healthz():

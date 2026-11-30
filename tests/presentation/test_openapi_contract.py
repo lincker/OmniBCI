@@ -293,3 +293,33 @@ class TestErrorContract:
         # A representative endpoint advertises the unified error envelope.
         responses = spec["paths"]["/api/v1/acquisition/stream/start"]["post"]["responses"]
         assert "503" in responses
+
+
+class TestWebSocketContract:
+    def test_exported_spec_includes_ws_message_schemas_and_matches_committed_file(self):
+        import json
+        from pathlib import Path
+        from scripts.export_openapi import build_spec
+
+        exported = build_spec()
+        schemas = exported["components"]["schemas"]
+        assert "WsMessage" in schemas
+        refs = {entry["$ref"] for entry in schemas["WsMessage"]["anyOf"]}
+        expected_members = {
+            "RuntimeStateChangedMessage",
+            "TrialCompletedMessage",
+            "StimulationAckMessage",
+            "ActuationFaultMessage",
+            "ActuationStateMessage",
+            "PingMessage",
+        }
+        assert refs == {f"#/components/schemas/{name}" for name in expected_members}
+        for name in expected_members:
+            member = schemas[name]
+            assert "event" in member["required"]
+            assert isinstance(member["properties"]["event"]["const"], str)
+
+        committed = json.loads(
+            (Path(__file__).resolve().parents[2] / "docs" / "openapi.json").read_text(encoding="utf-8")
+        )
+        assert committed == exported

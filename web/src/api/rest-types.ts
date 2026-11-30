@@ -2767,6 +2767,210 @@ export interface components {
             expected_revision: number;
             processing_input?: components["schemas"]["ProcessingInputModel"] | null;
         };
+        /**
+         * ActuationFaultMessage
+         * @description Session-scoped fault reported by the Actuation subsystem or link watchdog.
+         */
+        ActuationFaultMessage: {
+            /**
+             * Event
+             * @default ActuationFault
+             * @constant
+             */
+            event: "ActuationFault";
+            /** Code */
+            code: string;
+            /**
+             * Source
+             * @default null
+             */
+            source: string | null;
+            /**
+             * Command Id
+             * @default null
+             */
+            command_id: string | null;
+            /**
+             * Target Id
+             * @default null
+             */
+            target_id: number | null;
+            /**
+             * Message
+             * @default null
+             */
+            message: string | null;
+            /**
+             * Quarantined
+             * @default false
+             */
+            quarantined: boolean;
+            /**
+             * Session
+             * @default null
+             */
+            session: string | null;
+            /**
+             * Received At
+             * Format: date-time
+             */
+            received_at: string;
+        };
+        /**
+         * ActuationStateMessage
+         * @description Latest non-duplicate device state published by the Actuation subsystem.
+         */
+        ActuationStateMessage: {
+            /**
+             * Event
+             * @default ActuationState
+             * @constant
+             */
+            event: "ActuationState";
+            /** State */
+            state: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /**
+             * Session
+             * @default null
+             */
+            session: string | null;
+            /**
+             * Received At
+             * Format: date-time
+             */
+            received_at: string;
+        };
+        /**
+         * PingMessage
+         * @description Server heartbeat (every ~15 s; see websockets/results.py).
+         *
+         *     Carries no payload — its only job is liveness: the browser cannot observe
+         *     protocol-level ping/pong, so clients use *any* message (including this one)
+         *     to reset their staleness timer and force a reconnect when the feed goes
+         *     silent.  Sending it also lets the server reap dead connections during idle
+         *     periods instead of waiting for the next real broadcast.
+         */
+        PingMessage: {
+            /**
+             * Event
+             * @default Ping
+             * @constant
+             */
+            event: "Ping";
+        };
+        /**
+         * RuntimeStateChangedMessage
+         * @description Event-driven runtime state projection push ordered by (instance_id, revision).
+         */
+        RuntimeStateChangedMessage: {
+            /**
+             * Event
+             * @default RuntimeStateChanged
+             * @constant
+             */
+            event: "RuntimeStateChanged";
+            data: components["schemas"]["RuntimeSnapshotResponse"];
+        };
+        /**
+         * StimulationAckMessage
+         * @description Acknowledgement of a stimulation command, originated by the stimulation
+         *     process and relayed to clients: tells the operator whether a start/stop/trial
+         *     command was actually carried out by the OpenGL renderer.
+         */
+        StimulationAckMessage: {
+            /**
+             * Event
+             * @default StimulationAck
+             * @constant
+             */
+            event: "StimulationAck";
+            /**
+             * Command
+             * @description The acknowledged command, e.g. 'StartStimTrial'
+             */
+            command: string;
+            /**
+             * Trial Params
+             * @description Parameters of the acknowledged trial
+             * @default null
+             */
+            trial_params: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
+            /**
+             * Status
+             * @description Outcome on the stimulation side
+             * @enum {string}
+             */
+            status: "ok" | "error";
+            /**
+             * Message
+             * @description Human-readable detail (e.g. error reason)
+             * @default null
+             */
+            message: string | null;
+        };
+        /**
+         * TrialCompletedMessage
+         * @description Sent when a BCI trial finishes and a Classification is available.
+         *
+         *     Maps 1-to-1 to the domain TrialCompleted event; heavy signal data
+         *     (the Epoch) is intentionally excluded — clients receive the result,
+         *     not the raw EEG.
+         */
+        TrialCompletedMessage: {
+            /**
+             * Event
+             * @default TrialCompleted
+             * @constant
+             */
+            event: "TrialCompleted";
+            /** Generation */
+            generation: string;
+            /** Trial Number */
+            trial_number: number;
+            /**
+             * Processing Revision
+             * @default null
+             */
+            processing_revision: string | null;
+            /**
+             * Acquisition Revision
+             * @default null
+             */
+            acquisition_revision: string | null;
+            /**
+             * Target Id
+             * @description Index of the recognised stimulus target
+             */
+            target_id: number;
+            /**
+             * Event Id
+             * @description Trigger event that opened the epoch
+             */
+            event_id: number;
+            /**
+             * Confidence
+             * @description Decoder confidence in [0, 1]; None if unavailable
+             * @default null
+             */
+            confidence: number | null;
+            /**
+             * Forced
+             * @description True when recognition was triggered by an end/reset event
+             * @default false
+             */
+            forced: boolean;
+            /**
+             * Produced At
+             * Format: date-time
+             * @description UTC timestamp of classification
+             */
+            produced_at: string;
+        };
+        WsMessage: components["schemas"]["RuntimeStateChangedMessage"] | components["schemas"]["TrialCompletedMessage"] | components["schemas"]["StimulationAckMessage"] | components["schemas"]["ActuationFaultMessage"] | components["schemas"]["ActuationStateMessage"] | components["schemas"]["PingMessage"];
     };
     responses: never;
     parameters: never;

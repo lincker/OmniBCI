@@ -279,7 +279,7 @@ class TestHeartbeat:
 
 class TestWebSocketEndpoint:
     def test_receives_trial_completed(self, api_client):
-        from omnibci.presentation.websockets.results import results_broadcaster
+        broadcaster = api_client.app.state.results_broadcaster
 
         clf = _clf(target_id=9, event_id=999)
         msg = TrialCompletedMessage(
@@ -290,12 +290,35 @@ class TestWebSocketEndpoint:
         ).model_dump_json()
 
         with api_client.websocket_connect("/api/v1/ws/results") as ws:
-            asyncio.run(results_broadcaster._broadcast(msg))  # get_event_loop() is deprecated & flaky on Py3.10+
+            asyncio.run(broadcaster._broadcast(msg))  # get_event_loop() is deprecated & flaky on Py3.10+
             payload = json.loads(ws.receive_text())
 
         assert payload["event"] == "TrialCompleted"
         assert payload["target_id"] == 9
         assert payload["event_id"] == 999
+
+    def test_separate_apps_have_isolated_results_broadcasters(self):
+        from fastapi.testclient import TestClient
+        from omnibci.presentation.main import create_app
+        from omnibci.presentation.websockets import results as ws_results_mod
+
+        assert not hasattr(ws_results_mod, "results_broadcaster")
+        app_a = create_app()
+        app_b = create_app()
+        assert app_a.state.results_broadcaster is not app_b.state.results_broadcaster
+
+        client_a = TestClient(app_a)
+        client_b = TestClient(app_b)
+        with client_a.websocket_connect("/api/v1/ws/results") as ws_a:
+            with client_b.websocket_connect("/api/v1/ws/results") as ws_b:
+                assert len(app_a.state.results_broadcaster._clients) == 1
+                assert len(app_b.state.results_broadcaster._clients) == 1
+                asyncio.run(app_a.state.results_broadcaster._broadcast('{"event":"Ping"}'))
+                assert ws_a.receive_json() == {"event": "Ping"}
+                asyncio.run(app_b.state.results_broadcaster._broadcast(
+                    '{"event":"StimulationAck","command":"Test","trial_params":null,"status":"ok","message":null}'
+                ))
+                assert ws_b.receive_json()["event"] == "StimulationAck"
 
 
 @pytest.mark.asyncio
