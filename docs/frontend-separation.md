@@ -121,7 +121,7 @@ runtime control and result endpoints are:
 | POST | `/actuation/prepare` | Republish retained Actuation listener during recovery |
 | POST | `/actuation/stop` | Stop Actuation |
 | GET | `/results` | Read current live decoded results |
-| GET | `/results/epochs` | Page through every processed epoch in the current engine run |
+| GET | `/results/epochs` | Page through up to the latest 2,000 retained processed epochs in the current engine run |
 
 `GET /results` returns `data: {generation: string | null, trials: TrialResponse[]}`.
 Both keys are always present. Each trial contains `generation`, `trial_number`,
@@ -130,14 +130,16 @@ Both keys are always present. Each trial contains `generation`, `trial_number`,
 limited to the latest 200 trials. Restarting the engine clears them. This is not a
 persistent history or export API.
 
-The **Epoch processing** view (in **Session** and **Results**) separately shows every
-closed epoch, including decoded, no-result, interrupted and failed processing. Epoch
+The **Epoch processing** view (in **Session** and **Results**) separately shows closed
+epochs, including decoded, no-result, interrupted and failed processing. Epoch
 numbers count all opened epochs; trial numbers still count decoded results only. The
-view refreshes once per second and pages through the whole run, rather than retaining
-only the latest 200 entries. A new engine generation clears this history. An epoch
+view refreshes once per second and pages through a bounded in-memory window of up to the
+latest 2,000 closed epochs in the current run (larger than the 200-item decoded-trial
+window, with no disk persistence). A new engine generation clears this history. An epoch
 appears when it closes; the currently collecting epoch has no terminal record yet.
 
-`GET /results/epochs?offset=0&limit=25` returns `generation`, `total`, `offset`,
+`GET /results/epochs?offset=0&limit=25` returns `generation`, `total` (the count of
+currently retained closed epochs, at most 2,000), `offset`,
 `limit` and `epochs` in descending epoch-number order. The page limit is 100.
 Each record includes its status, closing reason, signal counts, processing times,
 Acquisition and Processing revisions and optional classification. Records contain no signal
@@ -154,13 +156,14 @@ clients must use Acquisition stream controls and `/results`.
 
 | Event | Fields |
 | --- | --- |
+| `RuntimeStateChanged` | `data` (`RuntimeSnapshotResponse`: monotonic `(instance_id, revision)` runtime, engine, acquisition, stimulation, actuation, and signal projection) |
 | `TrialCompleted` | `generation`, `trial_number`, classification fields, optional `processing_revision` and `acquisition_revision` |
 | `StimulationAck` | `command`, `trial_params`, `status`, `message` |
-| `StimulationStatus` | `data` (`StimulationStatusResponse`, pushed when local Stimulation state changes) |
+| `ActuationFault` | `code`, `source`, `command_id`, `target_id`, `message`, `quarantined`, `session`, `received_at` |
+| `ActuationState` | `state`, `session`, `received_at` |
 | `Ping` | No additional fields |
 
-The Python schema is `presentation/schemas/ws.py`; the manually maintained
-TypeScript mirror is `web/src/api/ws-types.ts`. Heavy epoch arrays are not
+The Python schema is `presentation/schemas/ws.py`, exported into [openapi.json](openapi.json) and generated into `web/src/api/ws-types.ts` via `npm run codegen` (verified by `npm run codegen:check`). Heavy epoch arrays are not
 included. `TrialOutcome.to_dict()` supplies the classification fields, and
 `event_to_wire()` in `presentation/websockets/results.py` maps outbound events
 against those WebSocket schemas.
