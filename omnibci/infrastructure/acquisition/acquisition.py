@@ -2,12 +2,13 @@
 import asyncio
 from dataclasses import asdict
 import errno
+import inspect
 import numpy as np
 import logging
 import time
 from uuid import uuid4
 from enum import Enum
-from queue import Full
+from queue import Empty, Full
 from typing import Optional, Protocol
 
 from omnibci.application.command_contracts import command_contract
@@ -95,6 +96,7 @@ class AcquisitionRuntime:
     BARRIER_ENQUEUE_TIMEOUT_S = 0.5
     FLUSH_ENQUEUE_TIMEOUT_S = 2.0
     _BARRIER_POLL_S = 0.01
+    _COMMAND_WAIT_S = 0.2
 
     def __init__(
         self,
@@ -180,12 +182,48 @@ class AcquisitionRuntime:
                     raise
                 await asyncio.sleep(min(self._BARRIER_POLL_S, max(0.0, deadline - time.monotonic())))
 
+    def _supports_blocking_get(self) -> bool:
+        try:
+            params = inspect.signature(self.command_queue.get).parameters
+        except (TypeError, ValueError):
+            return False
+        return "timeout" in params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+
+    def _get_command_blocking(self, timeout_s: float):
+        try:
+            return self.command_queue.get(timeout=timeout_s)
+        except Empty:
+            return None
+
     async def main_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        blocking_get = self._supports_blocking_get()
         while not self._stop_requested():
             self.preview.expire()
-            if not self.command_queue.empty():
-                await self.execute(self.command_queue.get())
-            await asyncio.sleep(0.01)
+            if blocking_get:
+                wait_s = self._COMMAND_WAIT_S
+                deadline = getattr(self.preview, "_deadline", None)
+                if deadline is not None:
+                    wait_s = min(wait_s, max(0.0, deadline - self.preview._clock()))
+                if wait_s <= 0:
+                    try:
+                        item = self.command_queue.get_nowait()
+                    except Empty:
+                        item = None
+                else:
+                    item = await loop.run_in_executor(None, self._get_command_blocking, wait_s)
+                if item is not None:
+                    if not self._stop_requested() or item[0] is AcquisitionCommand.stop_acquisition:
+                        await self.execute(item)
+                elif wait_s <= 0:
+                    await asyncio.sleep(0)
+            else:
+                if not self.command_queue.empty():
+                    await self.execute(self.command_queue.get())
+                else:
+                    await asyncio.sleep(0.01)
 
     async def execute(self, item) -> None:
         """Execute a command and emit one result for each correlated request."""

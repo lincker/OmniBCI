@@ -26,21 +26,16 @@ loaded Effector plugin. Differences from stimulation:
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import logging
-from copy import deepcopy
-import multiprocessing as mp
 import time
 from queue import Empty, Full, Queue
 from typing import Any
 
-from omnibci.application.configuration.definitions import MODULE_SETTING_DEFAULTS
 from omnibci.application.command_contracts import command_contract
 from omnibci.application.events import CommandFailureKind, CommandRequest, CommandResult
 from omnibci.shared.events import Event, EventType
-from omnibci.infrastructure.ipc.event_bus import EventBus
 from omnibci.infrastructure.async_lifecycle import await_owned
-from omnibci.infrastructure.plugin_management.preparation import execution_receipt
+from omnibci.infrastructure.ipc.output_node_host import OutputNodeHost
 from omnibci.infrastructure.outbound import make_actuation_ack, make_actuation_fault
-from omnibci.infrastructure.ipc.peer_channel import PeerChannel
 from omnibci.infrastructure.actuation.engine_channel import engine_peer_config
 from omnibci.infrastructure.actuation.actuator import Actuator
 from omnibci.application.commands.actuation_commands import (
@@ -52,11 +47,11 @@ from omnibci.infrastructure.process_lifecycle import StartupReporter
 
 logger = logging.getLogger(__name__)
 
-_MANAGED_CONNECT_TIMEOUT_S = 5.0
-_EXTERNAL_CONNECT_TIMEOUT_S = 10.0
 
+class Actuation(OutputNodeHost):
+    _role = "actuation"
+    _node_label = "Actuation"
 
-class Actuation:
     def __init__(
         self,
         stop_event: Any = None,
@@ -64,32 +59,17 @@ class Actuation:
         *,
         settings_snapshot: dict,
     ):
-        self._runtime_snapshot = deepcopy(settings_snapshot)
-        source = MODULE_SETTING_DEFAULTS["actuation"] | self._runtime_snapshot
-        host = source["ACTUATION.server_ip"]
-        port = int(source["ACTUATION.server_port"])
+        source = self._init_host(
+            settings_snapshot=settings_snapshot,
+            peer_config_factory=engine_peer_config,
+            stop_event=stop_event,
+            startup_reporter=startup_reporter,
+        )
         self._heartbeat_interval = float(source["ACTUATION.watchdog_timeout_s"]) / 2.0
         # Age gate for the slow-trickle case (old commands arriving one at a
         # time on a live-but-slow link, where drain-to-latest cannot help).
         # 0 = disabled; requires engine/device clocks roughly in sync to use.
         self._max_command_age = float(source["ACTUATION.max_command_age_s"])
-        self._external_node = source.get("CONFIG.node_role") == "actuation"
-        self._reconnect_requested = False
-        receipt = None
-        if self._external_node:
-            receipt = execution_receipt(source, "actuation", source["CONFIG.operation_id"])
-        self._event_queue = mp.Queue()
-        self._event_queue_closed = False
-        self.event_bus = EventBus(self._event_queue)
-
-        self.peer_channel = PeerChannel(engine_peer_config(
-            host, port, receipt=receipt, reconnect=not self._external_node,
-            on_disconnect=self._connection_lost if self._external_node else None,
-        ), self.event_bus)
-
-        self.should_stop = False
-        self._stop_event = stop_event
-        self._startup_reporter = startup_reporter
         # Pending intents are a latest-value mailbox, not a FIFO backlog.  A
         # command already executing remains serial; among commands waiting for
         # it, only the newest valid intent is retained.
@@ -104,23 +84,6 @@ class Actuation:
         self._device_ready = False
         self._outputs_settled = False
         self._settlement_error = None
-        self.cleanup_confirmed = False
-
-    def run(self):
-        logger.info('---ActuationMain run---')
-        asyncio.run(self.serve())
-        return self._reconnect_requested
-
-    def _connection_lost(self) -> None:
-        self._reconnect_requested = True
-        self._paused = True
-        self.should_stop = True
-
-    def _on_delivery_fault(self, event: Event) -> None:
-        fault = event.data
-        if (isinstance(fault, dict) and fault.get("peer") == "engine"
-                and fault.get("channel_id") == self.peer_channel.channel_id):
-            self._connection_lost()
 
     async def serve(self):
         startup_complete = False
@@ -137,16 +100,15 @@ class Actuation:
             await self._await_managed_connection()
             if getattr(self, "_reconnect_requested", False):
                 return
-            reporter = getattr(self, "_startup_reporter", None)
-            if reporter is not None:
-                reporter.ready(execution=execution_receipt(
-                    self._runtime_snapshot, "actuation", self._runtime_snapshot["CONFIG.operation_id"],
-                ))
+            self._report_startup_ready()
             startup_complete = True
 
             while not self._stop_requested():
                 await self.execute_command()
-                await asyncio.sleep(0.01)
+                if self._stop_requested():
+                    break
+                if getattr(self, "_paused", False) or self.command_queue.empty():
+                    await self._wait_for_wakeup()
         except asyncio.CancelledError:
             if not startup_complete:
                 self._report_startup_failed(
@@ -258,17 +220,10 @@ class Actuation:
                 and not getattr(self, "_external_node", False)):
             return
         try:
-            timeout = (_EXTERNAL_CONNECT_TIMEOUT_S if getattr(self, "_external_node", False)
-                       else _MANAGED_CONNECT_TIMEOUT_S)
-            await self.peer_channel.wait_until_connected(timeout)
+            await self.peer_channel.wait_until_connected(self._connect_timeout_s())
         except (RuntimeError, TimeoutError):
             if not getattr(self, "_reconnect_requested", False):
                 raise
-
-    def _report_startup_failed(self, stage: str, error: BaseException) -> None:
-        reporter = getattr(self, "_startup_reporter", None)
-        if reporter is not None:
-            reporter.failed(stage, error)
 
     async def execute_command(self):
         if getattr(self, "_external_node", False) and not self.peer_channel.is_connected:
@@ -376,6 +331,7 @@ class Actuation:
         while True:
             try:
                 self.command_queue.put_nowait(validated)
+                self._signal_wake()
                 break
             except Full:
                 try:
@@ -511,6 +467,7 @@ class Actuation:
                 )
             else:
                 self._paused = False
+                self._signal_wake()
                 snapshot = self._runtime_snapshot
                 result = CommandResult(
                     request.command_id, EventType.ResumeActuation.name, ok=True,
@@ -520,67 +477,9 @@ class Actuation:
                 )
         self.event_bus.put_event(Event(EventType.CommandResult, result))
 
-    def _stop_requested(self) -> bool:
-        if self.should_stop:
-            return True
-        stop_event = getattr(self, "_stop_event", None)
-        return stop_event is not None and stop_event.is_set()
-
     async def _heartbeat(self):
         """Keep the server's link watchdog quiet while we are alive."""
         while True:
             await asyncio.sleep(self._heartbeat_interval)
             self.event_bus.put_event(Event(
                 EventType.ActuationState, {"heartbeat": True}))
-
-    async def stop(self):
-        logger.info('---ActuationMain stop---')
-        errors: list[Exception] = []
-        cancellation: asyncio.CancelledError | None = None
-        try:
-            await self.peer_channel.stop()
-        except asyncio.CancelledError as exc:
-            cancellation = exc
-        except Exception as exc:
-            errors.append(exc)
-        try:
-            await self.event_bus.stop()
-        except asyncio.CancelledError as exc:
-            cancellation = cancellation or exc
-        except Exception as exc:
-            errors.append(exc)
-        try:
-            self._close_event_queue()
-        except Exception as exc:
-            errors.append(exc)
-
-        if cancellation is not None:
-            if errors:
-                raise cancellation from ExceptionGroup(
-                    "Actuation cleanup also failed during cancellation", errors
-                )
-            raise cancellation
-        if errors:
-            raise ExceptionGroup("Actuation IPC cleanup failed", errors)
-
-    def _close_event_queue(self) -> None:
-        if getattr(self, "_event_queue_closed", False):
-            return
-        event_queue = getattr(self, "_event_queue", None)
-        if event_queue is not None:
-            # No consumer remains after EventBus.stop().  Do not wait forever
-            # for a feeder to flush discarded events into a full pipe.
-            errors = []
-            cancel_join = getattr(event_queue, "cancel_join_thread", None)
-            if callable(cancel_join):
-                try:
-                    cancel_join()
-                except Exception as exc:
-                    errors.append(exc)
-            try:
-                event_queue.close()
-            except Exception as exc:
-                errors.append(exc)
-            if errors:
-                raise ExceptionGroup("Actuation event queue cleanup failed", errors)
-        self._event_queue_closed = True

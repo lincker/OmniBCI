@@ -4,29 +4,21 @@
 # @Date     : 2025-05-10 23:15
 
 import logging
-from copy import deepcopy
-import multiprocessing as mp
 import asyncio
 from dataclasses import dataclass
 from queue import Empty, Queue
 
-from omnibci.application.configuration.definitions import MODULE_SETTING_DEFAULTS
 from omnibci.application.command_contracts import command_contract, stimulation_trial_request
 from omnibci.application.events import CommandFailureKind, CommandRequest, CommandResult
-from omnibci.infrastructure.ipc.event_bus import EventBus
 from omnibci.infrastructure.async_lifecycle import await_owned
-from omnibci.infrastructure.plugin_management.preparation import execution_receipt
+from omnibci.infrastructure.ipc.output_node_host import OutputNodeHost
 from omnibci.shared.events import Event, EventType
 from omnibci.infrastructure.outbound import make_stimulation_ack
-from omnibci.infrastructure.ipc.peer_channel import PeerChannel
 from omnibci.infrastructure.process_lifecycle import StartupReporter
 from omnibci.infrastructure.stimulation.engine_channel import engine_peer_config
 from omnibci.infrastructure.stimulation.stimulator import Stimulator
 
 logger = logging.getLogger(__name__)
-
-_MANAGED_CONNECT_TIMEOUT_S = 5.0
-_EXTERNAL_CONNECT_TIMEOUT_S = 10.0
 
 
 @dataclass(frozen=True)
@@ -37,7 +29,11 @@ class _QueuedStimTrial:
     request: CommandRequest | None = None
 
 
-class Stimulation:
+class Stimulation(OutputNodeHost):
+    _role = "stimulation"
+    _node_label = "Stimulation"
+    _PRESENTING_WAIT_S = 0.01
+
     def __init__(
         self,
         stop_event=None,
@@ -45,50 +41,18 @@ class Stimulation:
         *,
         settings_snapshot: dict,
     ):
-        self._runtime_snapshot = deepcopy(settings_snapshot)
-        source = MODULE_SETTING_DEFAULTS["stimulation"] | self._runtime_snapshot
-        host = source["STIMULATION.server_ip"]
-        port = int(source["STIMULATION.server_port"])
-        self._external_node = source.get("CONFIG.node_role") == "stimulation"
-        self._reconnect_requested = False
-        receipt = None
-        if self._external_node:
-            receipt = execution_receipt(source, "stimulation", source["CONFIG.operation_id"])
-        self._event_queue = mp.Queue()
-        self._event_queue_closed = False
-        self.event_bus = EventBus(self._event_queue)
-
-        self.peer_channel = PeerChannel(engine_peer_config(
-            host, port, receipt=receipt, reconnect=not self._external_node,
-            on_disconnect=self._connection_lost if self._external_node else None,
-        ), self.event_bus)
-
-        self.should_stop = False
-        self._stop_event = stop_event
-        self._startup_reporter = startup_reporter
+        self._init_host(
+            settings_snapshot=settings_snapshot,
+            peer_config_factory=engine_peer_config,
+            stop_event=stop_event,
+            startup_reporter=startup_reporter,
+        )
         self.stim_command_queue = Queue()
         self.result_command_queue = Queue()
         self.stimulator = Stimulator(settings_snapshot=self._runtime_snapshot)
         self._render_task = None  # The IPC process survives a closed render window.
         self._paused = False
         self._stop_requests = []
-        self.cleanup_confirmed = False
-
-    def run(self):
-        logger.info("Stimulation process starting")
-        asyncio.run(self.serve())
-        return self._reconnect_requested
-
-    def _connection_lost(self) -> None:
-        self._reconnect_requested = True
-        self._paused = True
-        self.should_stop = True
-
-    def _on_delivery_fault(self, event: Event) -> None:
-        fault = event.data
-        if (isinstance(fault, dict) and fault.get("peer") == "engine"
-                and fault.get("channel_id") == self.peer_channel.channel_id):
-            self._connection_lost()
 
     async def serve(self):
         startup_complete = False
@@ -116,6 +80,7 @@ class Stimulation:
                 self._render_task = asyncio.create_task(
                     self.stimulator.start_async()
                 )
+                self._render_task.add_done_callback(lambda _task: self._signal_wake())
                 # Let start_async() install its RenderLoop before checking the
                 # stop flag again. Without this hand-off an immediate stop can
                 # make stimulator.request_stop() a no-op and strand the renderer.
@@ -134,11 +99,7 @@ class Stimulation:
                 await self._await_managed_readiness()
                 if getattr(self, "_reconnect_requested", False):
                     return
-                reporter = getattr(self, "_startup_reporter", None)
-                if reporter is not None:
-                    reporter.ready(execution=execution_receipt(
-                        self._runtime_snapshot, "stimulation", self._runtime_snapshot["CONFIG.operation_id"],
-                    ))
+                self._report_startup_ready()
                 startup_complete = True
 
                 # IPC command loop — the engine connection lives as long as this
@@ -156,7 +117,9 @@ class Stimulation:
                         if render_error is not None:
                             raise render_error
                     await self.execute_command()
-                    await asyncio.sleep(0.01)
+                    if self._stop_requested():
+                        break
+                    await self._wait_next_command()
             except BaseException as exc:
                 if not startup_complete:
                     self._report_startup_failed("initialization", exc)
@@ -252,10 +215,7 @@ class Stimulation:
             # Renderer and plugin setup completed before advertising this node.
             await self.peer_channel.start()
         connection_task = asyncio.create_task(
-            self.peer_channel.wait_until_connected(
-                _EXTERNAL_CONNECT_TIMEOUT_S if getattr(self, "_external_node", False)
-                else _MANAGED_CONNECT_TIMEOUT_S
-            ),
+            self.peer_channel.wait_until_connected(self._connect_timeout_s()),
             name="stimulation-startup-engine-link",
         )
         render_task = self._render_task
@@ -291,10 +251,25 @@ class Stimulation:
             await asyncio.gather(connection_task, return_exceptions=True)
             raise
 
-    def _report_startup_failed(self, stage: str, error: BaseException) -> None:
-        reporter = getattr(self, "_startup_reporter", None)
-        if reporter is not None:
-            reporter.failed(stage, error)
+    async def _wait_next_command(self) -> None:
+        if getattr(self, "_paused", False):
+            await self._wait_for_wakeup()
+            return
+        result_queue = getattr(self, "result_command_queue", None)
+        stim_queue = getattr(self, "stim_command_queue", None)
+        has_result = result_queue is not None and not result_queue.empty()
+        has_stim = stim_queue is not None and not stim_queue.empty()
+        if has_result:
+            await asyncio.sleep(0)
+            return
+        if has_stim:
+            window_closed = self._render_task is None or self._render_task.done()
+            if window_closed:
+                await asyncio.sleep(0)
+                return
+            await self._wait_for_wakeup(timeout_s=self._PRESENTING_WAIT_S)
+            return
+        await self._wait_for_wakeup()
 
     async def execute_command(self):
         if getattr(self, "_external_node", False) and not self.peer_channel.is_connected:
@@ -463,12 +438,15 @@ class Stimulation:
                     request=request if index == 0 else None,
                 ),
             ))
+        if params:
+            self._signal_wake()
 
     def _put_sys_command_queue(self, command: Event):
         if getattr(self, "_paused", False) or self._stop_requested():
             return
         if command.type == EventType.TrialCompleted:
             self.result_command_queue.put(command)
+            self._signal_wake()
 
     def _control_request(self, event):
         request = CommandRequest.from_value(event.data)
@@ -537,6 +515,7 @@ class Stimulation:
         self.should_stop = True
         if request is not None:
             self._stop_requests.append(request)
+        self._signal_wake()
 
     def _emit_command_result(
         self,
@@ -557,59 +536,3 @@ class Stimulation:
                 error_code=error_code,
             ),
         ))
-
-    def _stop_requested(self) -> bool:
-        if self.should_stop:
-            return True
-        stop_event = getattr(self, "_stop_event", None)
-        return stop_event is not None and stop_event.is_set()
-
-    async def stop(self):
-        logger.info("Stimulation stopping")
-        errors: list[Exception] = []
-        cancellation: asyncio.CancelledError | None = None
-        try:
-            await self.peer_channel.stop()
-        except asyncio.CancelledError as exc:
-            cancellation = exc
-        except Exception as exc:
-            errors.append(exc)
-        try:
-            await self.event_bus.stop()
-        except asyncio.CancelledError as exc:
-            cancellation = cancellation or exc
-        except Exception as exc:
-            errors.append(exc)
-        try:
-            self._close_event_queue()
-        except Exception as exc:
-            errors.append(exc)
-
-        if cancellation is not None:
-            if errors:
-                raise cancellation from ExceptionGroup(
-                    "Stimulation cleanup also failed during cancellation", errors
-                )
-            raise cancellation
-        if errors:
-            raise ExceptionGroup("Stimulation IPC cleanup failed", errors)
-
-    def _close_event_queue(self) -> None:
-        if getattr(self, "_event_queue_closed", False):
-            return
-        event_queue = getattr(self, "_event_queue", None)
-        if event_queue is not None:
-            errors = []
-            cancel_join = getattr(event_queue, "cancel_join_thread", None)
-            if callable(cancel_join):
-                try:
-                    cancel_join()
-                except Exception as exc:
-                    errors.append(exc)
-            try:
-                event_queue.close()
-            except Exception as exc:
-                errors.append(exc)
-            if errors:
-                raise ExceptionGroup("Stimulation event queue cleanup failed", errors)
-        self._event_queue_closed = True
