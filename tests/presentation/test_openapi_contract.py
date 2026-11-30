@@ -81,6 +81,7 @@ EXPECTED_OPERATIONS = {
     ("/api/v1/config/plugin-profiles/{profile_id}/history", "get"),
     ("/api/v1/config/plugin-profiles/{profile_id}/revert", "post"),
     ("/api/v1/config/runtime", "get"),
+    ("/api/v1/runtime/snapshot", "get"),
     ("/api/v1/config/nodes/{role}", "get"),
     ("/api/v1/config/apply-plan", "post"),
     ("/api/v1/config/apply", "post"),
@@ -211,14 +212,26 @@ class TestResponseDtos:
         assert "/api/v1/stimulation/prepare" in spec["paths"]
         assert "/api/v1/actuation/prepare" in spec["paths"]
         assert "/api/v1/engine/modules/{module}/prepare" not in spec["paths"]
+        snapshot = _schema(spec, "RuntimeSnapshotResponse")
+        assert set(snapshot["properties"]) == {
+            "instance_id", "revision", "engine", "acquisition", "stimulation", "actuation", "runtime", "signal",
+        }
+        assert {"instance_id", "revision", "engine", "acquisition", "stimulation", "actuation"} <= set(snapshot["required"])
 
     def test_engine_status_fields(self, spec):
         props = _schema(spec, "EngineStatusResponse")["properties"]
         assert set(props) == {"running", "acquisition_alive", "processor_alive",
                               "stimulation_connected", "actuation_connected"}
         actuation = _schema(spec, "ActuationStatusResponse")["properties"]
-        assert set(actuation) == {"active", "process_alive", "connected", "engine_linked", "engine_connected", "effector"}
+        assert set(actuation) == {
+            "active", "process_alive", "connected", "engine_linked", "engine_connected",
+            "effector", "last_fault", "last_state",
+        }
         assert actuation["engine_connected"]["deprecated"] is True
+        fault = _schema(spec, "ActuationFaultResponse")["properties"]
+        assert set(fault) == {
+            "code", "source", "command_id", "target_id", "message", "quarantined", "session", "received_at",
+        }
 
     def test_acquisition_status_fields(self, spec):
         props = _schema(spec, "AcquisitionStatusResponse")["properties"]

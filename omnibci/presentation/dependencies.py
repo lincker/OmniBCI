@@ -14,6 +14,7 @@ from omnibci.application.plugin_management.market_service import PluginMarketSer
 from omnibci.application.plugin_management.package_service import PluginPackageService
 from omnibci.application.services.node_configuration_service import NodeConfigurationService
 from omnibci.application.services.runtime_configuration_service import RuntimeConfigurationService
+from omnibci.application.services.runtime_state_projection import RuntimeStateProjection
 from omnibci.application.services.signal_setup_service import SignalSetupService
 from omnibci.application.services.stimulation_service import StimulationAppService
 from omnibci.application.services.results_service import ResultsService
@@ -55,6 +56,13 @@ async def get_configuration_service(request: Request) -> ConfigurationService:
 
 async def get_runtime_configuration(request: Request) -> RuntimeConfigurationService:
     return _container_service(request, "runtime_configuration", "Runtime configuration is unavailable")
+
+
+async def get_runtime_state_projection(request: Request) -> RuntimeStateProjection:
+    projection = getattr(request.app.state, "runtime_state_projection", None)
+    if projection is None:
+        raise ApiError(503, ErrorCode.SERVICE_UNAVAILABLE, "Runtime state projection is unavailable")
+    return projection
 
 
 async def get_node_configuration_service(request: Request) -> NodeConfigurationService:

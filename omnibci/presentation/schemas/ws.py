@@ -9,7 +9,7 @@ messages without inspecting payload shape.
 from datetime import datetime
 from typing import Literal, Optional, Union
 
-from omnibci.presentation.schemas.stimulation import StimulationStatusResponse
+from omnibci.presentation.schemas.runtime_config import RuntimeSnapshotResponse
 from pydantic import BaseModel, Field, JsonValue
 
 
@@ -65,14 +65,39 @@ class PingMessage(BaseModel):
     event: Literal["Ping"] = "Ping"
 
 
-# Union type for documentation / client code generation
-class LocalStimulationStatusMessage(BaseModel):
-    event: Literal["StimulationStatus"] = "StimulationStatus"
-    data: StimulationStatusResponse
+class ActuationFaultMessage(BaseModel):
+    """Session-scoped fault reported by the Actuation subsystem or link watchdog."""
+    event: Literal["ActuationFault"] = "ActuationFault"
+    code: str
+    source: Optional[str] = None
+    command_id: Optional[str] = None
+    target_id: Optional[int] = None
+    message: Optional[str] = None
+    quarantined: bool = False
+    session: Optional[str] = None
+    received_at: datetime
 
+
+class ActuationStateMessage(BaseModel):
+    """Latest non-duplicate device state published by the Actuation subsystem."""
+    event: Literal["ActuationState"] = "ActuationState"
+    state: dict[str, JsonValue]
+    session: Optional[str] = None
+    received_at: datetime
+
+
+class RuntimeStateChangedMessage(BaseModel):
+    """Event-driven runtime state projection push ordered by (instance_id, revision)."""
+    event: Literal["RuntimeStateChanged"] = "RuntimeStateChanged"
+    data: RuntimeSnapshotResponse
+
+
+# Union type for documentation / client code generation
 WsMessage = Union[
-    LocalStimulationStatusMessage,
+    RuntimeStateChangedMessage,
     TrialCompletedMessage,
     StimulationAckMessage,
+    ActuationFaultMessage,
+    ActuationStateMessage,
     PingMessage,
 ]

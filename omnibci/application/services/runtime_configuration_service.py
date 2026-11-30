@@ -120,6 +120,22 @@ class RuntimeConfigurationService:
         self._pending_packages: dict[str, tuple] = {}
         self._current_requests: dict[str, tuple] = {}
         self._lock = RLock()
+        self._state_listeners = []
+
+    def add_state_listener(self, callback) -> None:
+        """Register a non-blocking callback invoked on runtime operation state transitions."""
+        with self._lock:
+            if callback not in self._state_listeners:
+                self._state_listeners.append(callback)
+
+    def _notify_state_changed(self) -> None:
+        with self._lock:
+            listeners = tuple(self._state_listeners)
+        for listener in listeners:
+            try:
+                listener()
+            except Exception:
+                pass
 
     @property
     def _admission(self):
@@ -367,6 +383,7 @@ class RuntimeConfigurationService:
                     self._pending_packages.pop(operation_id)
                     raise
                 self._trim_operations()
+                self._notify_state_changed()
         if task is not None:
             await asyncio.shield(task)
         return self.operation(operation_id)
@@ -376,6 +393,7 @@ class RuntimeConfigurationService:
         def progress(stage):
             with self._lock:
                 operation.update(status="applying", stage=stage)
+            self._notify_state_changed()
         try:
             with self._admission.transition(scopes, reservation=reservation):
                 progress("validating")
@@ -431,6 +449,7 @@ class RuntimeConfigurationService:
                 self._tasks.pop(operation_id, None)
                 if operation["status"] != "recovery_required":
                     self._pending_packages.pop(operation_id, None)
+            self._notify_state_changed()
 
     def _trim_operations(self):
         for identifier in tuple(self._operations):
@@ -474,6 +493,7 @@ class RuntimeConfigurationService:
                 self._active_operations.pop(stored.plan.module)
                 self._pending_packages.pop(operation_id)
                 raise
+            self._notify_state_changed()
             return deepcopy(operation)
 
     async def _execute(self, operation_id, stored, reservation):
@@ -482,6 +502,7 @@ class RuntimeConfigurationService:
         def progress(stage):
             with self._lock:
                 operation.update(status="applying", stage=stage)
+            self._notify_state_changed()
 
         try:
             with self._admission.transition(operation_scopes(stored), reservation=reservation):
@@ -501,6 +522,7 @@ class RuntimeConfigurationService:
                 self._tasks.pop(operation_id, None)
                 if operation["status"] != "recovery_required":
                     self._pending_packages.pop(operation_id, None)
+            self._notify_state_changed()
 
     async def wait_for_idle(self):
         """Shutdown waits for the owned operation; HTTP disconnect never cancels it."""

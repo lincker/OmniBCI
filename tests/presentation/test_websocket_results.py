@@ -123,25 +123,69 @@ class TestOnTrialCompleted:
         assert dead not in b._clients
 
     @pytest.mark.asyncio
-    async def test_stimulation_status_reads_process_state_off_the_websocket_loop(self):
+    async def test_runtime_state_publisher_reads_off_the_websocket_loop_and_pushes_on_transition(self):
+        from dataclasses import dataclass
+        from omnibci.application.services.runtime_state_projection import RuntimeStateProjection
+
+        @dataclass
+        class _EngineStatus:
+            running: bool = False
+            acquisition_alive: bool = False
+            processor_alive: bool = False
+            stimulation_connected: bool = False
+            actuation_connected: bool = False
+
+        @dataclass
+        class _AcqStatus:
+            connected: bool = False
+            streaming: bool = False
+            source: str | None = None
+            sample_rate: float | None = None
+            channel_count: int | None = None
+            metadata_available: bool = False
+            metadata_provenance: str | None = None
+            connection_id: str | None = None
+
         broadcaster = ResultsBroadcaster()
         received = asyncio.Queue()
         ws = MagicMock()
         ws.send_text = AsyncMock(side_effect=received.put_nowait)
         broadcaster._clients.add(ws)
         threads = []
+        stim_state = {"active": False, "connected": False, "engine_linked": False,
+                      "process_alive": False, "paradigm": None}
 
-        def status():
+        engine = MagicMock(is_engine_ready=False)
+        engine.handle_get_status.return_value = _EngineStatus()
+        acq = MagicMock()
+        acq.handle_get_status.return_value = _AcqStatus()
+
+        def read_stim(_engine_ready):
             threads.append(get_ident())
-            return {"active": False, "connected": True, "engine_linked": False,
-                    "process_alive": False, "paradigm": None}
+            return dict(stim_state)
 
-        publisher = asyncio.create_task(broadcaster.publish_stimulation_status(status))
+        stim = MagicMock(status=read_stim)
+        act = MagicMock(status=lambda _ready: {
+            "active": False, "connected": False, "engine_linked": False,
+            "process_alive": False, "effector": None, "last_fault": None, "last_state": None,
+        })
+        projection = RuntimeStateProjection(
+            instance_id="inst-1", engine=engine, acquisition=acq, stimulation=stim, actuation=act,
+        )
+
+        publisher = asyncio.create_task(broadcaster.publish_runtime_state(projection))
         try:
-            message = json.loads(await asyncio.wait_for(received.get(), 3))
-            assert message["event"] == "StimulationStatus"
-            assert message["data"]["connected"] and not message["data"]["engine_linked"]
-            assert threads[0] != get_ident()
+            await asyncio.sleep(0.02)
+            assert received.empty()
+            stim_state["connected"] = True
+            projection.request_refresh()
+            message = json.loads(await asyncio.wait_for(received.get(), 2.0))
+            assert message["event"] == "RuntimeStateChanged"
+            assert message["data"]["instance_id"] == "inst-1"
+            assert message["data"]["revision"] == 2
+            assert message["data"]["stimulation"]["connected"] is True
+            assert message["data"]["stimulation"]["engine_linked"] is False
+            assert threads[-1] != get_ident()
         finally:
             publisher.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -183,7 +227,7 @@ class TestPingMessage:
         names = {m.__name__ for m in typing.get_args(WsMessage)}
         assert names == {
             "TrialCompletedMessage", "StimulationAckMessage", "PingMessage",
-            "LocalStimulationStatusMessage",
+            "RuntimeStateChangedMessage", "ActuationFaultMessage", "ActuationStateMessage",
         }
 
 
@@ -255,34 +299,110 @@ class TestWebSocketEndpoint:
 
 
 @pytest.mark.asyncio
-async def test_stimulation_status_publisher_recovers_after_transient_error(monkeypatch):
+async def test_runtime_state_publisher_recovers_after_transient_error():
+    from dataclasses import dataclass
+    from omnibci.application.services.runtime_state_projection import RuntimeStateProjection
+
+    @dataclass
+    class _EngineStatus:
+        running: bool = False
+        acquisition_alive: bool = False
+        processor_alive: bool = False
+        stimulation_connected: bool = False
+        actuation_connected: bool = False
+
+    @dataclass
+    class _AcqStatus:
+        connected: bool = False
+        streaming: bool = False
+        source: str | None = None
+        sample_rate: float | None = None
+        channel_count: int | None = None
+        metadata_available: bool = False
+        metadata_provenance: str | None = None
+        connection_id: str | None = None
+
     b = ResultsBroadcaster()
     b.set_loop(asyncio.get_running_loop())
-    sent = []
+    sent = asyncio.Queue()
     ws = MagicMock()
-    ws.send_text = AsyncMock(side_effect=sent.append)
+    ws.send_text = AsyncMock(side_effect=sent.put_nowait)
     b._clients.add(ws)
     calls = 0
 
-    def status():
+    def stim_status(_ready):
         nonlocal calls
         calls += 1
-        if calls == 1:
+        if calls == 2:
             raise RuntimeError("transient read error")
-        return {"active": True, "process_alive": True, "connected": True, "engine_linked": False, "paradigm": None}
+        return {
+            "active": calls >= 3, "process_alive": calls >= 3, "connected": calls >= 3,
+            "engine_linked": False, "paradigm": None,
+        }
 
-    real_sleep = asyncio.sleep
-    monkeypatch.setattr("omnibci.presentation.websockets.results.asyncio.sleep", lambda _: real_sleep(0.01))
-    task = asyncio.create_task(b.publish_stimulation_status(status))
+    engine = MagicMock(is_engine_ready=False)
+    engine.handle_get_status.return_value = _EngineStatus()
+    acq = MagicMock()
+    acq.handle_get_status.return_value = _AcqStatus()
+    act = MagicMock(status=lambda _ready: {
+        "active": False, "process_alive": False, "connected": False,
+        "engine_linked": False, "effector": None, "last_fault": None, "last_state": None,
+    })
+    projection = RuntimeStateProjection(
+        instance_id="inst-recover", engine=engine, acquisition=acq,
+        stimulation=MagicMock(status=stim_status), actuation=act,
+    )
+
+    task = asyncio.create_task(b.publish_runtime_state(projection))
     try:
-        for _ in range(50):
-            if sent:
-                break
-            await real_sleep(0.01)
+        await asyncio.sleep(0.02)
+        projection.request_refresh()  # triggers transient error on call #2
+        await asyncio.sleep(0.05)
+        assert sent.empty()
+        projection.request_refresh()  # recovers on call #3
+        payload = json.loads(await asyncio.wait_for(sent.get(), 2.0))
+        assert payload["event"] == "RuntimeStateChanged"
+        assert payload["data"]["stimulation"]["active"] is True
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-    assert calls >= 2
-    assert len(sent) == 1
-    assert json.loads(sent[0])["event"] == "StimulationStatus"
+    assert calls >= 3
+
+
+class TestActuationTelemetryBroadcast:
+    def test_actuation_fault_and_state_serialize_through_broadcaster(self):
+        b = ResultsBroadcaster()
+        b.set_loop(asyncio.new_event_loop())
+        b._clients.add(MagicMock())
+        captured = []
+        b._schedule = captured.append
+
+        b.on_actuation_telemetry(_event(EventType.ActuationFault, {
+            "code": "COMMAND_FAILED",
+            "source": "actuation_subsystem",
+            "command_id": "cmd-9",
+            "target_id": 4,
+            "message": "motor stalled",
+            "quarantined": True,
+            "session": "sess-1",
+            "received_at": "2026-01-01T00:00:00+00:00",
+        }))
+        b.on_actuation_telemetry(_event(EventType.ActuationState, {
+            "state": {"position": 1.25, "armed": True},
+            "session": "sess-1",
+            "received_at": "2026-01-01T00:00:01+00:00",
+        }))
+
+        assert len(captured) == 2
+        fault_msg = json.loads(captured[0])
+        assert fault_msg["event"] == "ActuationFault"
+        assert fault_msg["code"] == "COMMAND_FAILED"
+        assert fault_msg["quarantined"] is True
+        assert fault_msg["target_id"] == 4
+        assert fault_msg["session"] == "sess-1"
+
+        state_msg = json.loads(captured[1])
+        assert state_msg["event"] == "ActuationState"
+        assert state_msg["state"] == {"position": 1.25, "armed": True}
+        assert state_msg["session"] == "sess-1"

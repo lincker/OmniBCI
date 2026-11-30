@@ -11,6 +11,7 @@ Data chain:
 
 import asyncio
 from copy import deepcopy
+from datetime import datetime, timezone
 import logging
 from typing import Set
 
@@ -19,8 +20,10 @@ from fastapi import WebSocket, WebSocketDisconnect
 from omnibci.shared.events import Event, EventType
 from omnibci.application.events import TrialOutcome
 from omnibci.presentation.schemas.ws import (
-    LocalStimulationStatusMessage,
+    ActuationFaultMessage,
+    ActuationStateMessage,
     PingMessage,
+    RuntimeStateChangedMessage,
     StimulationAckMessage,
     TrialCompletedMessage,
 )
@@ -30,6 +33,8 @@ from omnibci.presentation.schemas.ws import (
 _WIRE_MODELS = {
     "TrialCompleted": TrialCompletedMessage,
     "StimulationAck": StimulationAckMessage,
+    "ActuationFault": ActuationFaultMessage,
+    "ActuationState": ActuationStateMessage,
 }
 
 logger = logging.getLogger(__name__)
@@ -68,6 +73,35 @@ def event_to_wire(event: Event) -> dict | None:
             "trial_params": deepcopy(d.get("trial_params")),
             "status": d.get("status", "ok"),
             "message": d.get("message"),
+        }
+
+    if etype == EventType.ActuationFault:
+        if not isinstance(data, dict):
+            return None
+        target_id = data.get("target_id")
+        return {
+            "event": "ActuationFault",
+            "code": str(data.get("code") or "UNKNOWN"),
+            "source": data.get("source") if isinstance(data.get("source"), str) else None,
+            "command_id": data.get("command_id") if isinstance(data.get("command_id"), str) else None,
+            "target_id": target_id if type(target_id) is int else None,
+            "message": data.get("message") if isinstance(data.get("message"), str) else None,
+            "quarantined": bool(data.get("quarantined", False)),
+            "session": data.get("session") if isinstance(data.get("session"), str) else None,
+            "received_at": data.get("received_at") or datetime.now(timezone.utc),
+        }
+
+    if etype == EventType.ActuationState:
+        if not isinstance(data, dict):
+            return None
+        state = data.get("state") if isinstance(data.get("state"), dict) else {
+            key: value for key, value in data.items() if key not in {"peer", "channel_id", "session", "received_at"}
+        }
+        return {
+            "event": "ActuationState",
+            "state": deepcopy(state),
+            "session": data.get("session") if isinstance(data.get("session"), str) else None,
+            "received_at": data.get("received_at") or datetime.now(timezone.utc),
         }
 
     return None
@@ -143,25 +177,23 @@ class ResultsBroadcaster:
     def on_trial_completed(self, event: Event) -> None:
         self._broadcast_event(event)
 
-    async def publish_stimulation_status(self, status):
-        previous = None
-        while True:
-            try:
-                if self._clients:
-                    current = await asyncio.to_thread(status)
-                    if current != previous:
-                        await self._broadcast(LocalStimulationStatusMessage(data=current).model_dump_json())
-                        previous = current
-                else:
-                    previous = None
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("Stimulation status publisher failed; retrying")
-                previous = None
-            await asyncio.sleep(0.5)
+    async def publish_runtime_state(self, projection) -> None:
+        """Push ``RuntimeStateChanged`` messages whenever projected runtime state changes."""
+        async def push(snapshot: dict) -> None:
+            await self._broadcast(RuntimeStateChangedMessage(data=snapshot).model_dump_json())
+
+        await projection.publish_loop(push, has_subscribers=lambda: bool(self._clients))
 
     def on_stimulation_ack(self, event: Event) -> None:
+        self._broadcast_event(event)
+
+    def on_actuation_fault(self, event: Event) -> None:
+        self._broadcast_event(event)
+
+    def on_actuation_state(self, event: Event) -> None:
+        self._broadcast_event(event)
+
+    def on_actuation_telemetry(self, event: Event) -> None:
         self._broadcast_event(event)
 
     # ------------------------------------------------------------------

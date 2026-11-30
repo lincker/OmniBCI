@@ -24,6 +24,7 @@ from omnibci.presentation.routers import plugin_config, runtime_config, plugin_p
 from omnibci.presentation.routers import signal_setup
 from omnibci.presentation.routers import server
 from omnibci.presentation.security import ApiAccessMiddleware, RequestGate
+from omnibci.application.services.runtime_state_projection import RuntimeStateProjection
 from omnibci.application.services.shutdown_service import ServerShutdownService
 from omnibci.presentation.websockets.results import results_broadcaster, results_ws_endpoint
 from omnibci.bootstrap import (
@@ -103,13 +104,32 @@ async def _services_lifespan(app: FastAPI, host_settings: dict):
         app.state.plugin_package_service = container.plugin_package_service
         app.state.plugin_market_service = container.plugin_market_service
 
+        add_actuation_telemetry = getattr(container.actuation_service, "add_telemetry_listener", None)
+        if callable(add_actuation_telemetry):
+            add_actuation_telemetry(results_broadcaster.on_actuation_telemetry)
+
+        projection = RuntimeStateProjection(
+            instance_id=app.state.instance_id,
+            engine=container.engine_service,
+            acquisition=container.acquisition_service,
+            stimulation=container.stimulation_service,
+            actuation=container.actuation_service,
+            runtime_configuration=container.runtime_configuration,
+            signal_setup=container.signal_setup_service,
+        )
+        projection.bind_sources(
+            admission=getattr(container.engine_service, "admission", None),
+            ipc_runtime=container.ipc_runtime,
+            configuration=container.configuration_service,
+        )
+        app.state.runtime_state_projection = projection
+
         results_broadcaster.set_loop(asyncio.get_running_loop())
         # Heartbeat: reaps dead WS connections during idle periods and lets the
         # browser detect a silently dead feed (it cannot see protocol-level pings).
         results_broadcaster.start_heartbeat()
 
-        status_task = asyncio.create_task(results_broadcaster.publish_stimulation_status(
-            lambda: container.stimulation_service.status(container.engine_service.is_engine_ready)))
+        status_task = asyncio.create_task(results_broadcaster.publish_runtime_state(projection))
 
         logger.info("OmniBCI API server started (engine listeners registered: %d)", registered)
         yield
@@ -182,6 +202,7 @@ def create_app(*, api_token: str | None = None, desktop: bool = False) -> FastAP
     app.include_router(signal_setup.router, prefix=prefix, responses=ERROR_RESPONSES)
     app.include_router(plugin_config.router, prefix=prefix, responses=ERROR_RESPONSES)
     app.include_router(runtime_config.router, prefix=prefix, responses=ERROR_RESPONSES)
+    app.include_router(runtime_config.runtime_router, prefix=prefix, responses=ERROR_RESPONSES)
     app.include_router(plugin_packages.router, prefix=prefix, responses=ERROR_RESPONSES)
     app.include_router(plugin_market.router, prefix=prefix, responses=ERROR_RESPONSES)
 

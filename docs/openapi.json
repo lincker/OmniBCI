@@ -5753,6 +5753,107 @@
         }
       }
     },
+    "/api/v1/runtime/snapshot": {
+      "get": {
+        "tags": [
+          "Runtime"
+        ],
+        "summary": "Get the latest revisioned runtime state snapshot",
+        "operationId": "runtime_snapshot_api_v1_runtime_snapshot_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_RuntimeSnapshotResponse_"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "API token or browser session required or invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Browser origin rejected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/plugin-packages": {
       "get": {
         "tags": [
@@ -7285,6 +7386,86 @@
         ],
         "title": "AcquisitionStatusResponse"
       },
+      "ActuationFaultResponse": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "command_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Command Id"
+          },
+          "target_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Id"
+          },
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message"
+          },
+          "quarantined": {
+            "type": "boolean",
+            "title": "Quarantined",
+            "default": false
+          },
+          "session": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session"
+          },
+          "received_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Received At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "received_at"
+        ],
+        "title": "ActuationFaultResponse",
+        "description": "Latest session-scoped fault reported by or for the Actuation subsystem."
+      },
       "ActuationStatusResponse": {
         "properties": {
           "active": {
@@ -7313,6 +7494,30 @@
               }
             ],
             "title": "Effector"
+          },
+          "last_fault": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ActuationFaultResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_state": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last State"
           },
           "engine_connected": {
             "type": "boolean",
@@ -7897,6 +8102,32 @@
         },
         "type": "object",
         "title": "ApiResponse[RuntimePlanResponse]"
+      },
+      "ApiResponse_RuntimeSnapshotResponse_": {
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "title": "Success",
+            "default": true
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "default": "ok"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeSnapshotResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "title": "ApiResponse[RuntimeSnapshotResponse]"
       },
       "ApiResponse_ServerInfoResponse_": {
         "properties": {
@@ -10641,6 +10872,62 @@
           "module"
         ],
         "title": "RuntimePlanResponse"
+      },
+      "RuntimeSnapshotResponse": {
+        "properties": {
+          "instance_id": {
+            "type": "string",
+            "title": "Instance Id"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Revision"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/EngineStatusResponse"
+          },
+          "acquisition": {
+            "$ref": "#/components/schemas/AcquisitionStatusResponse"
+          },
+          "stimulation": {
+            "$ref": "#/components/schemas/StimulationStatusResponse"
+          },
+          "actuation": {
+            "$ref": "#/components/schemas/ActuationStatusResponse"
+          },
+          "runtime": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeConfigurationResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "signal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SignalSetupResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "instance_id",
+          "revision",
+          "engine",
+          "acquisition",
+          "stimulation",
+          "actuation"
+        ],
+        "title": "RuntimeSnapshotResponse",
+        "description": "Authoritative, monotonically revisioned runtime state projection."
       },
       "SelectProfileBindingRequest": {
         "properties": {

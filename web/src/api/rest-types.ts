@@ -807,6 +807,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/runtime/snapshot": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get the latest revisioned runtime state snapshot */
+        get: operations["runtime_snapshot_api_v1_runtime_snapshot_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/plugin-packages": {
         parameters: {
             query?: never;
@@ -1160,6 +1177,34 @@ export interface components {
             connection_id?: string | null;
         };
         /**
+         * ActuationFaultResponse
+         * @description Latest session-scoped fault reported by or for the Actuation subsystem.
+         */
+        ActuationFaultResponse: {
+            /** Code */
+            code: string;
+            /** Source */
+            source?: string | null;
+            /** Command Id */
+            command_id?: string | null;
+            /** Target Id */
+            target_id?: number | null;
+            /** Message */
+            message?: string | null;
+            /**
+             * Quarantined
+             * @default false
+             */
+            quarantined: boolean;
+            /** Session */
+            session?: string | null;
+            /**
+             * Received At
+             * Format: date-time
+             */
+            received_at: string;
+        };
+        /**
          * ActuationStatusResponse
          * @description Live status of the Actuation subsystem.
          */
@@ -1174,6 +1219,11 @@ export interface components {
             engine_linked: boolean;
             /** Effector */
             effector?: string | null;
+            last_fault?: components["schemas"]["ActuationFaultResponse"] | null;
+            /** Last State */
+            last_state?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
             /**
              * Engine Connected
              * @deprecated
@@ -1490,6 +1540,20 @@ export interface components {
              */
             message: string;
             data?: components["schemas"]["RuntimePlanResponse"] | null;
+        };
+        /** ApiResponse[RuntimeSnapshotResponse] */
+        ApiResponse_RuntimeSnapshotResponse_: {
+            /**
+             * Success
+             * @default true
+             */
+            success: boolean;
+            /**
+             * Message
+             * @default ok
+             */
+            message: string;
+            data?: components["schemas"]["RuntimeSnapshotResponse"] | null;
         };
         /** ApiResponse[ServerInfoResponse] */
         ApiResponse_ServerInfoResponse_: {
@@ -2469,6 +2533,22 @@ export interface components {
              * @enum {string}
              */
             module: "acquisition" | "processing" | "stimulation" | "actuation" | "engine";
+        };
+        /**
+         * RuntimeSnapshotResponse
+         * @description Authoritative, monotonically revisioned runtime state projection.
+         */
+        RuntimeSnapshotResponse: {
+            /** Instance Id */
+            instance_id: string;
+            /** Revision */
+            revision: number;
+            engine: components["schemas"]["EngineStatusResponse"];
+            acquisition: components["schemas"]["AcquisitionStatusResponse"];
+            stimulation: components["schemas"]["StimulationStatusResponse"];
+            actuation: components["schemas"]["ActuationStatusResponse"];
+            runtime?: components["schemas"]["RuntimeConfigurationResponse"] | null;
+            signal?: components["schemas"]["SignalSetupResponse"] | null;
         };
         /** SelectProfileBindingRequest */
         SelectProfileBindingRequest: {
@@ -7554,6 +7634,98 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiResponse_RuntimePlanResponse_"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description API token or browser session required or invalid */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Browser origin rejected */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    runtime_snapshot_api_v1_runtime_snapshot_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_RuntimeSnapshotResponse_"];
                 };
             };
             /** @description Bad request */

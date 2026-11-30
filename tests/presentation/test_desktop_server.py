@@ -262,7 +262,7 @@ async def test_lifespan_runs_full_teardown_when_status_publisher_task_fails(monk
 
     monkeypatch.setattr(main, "build_container", AsyncMock(return_value=container))
     monkeypatch.setattr(main, "ServerShutdownService", lambda **_: SimpleNamespace(prepare=shutdown_prepare))
-    monkeypatch.setattr(main.results_broadcaster, "publish_stimulation_status", failing_publisher)
+    monkeypatch.setattr(main.results_broadcaster, "publish_runtime_state", failing_publisher)
 
     app = main.create_app()
     with pytest.raises(RuntimeError, match="Status publisher: publisher died"):
