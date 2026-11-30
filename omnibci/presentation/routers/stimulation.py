@@ -18,6 +18,7 @@ from omnibci.presentation.schemas.stimulation import (
     StimulationStatusResponse,
 )
 from omnibci.application.commands.stimulation_commands import StartStimTrialCommand
+from omnibci.application.services.command_result_service import call_service_async
 from omnibci.application.services.engine_service import NeuroEngineService
 from omnibci.application.services.stimulation_service import StimulationAppService
 
@@ -57,9 +58,9 @@ async def start_stimulation(
     response_model=ApiResponse,
     summary="Prepare stimulation for an external connection",
 )
-def prepare_stimulation(svc: StimulationAppService = Depends(get_stimulation_service)):
+async def prepare_stimulation(svc: StimulationAppService = Depends(get_stimulation_service)):
     with command_errors(runtime_status=status.HTTP_409_CONFLICT):
-        svc.prepare_external()
+        await call_service_async(svc, "prepare_external_async", "prepare_external")
         return ApiResponse(message="Stimulation ready for a connection")
 
 
@@ -69,9 +70,9 @@ def prepare_stimulation(svc: StimulationAppService = Depends(get_stimulation_ser
     responses=COMMAND_EXECUTION_RESPONSES,
     summary="Stop stimulation",
 )
-def stop_stimulation(svc: StimulationAppService = Depends(get_stimulation_service)):
+async def stop_stimulation(svc: StimulationAppService = Depends(get_stimulation_service)):
     with command_errors():
-        svc.stop()
+        await call_service_async(svc, "stop_async", "stop")
         return ApiResponse(message="Stimulation stopped")
 
 
@@ -81,13 +82,13 @@ def stop_stimulation(svc: StimulationAppService = Depends(get_stimulation_servic
     responses=COMMAND_EXECUTION_RESPONSES,
     summary="Trigger a stimulation trial",
 )
-def start_trial(
+async def start_trial(
     body: StartTrialRequest,
     svc: StimulationAppService = Depends(get_stimulation_service),
 ):
     with command_errors():
-        svc.handle_start_trial(StartStimTrialCommand(
-            n_trials=body.n_trials,
-            trial_params=body.trial_params,
-        ))
+        await call_service_async(
+            svc, "handle_start_trial_async", "handle_start_trial",
+            StartStimTrialCommand(n_trials=body.n_trials, trial_params=body.trial_params),
+        )
         return ApiResponse(message="Trial started")

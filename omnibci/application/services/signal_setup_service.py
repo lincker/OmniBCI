@@ -3,10 +3,15 @@ from dataclasses import replace
 from hashlib import sha256
 import json
 import logging
-from threading import RLock
 from uuid import uuid4
 
-from omnibci.application.configuration.definitions import module_runtime_settings
+from omnibci.application.configuration.definitions import (
+    module_runtime_settings,
+    snapshot_engine_revision,
+    snapshot_generation,
+    snapshot_identity,
+    snapshot_module_revision,
+)
 from omnibci.application.configuration.errors import (
     ConfigProfileValidationError, PluginProfileNotFoundError, ProfileRevisionConflict,
 )
@@ -16,8 +21,12 @@ from omnibci.application.processing_source import (
     source_id_for, validate_source_binding,
 )
 from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
-from omnibci.application.runtime_admission import admitted
-from omnibci.application.services.command_result_service import CommandTimeoutError
+from omnibci.application.runtime_admission import AsyncSyncRLock, admitted
+from omnibci.application.services.command_result_service import (
+    CommandTimeoutError,
+    call_service_async,
+    request_command_async,
+)
 from omnibci.application.events import SignalPreparationReceipt, StreamDrainReceipt
 from omnibci.application.source_expectations import validate_source_expectations
 from omnibci.application.source_metadata import descriptor_layout, source_fingerprint
@@ -45,7 +54,20 @@ class SignalSetupService:
         self._bound_key = None
         self._source_fingerprint = None
         self._preparation_error = None
-        self._input_lock = RLock()
+        self._input_lock = AsyncSyncRLock()
+        self._state_listeners = []
+
+    def add_state_listener(self, callback) -> None:
+        """Register a non-blocking callback invoked when signal preparation state changes."""
+        if callback not in self._state_listeners:
+            self._state_listeners.append(callback)
+
+    def _notify_state_changed(self) -> None:
+        for listener in tuple(self._state_listeners):
+            try:
+                listener()
+            except Exception:
+                logger.exception("Signal setup state listener failed")
 
     def reset(self):
         """Discard preparation receipts when the processing worker is stopped."""
@@ -54,6 +76,7 @@ class SignalSetupService:
         self._bound_key = None
         self._source_fingerprint = None
         self._preparation_error = None
+        self._notify_state_changed()
 
     def on_input_fault(self, event):
         """Project the current input failure without blocking the event consumer."""
@@ -66,6 +89,7 @@ class SignalSetupService:
         self._preparation_error = str(fault.get("reason") or "Processing input is unavailable")
         if self._admission is not None:
             self._admission.quarantine(self._preparation_error, "processing")
+        self._notify_state_changed()
 
     def read(self):
         accepted = self.profiles.selected_configuration(("acquisition", "processing"))
@@ -190,6 +214,17 @@ class SignalSetupService:
             logger.warning("Processing input is unavailable: %s", exc)
             return None
 
+    async def try_prepare_async(self):
+        """Async variant keeping source reading available when Processing cannot accept its input."""
+        try:
+            return await self.prepare_async()
+        except Exception as exc:
+            self._preparation_error = str(exc)
+            if isinstance(exc, CommandTimeoutError) and self._admission is not None:
+                self._admission.quarantine(str(exc), "processing")
+            logger.warning("Processing input is unavailable: %s", exc)
+            return None
+
     @admitted(scopes="processing", recovery=True)
     def detach(self):
         """End only the processing input; the source keeps reading."""
@@ -198,30 +233,52 @@ class SignalSetupService:
             self.reset()
             return receipt
 
+    @admitted(scopes="processing", recovery=True)
+    async def detach_async(self):
+        """Async variant ending only the processing input without blocking a worker thread."""
+        async with self._input_lock:
+            receipt = await self._detach_input_async()
+            self.reset()
+            return receipt
+
+    @staticmethod
+    def _validate_detach_receipt(data, snapshot) -> StreamDrainReceipt:
+        receipt = StreamDrainReceipt.from_value(data)
+        if (receipt.generation != snapshot_generation(snapshot)
+                or receipt.engine_revision != snapshot_engine_revision(snapshot)
+                or receipt.acquisition_revision != snapshot_module_revision(snapshot, "acquisition")):
+            raise RuntimeError("Processing input boundary belongs to a different source")
+        return receipt
+
     def _detach_input(self):
         with self.acquisition.lifecycle_lock:
             if not self.engine.is_module_running("acquisition"):
                 if self._receipt is not None and self.engine.is_module_running("processing"):
                     snapshot = self.engine.applied_snapshot
-                    self.commands.request(EventType.ResetProcessingInput, {
-                        "generation": snapshot.get("CONFIG.generation"),
-                        "engine_revision": snapshot.get("CONFIG.engine_revision"),
-                        "expected_revision": snapshot.get("CONFIG.module_revisions", {}).get("processing"),
-                    })
+                    self.commands.request(EventType.ResetProcessingInput, snapshot_identity(snapshot, "processing"))
                 return None
             snapshot = self.engine.applied_snapshot or {}
             result = self.commands.request(EventType.DetachProcessingInput, {
-                "generation": snapshot.get("CONFIG.generation"),
-                "engine_revision": snapshot.get("CONFIG.engine_revision"),
-                "expected_revision": snapshot.get("CONFIG.module_revisions", {}).get("acquisition"),
+                **snapshot_identity(snapshot, "acquisition"),
                 "drain": self.engine.is_module_running("processing"),
             })
-            receipt = StreamDrainReceipt.from_value(result.data)
-            if (receipt.generation != snapshot.get("CONFIG.generation")
-                    or receipt.engine_revision != snapshot.get("CONFIG.engine_revision")
-                    or receipt.acquisition_revision != snapshot.get("CONFIG.module_revisions", {}).get("acquisition")):
-                raise RuntimeError("Processing input boundary belongs to a different source")
-            return receipt
+            return self._validate_detach_receipt(result.data, snapshot)
+
+    async def _detach_input_async(self):
+        async with self.acquisition.lifecycle_lock:
+            if not self.engine.is_module_running("acquisition"):
+                if self._receipt is not None and self.engine.is_module_running("processing"):
+                    snapshot = self.engine.applied_snapshot
+                    await request_command_async(
+                        self.commands, EventType.ResetProcessingInput, snapshot_identity(snapshot, "processing"),
+                    )
+                return None
+            snapshot = self.engine.applied_snapshot or {}
+            result = await request_command_async(self.commands, EventType.DetachProcessingInput, {
+                **snapshot_identity(snapshot, "acquisition"),
+                "drain": self.engine.is_module_running("processing"),
+            })
+            return self._validate_detach_receipt(result.data, snapshot)
 
     @admitted(scopes="processing")
     def prepare(self):
@@ -238,7 +295,46 @@ class SignalSetupService:
                         if self._admission is not None:
                             self._admission.quarantine(str(recovery), "processing")
                 self._preparation_error = str(exc)
+                self._notify_state_changed()
                 raise
+
+    @admitted(scopes="processing")
+    async def prepare_async(self):
+        async with self._input_lock:
+            try:
+                return await self._prepare_async()
+            except Exception as exc:
+                if self._receipt is not None:
+                    try:
+                        await self._detach_input_async()
+                    except Exception as recovery:
+                        if self._admission is not None:
+                            self._admission.quarantine(str(recovery), "processing")
+                self._preparation_error = str(exc)
+                self._notify_state_changed()
+                raise
+
+    def _compile_preparation(self, snapshot, metadata, value):
+        try:
+            validate_source_binding(snapshot, metadata)
+            validate_source_expectations(snapshot, metadata)
+            plan = compile_processing_plan(
+                descriptor_layout(metadata), value, snapshot_module_revision(snapshot, "acquisition"),
+            )
+            decoder = binding_for(snapshot, "processing.decoder")
+            self._validate_decoder_channels(decoder["selection"] if decoder else None, plan)
+        except (ValueError, TypeError) as exc:
+            raise ConfigProfileValidationError(str(exc)) from exc
+        receipt = SignalPreparationReceipt(
+            generation=snapshot_generation(snapshot),
+            acquisition_revision=snapshot_module_revision(snapshot, "acquisition"),
+            processing_revision=snapshot_module_revision(snapshot, "processing"),
+            engine_revision=snapshot_engine_revision(snapshot),
+            connection_id=metadata["connection_id"],
+            source_fingerprint=source_fingerprint(metadata),
+            plan_fingerprint=plan.fingerprint, input_id=uuid4().hex,
+        )
+        return plan, receipt
 
     def _prepare(self):
         if not self.engine.is_module_running("processing"):
@@ -264,37 +360,21 @@ class SignalSetupService:
         metadata = self.acquisition.get_descriptor(refresh=not status.streaming)
         source_key = processing_binding_key(snapshot)
         if (self._bound_key == source_key and self._receipt
-                and self._receipt.generation == snapshot.get("CONFIG.generation")
+                and self._receipt.generation == snapshot_generation(snapshot)
                 and self._source_fingerprint != source_fingerprint(metadata)):
             raise ConfigProfileValidationError(
                 "Source metadata changed since preparation; inspect and explicitly update the acquisition or decoder input")
         if (self._receipt and self._preparation_error is None and self._bound_key == source_key
-                and self._receipt.generation == snapshot.get("CONFIG.generation")
-                and self._receipt.engine_revision == snapshot.get("CONFIG.engine_revision")
+                and self._receipt.generation == snapshot_generation(snapshot)
+                and self._receipt.engine_revision == snapshot_engine_revision(snapshot)
                 and self._receipt.connection_id == metadata["connection_id"]
-                and self._receipt.acquisition_revision == snapshot["CONFIG.module_revisions"]["acquisition"]):
-            self._receipt = replace(self._receipt, processing_revision=snapshot["CONFIG.module_revisions"]["processing"])
+                and self._receipt.acquisition_revision == snapshot_module_revision(snapshot, "acquisition")):
+            self._receipt = replace(self._receipt, processing_revision=snapshot_module_revision(snapshot, "processing"))
             self._preparation_error = None
             return self._receipt.to_dict()
         if self._receipt is not None:
             self.detach()
-        try:
-            validate_source_binding(snapshot, metadata)
-            validate_source_expectations(snapshot, metadata)
-            plan = compile_processing_plan(descriptor_layout(metadata), value, snapshot["CONFIG.module_revisions"]["acquisition"])
-            decoder = binding_for(snapshot, "processing.decoder")
-            self._validate_decoder_channels(decoder["selection"] if decoder else None, plan)
-        except (ValueError, TypeError) as exc:
-            raise ConfigProfileValidationError(str(exc)) from exc
-        receipt = SignalPreparationReceipt(
-            generation=snapshot["CONFIG.generation"],
-            acquisition_revision=snapshot["CONFIG.module_revisions"]["acquisition"],
-            processing_revision=snapshot["CONFIG.module_revisions"]["processing"],
-            engine_revision=snapshot["CONFIG.engine_revision"],
-            connection_id=metadata["connection_id"],
-            source_fingerprint=source_fingerprint(metadata),
-            plan_fingerprint=plan.fingerprint, input_id=uuid4().hex,
-        )
+        plan, receipt = self._compile_preparation(snapshot, metadata, value)
         result = self.commands.request(EventType.PrepareSignalProcessing,
                                        {"plan": plan.to_dict(), "receipt": receipt.to_dict(),
                                         "settings_snapshot": module_runtime_settings(snapshot, "processing")})
@@ -321,3 +401,77 @@ class SignalSetupService:
             raise
         finally:
             self._pending_receipt = None
+            self._notify_state_changed()
+
+    async def _prepare_async(self):
+        if not self.engine.is_module_running("processing"):
+            self.reset()
+            return None
+        if not self.engine.is_module_running("acquisition"):
+            await self.detach_async()
+            return None
+        snapshot = self.engine.applied_snapshot
+        try:
+            value = processing_input(snapshot or {})
+        except (ValueError, TypeError) as exc:
+            raise ConfigProfileValidationError(str(exc)) from exc
+        if value is None:
+            return None
+        if not self.engine.is_engine_ready:
+            raise RuntimeError("Start the engine before preparing signal processing")
+        status = self.acquisition.handle_get_status(GetAcquisitionStatusQuery())
+        if not status.connected:
+            if self._receipt is not None:
+                await self.detach_async()
+            return None
+        metadata = await call_service_async(
+            self.acquisition, "get_descriptor_async", "get_descriptor", refresh=not status.streaming,
+        )
+        source_key = processing_binding_key(snapshot)
+        if (self._bound_key == source_key and self._receipt
+                and self._receipt.generation == snapshot_generation(snapshot)
+                and self._source_fingerprint != source_fingerprint(metadata)):
+            raise ConfigProfileValidationError(
+                "Source metadata changed since preparation; inspect and explicitly update the acquisition or decoder input")
+        if (self._receipt and self._preparation_error is None and self._bound_key == source_key
+                and self._receipt.generation == snapshot_generation(snapshot)
+                and self._receipt.engine_revision == snapshot_engine_revision(snapshot)
+                and self._receipt.connection_id == metadata["connection_id"]
+                and self._receipt.acquisition_revision == snapshot_module_revision(snapshot, "acquisition")):
+            self._receipt = replace(self._receipt, processing_revision=snapshot_module_revision(snapshot, "processing"))
+            self._preparation_error = None
+            return self._receipt.to_dict()
+        if self._receipt is not None:
+            await self.detach_async()
+        plan, receipt = self._compile_preparation(snapshot, metadata, value)
+        result = await request_command_async(
+            self.commands, EventType.PrepareSignalProcessing,
+            {"plan": plan.to_dict(), "receipt": receipt.to_dict(),
+             "settings_snapshot": module_runtime_settings(snapshot, "processing")},
+        )
+        if result.data != receipt.to_dict():
+            raise RuntimeError("Signal Processing did not acknowledge the current signal plan")
+        self._preparation_error = None
+        self._pending_receipt = receipt
+        try:
+            attached = (await request_command_async(
+                self.commands, EventType.AttachProcessingInput, receipt.to_dict(),
+            )).data
+            if (not isinstance(attached, dict) or attached.get("attached") is not True
+                    or any(attached.get(key) != value for key, value in receipt.to_dict().items())):
+                raise RuntimeError("Signal Processing did not acknowledge the input boundary")
+            if self._preparation_error is not None:
+                raise RuntimeError(self._preparation_error)
+            self._receipt = receipt
+            self._bound_key, self._source_fingerprint = source_key, source_fingerprint(metadata)
+            return receipt.to_dict()
+        except Exception:
+            try:
+                await self._detach_input_async()
+            except Exception as recovery:
+                if self._admission is not None:
+                    self._admission.quarantine(str(recovery), "processing")
+            raise
+        finally:
+            self._pending_receipt = None
+            self._notify_state_changed()

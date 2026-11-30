@@ -128,6 +128,11 @@ class NeuroEngine:
         self._started = False
         self._queues_closed = False
         self._shutdown_complete = False
+        self._module_exit_listener = None
+
+    def set_module_exit_listener(self, callback) -> None:
+        """Register a non-blocking callback invoked when a managed worker exits unexpectedly."""
+        self._module_exit_listener = callback
 
     # ------------------------------------------------------------------
     # Stop flag
@@ -535,8 +540,14 @@ class NeuroEngine:
                             await self._stop_module(module)
                         except Exception:
                             logger.exception("Could not release failed %s worker", module)
+                        listener = self._module_exit_listener
+                        if listener is not None:
+                            try:
+                                listener(module)
+                            except Exception:
+                                logger.exception("Module exit listener failed for %s", module)
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=1.0)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=0.05)
             except asyncio.TimeoutError:
                 continue
 

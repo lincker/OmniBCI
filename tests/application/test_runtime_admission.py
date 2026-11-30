@@ -206,3 +206,50 @@ def test_public_recovery_flag_changes_only_when_quarantine_is_explicitly_cleared
     assert gate.recovery_required is True
     gate.clear_quarantine()
     assert gate.recovery_required is False
+
+
+@pytest.mark.asyncio
+async def test_reserved_command_handoff_and_explicit_lock_owner_survive_caller_cancellation():
+    from omnibci.application.runtime_admission import AsyncSyncRLock
+
+    gate = RuntimeAdmission()
+    lock = AsyncSyncRLock()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    op_owner = ("operation", object())
+
+    await lock.acquire_async(owner=op_owner)
+    reservation = gate.reserve_command("stimulation")
+    assert reservation is not None
+
+    async def owned_work():
+        try:
+            with gate.command("stimulation", reservation=reservation):
+                entered.set()
+                await release.wait()
+        finally:
+            lock.release(owner=op_owner)
+
+    async def await_shielded():
+        return await asyncio.shield(op_task)
+
+    op_task = asyncio.create_task(owned_work())
+    caller = asyncio.create_task(await_shielded())
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+
+    # Both the command reservation and explicit lock owner stay held until owned_work finishes.
+    with pytest.raises(ProfileRevisionConflict):
+        gate.reserve_transition("stimulation")
+    waiter = asyncio.create_task(lock.acquire_async(owner=("operation", object())))
+    await asyncio.sleep(0.02)
+    assert not waiter.done()
+
+    release.set()
+    await asyncio.wait_for(op_task, timeout=1.0)
+    await asyncio.wait_for(waiter, timeout=1.0)
+    with gate.transition("stimulation"):
+        pass

@@ -29,50 +29,50 @@ def _container_service(request: Request, attr: str, message: str):
     return service
 
 
-def get_engine_service(request: Request) -> NeuroEngineService:
+async def get_engine_service(request: Request) -> NeuroEngineService:
     return request.app.state.engine_service
 
 
-def get_acquisition_service(request: Request) -> AcquisitionAppService:
+async def get_acquisition_service(request: Request) -> AcquisitionAppService:
     return request.app.state.acquisition_service
 
 
-def get_stimulation_service(request: Request) -> StimulationAppService:
+async def get_stimulation_service(request: Request) -> StimulationAppService:
     return request.app.state.stimulation_service
 
 
-def get_actuation_service(request: Request) -> ActuationAppService:
+async def get_actuation_service(request: Request) -> ActuationAppService:
     return request.app.state.actuation_service
 
 
-def get_results_service(request: Request) -> ResultsService:
+async def get_results_service(request: Request) -> ResultsService:
     return request.app.state.container.results_service
 
 
-def get_configuration_service(request: Request) -> ConfigurationService:
+async def get_configuration_service(request: Request) -> ConfigurationService:
     return _container_service(request, "configuration_service", "Configuration is unavailable")
 
 
-def get_runtime_configuration(request: Request) -> RuntimeConfigurationService:
+async def get_runtime_configuration(request: Request) -> RuntimeConfigurationService:
     return _container_service(request, "runtime_configuration", "Runtime configuration is unavailable")
 
 
-def get_node_configuration_service(request: Request) -> NodeConfigurationService:
+async def get_node_configuration_service(request: Request) -> NodeConfigurationService:
     return _container_service(request, "node_configuration", "Node configuration is unavailable")
 
 
-def get_signal_setup_service(request: Request) -> SignalSetupService:
+async def get_signal_setup_service(request: Request) -> SignalSetupService:
     return _container_service(request, "signal_setup_service", "Signal setup is unavailable")
 
 
-def get_plugin_package_service(request: Request) -> PluginPackageService:
+async def get_plugin_package_service(request: Request) -> PluginPackageService:
     service = getattr(request.app.state, "plugin_package_service", None)
     if service is None:
         raise ApiError(503, ErrorCode.SERVICE_UNAVAILABLE, "Plugin package management is unavailable")
     return service
 
 
-def get_plugin_market_service(request: Request) -> PluginMarketService:
+async def get_plugin_market_service(request: Request) -> PluginMarketService:
     service = getattr(request.app.state, "plugin_market_service", None)
     if service is None:
         raise ApiError(503, ErrorCode.SERVICE_UNAVAILABLE, "Plugin market is not configured")

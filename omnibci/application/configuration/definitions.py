@@ -2,10 +2,73 @@
 from copy import deepcopy
 from dataclasses import dataclass
 import math
-from typing import Any, Callable
+from typing import Any, Callable, Mapping, TypedDict
 
 from omnibci.application.configuration.errors import (
     ConfigKeyNotAllowedError, ConfigValidationError, PluginProfileValidationError,
+)
+
+
+PluginSelectionSnapshot = TypedDict(
+    "PluginSelectionSnapshot",
+    {
+        "package_id": str,
+        "contribution_id": str,
+        "version": str,
+    },
+    total=False,
+)
+
+PluginBindingSnapshot = TypedDict(
+    "PluginBindingSnapshot",
+    {
+        "slot": str,
+        "kind": str,
+        "selection": PluginSelectionSnapshot,
+        "parameters": dict[str, Any],
+        "profile_id": str | None,
+        "profile_revision": int | None,
+        "configuration_version": int | None,
+        "processing_input": dict[str, Any] | None,
+    },
+    total=False,
+)
+
+RuntimeSnapshot = TypedDict(
+    "RuntimeSnapshot",
+    {
+        "CONFIG.generation": str | None,
+        "CONFIG.engine_revision": str | None,
+        "CONFIG.operation_id": str | None,
+        "CONFIG.module_revisions": dict[str, str | None],
+        "CONFIG.node_role": str,
+        "PLUGINS.bindings": list[PluginBindingSnapshot],
+        "PLUGINS.artifacts": dict[str, dict[str, Any]],
+        "NEUROENGINE.queue_size": int,
+        "NEUROENGINE.startup_timeout_s": float,
+        "debug": bool,
+        "ALGORITHM.baseline_duration": float,
+        "STIMULATION.server_ip": str,
+        "STIMULATION.server_port": int,
+        "STIMULATION.renderer": str,
+        "STIMULATION.auto_spawn": bool,
+        "ACTUATION.server_ip": str,
+        "ACTUATION.server_port": int,
+        "ACTUATION.watchdog_timeout_s": float,
+        "ACTUATION.max_command_age_s": float,
+        "ACTUATION.auto_spawn": bool,
+    },
+    total=False,
+)
+
+SnapshotIdentity = TypedDict(
+    "SnapshotIdentity",
+    {
+        "generation": str | None,
+        "engine_revision": str | None,
+        "expected_revision": str | None,
+    },
+    total=False,
 )
 
 
@@ -135,7 +198,80 @@ def server_startup_settings(settings: dict) -> dict:
     return {key: deepcopy(settings.get(key, default)) for key, default in SERVER_STARTUP_DEFAULTS.items()}
 
 
-def merge_module_settings(current: dict, selected: dict, modules) -> dict:
+def snapshot_generation(snapshot: Mapping[str, Any] | None) -> str | None:
+    """Return the runtime generation recorded on a configuration snapshot."""
+    return snapshot.get("CONFIG.generation") if snapshot is not None else None
+
+
+def snapshot_engine_revision(snapshot: Mapping[str, Any] | None) -> str | None:
+    """Return the pinned Engine revision recorded on a configuration snapshot."""
+    return snapshot.get("CONFIG.engine_revision") if snapshot is not None else None
+
+
+def snapshot_operation_id(snapshot: Mapping[str, Any] | None) -> str | None:
+    """Return the pinned operation identifier recorded on a configuration snapshot."""
+    return snapshot.get("CONFIG.operation_id") if snapshot is not None else None
+
+
+def snapshot_module_revisions(snapshot: Mapping[str, Any] | None) -> dict[str, str | None]:
+    """Return a shallow copy of the module revision mapping in a snapshot."""
+    if snapshot is None:
+        return {}
+    revisions = snapshot.get("CONFIG.module_revisions")
+    return dict(revisions) if isinstance(revisions, Mapping) else {}
+
+
+def snapshot_module_revision(snapshot: Mapping[str, Any] | None, module: str) -> str | None:
+    """Return one module's pinned revision from a configuration snapshot."""
+    return snapshot_module_revisions(snapshot).get(module)
+
+
+def snapshot_bindings(snapshot: Mapping[str, Any] | None) -> tuple[PluginBindingSnapshot, ...]:
+    """Return plugin bindings recorded on a configuration snapshot."""
+    if snapshot is None:
+        return ()
+    return tuple(snapshot.get("PLUGINS.bindings", ()))
+
+
+def snapshot_is_auto_spawn(snapshot: Mapping[str, Any] | None, module: str) -> bool:
+    """Return whether an output module snapshot is server-managed."""
+    if snapshot is None:
+        return True
+    return bool(snapshot.get(f"{module.upper()}.auto_spawn", True))
+
+
+def snapshot_identity(snapshot: Mapping[str, Any] | None, module: str | None = None) -> SnapshotIdentity:
+    """Build the wire identity payload matching a pinned runtime snapshot."""
+    identity: SnapshotIdentity = {
+        "generation": snapshot_generation(snapshot),
+        "engine_revision": snapshot_engine_revision(snapshot),
+    }
+    if module is not None:
+        identity["expected_revision"] = snapshot_module_revision(snapshot, module)
+    return identity
+
+
+def snapshot_matches_receipt(
+    data: Any,
+    snapshot: Mapping[str, Any] | None,
+    *flags: str,
+    module: str | None = None,
+    revision_key: str = "module_revision",
+) -> bool:
+    """Verify a worker receipt dict against a snapshot's pinned identity and required flags."""
+    if not isinstance(data, Mapping) or snapshot is None:
+        return False
+    if (
+        data.get("generation") != snapshot_generation(snapshot)
+        or data.get("engine_revision") != snapshot_engine_revision(snapshot)
+    ):
+        return False
+    if module is not None and data.get(revision_key) != snapshot_module_revision(snapshot, module):
+        return False
+    return all(data.get(flag) is True for flag in flags)
+
+
+def merge_module_settings(current: RuntimeSnapshot, selected: RuntimeSnapshot, modules) -> RuntimeSnapshot:
     """Replace owned module values without overwriting concurrent module updates."""
     result = deepcopy(current)
     for module in modules:
@@ -156,13 +292,13 @@ def merge_module_settings(current: dict, selected: dict, modules) -> dict:
             artifacts.update({slot: deepcopy(record) for slot, record in selected.get('PLUGINS.artifacts', {}).items()
                               if slot.startswith(f'{module}.')})
             result['PLUGINS.artifacts'] = artifacts
-        result.setdefault("CONFIG.module_revisions", {})[module] = selected.get("CONFIG.module_revisions", {}).get(module)
+        result.setdefault("CONFIG.module_revisions", {})[module] = snapshot_module_revision(selected, module)
     result["PLUGINS.bindings"] = sorted(result.get("PLUGINS.bindings", ()),
                                        key=lambda binding: MODULES.index(binding["slot"].split(".", 1)[0]))
     return result
 
 
-def module_runtime_settings(snapshot: dict, module: str) -> dict:
+def module_runtime_settings(snapshot: RuntimeSnapshot, module: str) -> RuntimeSnapshot:
     """Copy a host's configuration and only the shared context it consumes."""
     if module not in MODULES:
         raise ValueError("Unsupported runtime module")
@@ -172,7 +308,7 @@ def module_runtime_settings(snapshot: dict, module: str) -> dict:
     result = {key: deepcopy(value) for key, value in snapshot.items()
               if key in shared or key.startswith(prefixes)}
     result["CONFIG.module_revisions"] = {
-        name: snapshot.get("CONFIG.module_revisions", {}).get(name) for name in modules
+        name: snapshot_module_revision(snapshot, name) for name in modules
     }
     result["PLUGINS.bindings"] = [deepcopy(binding) for binding in snapshot.get("PLUGINS.bindings", ())
                                  if binding.get("slot", "").split(".", 1)[0] in modules]

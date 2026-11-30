@@ -3,6 +3,8 @@ import asyncio
 import logging
 from contextlib import nullcontext
 
+from omnibci.application.services.command_result_service import call_service_async
+
 logger = logging.getLogger(__name__)
 
 
@@ -47,7 +49,7 @@ class ServerShutdownService:
             async with guard:
                 if self.stimulation is not None:
                     report("stopping_stimulation")
-                    await attempt("stimulation", lambda: asyncio.to_thread(self.stimulation.stop))
+                    await attempt("stimulation", lambda: call_service_async(self.stimulation, "stop_async", "stop"))
                 if self.actuation is not None:
                     report("stopping_actuation")
                     await attempt("actuation", self.actuation.stop)

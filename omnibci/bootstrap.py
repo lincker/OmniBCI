@@ -229,9 +229,13 @@ def assemble(
     actuation = ActuationAppService(ipc_runtime, actuation_process_manager, output_results, admission,
                                     plugin_preparer=plugin_preparer, snapshot_provider=actuation_snapshot)
     ipc_runtime.subscribe(EventType.CommandResult, output_results.on_result)
+    add_state_listener = getattr(ipc_runtime, "add_state_listener", None)
+    if callable(add_state_listener):
+        add_state_listener(output_results.notify_state_changed)
     ipc_runtime.subscribe(EventType.PeerDeliveryFault, stimulation.on_peer_delivery_fault)
     ipc_runtime.subscribe(EventType.PeerDeliveryFault, actuation.on_peer_delivery_fault)
     ipc_runtime.subscribe(EventType.ActuationFault, actuation.on_actuation_fault)
+    ipc_runtime.subscribe(EventType.ActuationState, actuation.on_actuation_state)
     feedback = ActuationFeedbackHandler()
     for event_type in (EventType.ActuationAck, EventType.ActuationState, EventType.ActuationFault):
         ipc_runtime.subscribe(event_type, feedback.on_feedback)
@@ -326,7 +330,10 @@ async def _build_container_services(host_settings, allow_process_termination, pa
         configuration, engine_service, container.acquisition_service,
         container.command_results,
     )
-    container.acquisition_service.set_signal_preparer(container.signal_setup_service.try_prepare)
+    container.acquisition_service.set_signal_preparer(
+        container.signal_setup_service.try_prepare,
+        async_callback=container.signal_setup_service.try_prepare_async,
+    )
     engine_service.configure_modules(
         container.acquisition_service, container.command_results, container.signal_setup_service,
         lambda module: accepted_runtime_settings(profiles=configuration, active_kinds=MODULE_KINDS[module]),
@@ -342,8 +349,8 @@ async def _build_container_services(host_settings, allow_process_termination, pa
                                           container.stimulation_service,
                                           container.command_results, repository=repository,
                                           actuation=container.actuation_service,
-                                          signal_preparer=container.signal_setup_service.prepare,
-                                          signal_detacher=container.signal_setup_service.detach),
+                                          signal_preparer=container.signal_setup_service.prepare_async,
+                                          signal_detacher=container.signal_setup_service.detach_async),
     )
     packages = PluginPackageService(
         package_store, configuration_references=configuration.package_references,

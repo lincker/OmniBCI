@@ -48,12 +48,14 @@ class _Outbound(NamedTuple):
 
 class PeerChannel:
     def __init__(self, config: PeerConfig, bus: EventBus, *,
-                 outbound_capacity: int = _OUTBOUND_CAPACITY) -> None:
+                 outbound_capacity: int = _OUTBOUND_CAPACITY,
+                 on_state_change: Callable[[str], None] | None = None) -> None:
         if type(outbound_capacity) is not int or outbound_capacity < 1:
             raise ValueError("outbound_capacity must be a positive integer")
         self._config = config
         self._bus = bus
         self._transport = config.transport
+        self._state_handler = on_state_change
         # Safety/monitor state.
         self._last_seen: Optional[float] = None
         self._was_connected: bool = False
@@ -149,6 +151,9 @@ class PeerChannel:
             try:
                 self._transport.set_inbound_handler(self._on_inbound)
                 self._transport.set_liveness_handler(self._on_liveness)
+                set_connection_handler = getattr(self._transport, "set_connection_handler", None)
+                if callable(set_connection_handler):
+                    set_connection_handler(self._on_connection_changed)
                 for event_type in self._config.routes.outbound:
                     self._bus.register_event_listener(event_type, self._forward)
                     self._registered_outbound.add(event_type)
@@ -429,6 +434,7 @@ class PeerChannel:
                 if request is not None:
                     unsent_ids.append(request.command_id)
         self._publish_delivery_fault(reason, unsent_ids)
+        self._notify_state_changed()
         logger.warning("PeerChannel '%s' outbound failed: %s", self.name, reason)
         # A waiting/not-yet-started sender needs a wakeup.  An active write is
         # cancelled and conservatively remains execution-unknown.
@@ -496,8 +502,8 @@ class PeerChannel:
                 result = CommandResult.from_value(event.data)
                 if result is None or EventType.__members__.get(result.command) not in self._config.routes.outbound:
                     return False
-            if event.type == EventType.ActuationFault and isinstance(event.data, dict):
-                event = Event(EventType.ActuationFault, {
+            if event.type in (EventType.ActuationFault, EventType.ActuationState) and isinstance(event.data, dict):
+                event = Event(event.type, {
                     **event.data,
                     "peer": self.name,
                     "channel_id": self.channel_id,
@@ -582,8 +588,19 @@ class PeerChannel:
 
         return tripped
 
+    def _on_connection_changed(self, _connected: bool) -> None:
+        self._notify_state_changed()
+
+    def _notify_state_changed(self) -> None:
+        if self._state_handler is not None:
+            try:
+                self._state_handler(self.name)
+            except Exception:
+                logger.exception("PeerChannel '%s' state handler failed", self.name)
+
     def _trip_failsafe(self, reason: str) -> None:
         logger.warning("PeerChannel '%s' failsafe: %s", self._config.name, reason)
+        self._notify_state_changed()
         if self._config.failsafe is None:
             return
         for event in self._config.failsafe():

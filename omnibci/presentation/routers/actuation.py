@@ -4,6 +4,7 @@
 from fastapi import APIRouter, Depends, status
 
 from omnibci.application.services.actuation_service import ActuationAppService
+from omnibci.application.services.command_result_service import call_service_async
 from omnibci.application.services.engine_service import NeuroEngineService
 from omnibci.presentation.dependencies import (
     get_actuation_service,
@@ -56,9 +57,9 @@ async def start_actuation(
     response_model=ApiResponse,
     summary="Prepare actuation for an external connection",
 )
-def prepare_actuation(svc: ActuationAppService = Depends(get_actuation_service)):
+async def prepare_actuation(svc: ActuationAppService = Depends(get_actuation_service)):
     with command_errors(runtime_status=status.HTTP_409_CONFLICT):
-        svc.prepare_external()
+        await call_service_async(svc, "prepare_external_async", "prepare_external")
         return ApiResponse(message="Actuation ready for a connection")
 
 

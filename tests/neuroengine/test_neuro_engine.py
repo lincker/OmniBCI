@@ -592,6 +592,19 @@ class TestActuationFeedbackHandler:
         h.on_feedback(Event(EventType.ActuationAck, {"status": "ok", "command_id": "5"}))
         assert h.last_acked_command_id == "5"
 
+    def test_snapshot_strips_transport_keys_and_reset_clears_session_values(self):
+        from omnibci.infrastructure.actuation.feedback import ActuationFeedbackHandler
+
+        h = ActuationFeedbackHandler()
+        h.on_feedback(Event(EventType.ActuationState, {"peer": "actuation", "channel_id": "c1", "pos": 2.0}))
+        h.on_feedback(Event(EventType.ActuationFault, {"peer": "actuation", "channel_id": "c1", "code": "ESTOP"}))
+        snap = h.snapshot()
+        assert snap["last_state"] == {"pos": 2.0}
+        assert snap["last_fault"] == {"code": "ESTOP"}
+        assert snap["fault_count"] == 1
+        h.reset()
+        assert h.last_state is None and h.last_fault is None
+
 
 class TestActuationPeerConfig:
     def test_routes_and_transport(self):

@@ -22,7 +22,7 @@ async def test_managed_process_and_listener_own_one_identity_until_stop(actuatio
     assert await owner.start(selection(True)) == "started"
     first = owner.applied_snapshot
     assert first["CONFIG.engine_revision"] is None
-    actuation_host.ensure_peer_ready_sync.assert_called_with("actuation", first)
+    actuation_host.ensure_peer_ready.assert_awaited_with("actuation", first)
     owner._process_manager.start.assert_called_once_with(settings_snapshot=first)
     assert await owner.start(selection(True)) == "started" and owner.is_active
     await owner.stop()
@@ -53,6 +53,7 @@ async def test_external_settle_and_resume_keep_identity_and_invalidate_queued_tr
     assert owner._command_results.request.call_args_list == [
         call(EventType.ResumeActuation), call(EventType.SettleActuation), call(EventType.ResumeActuation)]
     assert owner.applied_snapshot == first
+    actuation_host.close_peer.assert_not_awaited()
     actuation_host.close_peer_sync.assert_not_called()
     owner._process_manager.start.assert_not_called()
     actuation_host.peer_connection_token.side_effect = lambda _: "new-socket"
@@ -327,3 +328,78 @@ async def test_fault_arriving_during_managed_start_cannot_be_overwritten_by_read
         await owner.start(selection(True))
     assert owner._admission.requires_recovery("actuation")
     assert not owner.is_active
+
+
+@pytest.mark.asyncio
+async def test_actuation_telemetry_is_session_scoped_deduplicates_heartbeats_and_notifies_listeners(
+    actuation_service, actuation_host,
+):
+    owner = actuation_service
+    actuation_host.cancel_unaccepted_peer.return_value = False
+    actuation_host.is_peer_connected.return_value = True
+    actuation_host.is_current_peer_channel.side_effect = lambda role, cid: role == "actuation" and cid == "ch-1"
+    received: list[Event] = []
+    owner.add_telemetry_listener(received.append)
+
+    assert await owner.start(selection()) == "started"
+    session = owner.applied_snapshot["CONFIG.generation"]
+
+    # Stale channel state is ignored.
+    owner.on_actuation_state(Event(EventType.ActuationState, {
+        "peer": "actuation", "channel_id": "ch-old", "position": 99,
+    }))
+    assert owner.last_state is None
+    assert received == []
+
+    # Initial heartbeat is recorded once; duplicate heartbeats are suppressed.
+    owner.on_actuation_state(Event(EventType.ActuationState, {
+        "peer": "actuation", "channel_id": "ch-1", "heartbeat": True,
+    }))
+    owner.on_actuation_state(Event(EventType.ActuationState, {
+        "peer": "actuation", "channel_id": "ch-1", "heartbeat": True,
+    }))
+    assert owner.last_state == {"heartbeat": True}
+    assert len(received) == 1
+    assert received[0].type == EventType.ActuationState
+    assert received[0].data["state"] == {"heartbeat": True}
+    assert received[0].data["session"] == session
+
+    # Rich device state updates last_state and subsequent heartbeats do not clobber it.
+    owner.on_actuation_state(Event(EventType.ActuationState, {
+        "peer": "actuation", "channel_id": "ch-1", "position": 3.5, "mode": "closed_loop",
+    }))
+    owner.on_actuation_state(Event(EventType.ActuationState, {
+        "peer": "actuation", "channel_id": "ch-1", "heartbeat": True,
+    }))
+    assert owner.last_state == {"position": 3.5, "mode": "closed_loop"}
+    assert len(received) == 2
+
+    # Non-quarantining fault is emitted without quarantining.
+    owner.on_actuation_fault(Event(EventType.ActuationFault, {
+        "peer": "actuation", "channel_id": "ch-1",
+        "code": "INVALID_COMMAND", "command_id": "c-1", "message": "bad target",
+    }))
+    assert owner.last_fault["code"] == "INVALID_COMMAND"
+    assert owner.last_fault["quarantined"] is False
+    assert not owner._admission.requires_recovery("actuation")
+    assert received[-1].type == EventType.ActuationFault
+    assert received[-1].data["quarantined"] is False
+
+    # Quarantining fault updates status, quarantines, emits telemetry, and clears after confirmed settlement.
+    owner.on_actuation_fault(Event(EventType.ActuationFault, {
+        "peer": "actuation", "channel_id": "ch-1",
+        "code": "COMMAND_FAILED", "command_id": "c-2", "target_id": 1, "message": "jammed",
+    }))
+    assert owner.last_fault["code"] == "COMMAND_FAILED"
+    assert owner.last_fault["quarantined"] is True
+    assert owner._admission.requires_recovery("actuation")
+    assert received[-1].type == EventType.ActuationFault
+    assert received[-1].data["quarantined"] is True
+
+    status = owner.status(True)
+    assert status["last_fault"]["code"] == "COMMAND_FAILED"
+    assert status["last_state"] == {"position": 3.5, "mode": "closed_loop"}
+
+    await owner.stop()
+    assert not owner._admission.requires_recovery("actuation")
+    assert owner.last_fault is None

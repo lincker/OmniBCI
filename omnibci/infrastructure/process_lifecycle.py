@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 import logging
 import math
-from multiprocessing import parent_process
+from multiprocessing import connection as mp_connection, parent_process, process as mp_process
 from pathlib import Path
 import signal
 import sys
@@ -445,10 +445,96 @@ class ManagedOutputProcessManager:
         self._selection: str | None = None
         self._state = ChildProcessState.STOPPED
         self._cleanup_error: str | None = None
+        self._exit_listener: Callable[[], None] | None = None
+        self._exit_watcher: Thread | None = None
+        self._exit_cancel: Event | None = None
+        self._exit_cancel_send: Any = None
+        self._exit_cancel_recv: Any = None
         # Synchronous API routes may run concurrently in a thread pool. The
         # re-entrant lock also permits start() to reuse the single stop path
         # when a plugin change requires a restart.
         self._lifecycle_lock = RLock()
+
+    def set_exit_listener(self, callback: Callable[[], None] | None) -> None:
+        """Register a non-blocking callback invoked when a READY child exits unexpectedly."""
+        with self._lifecycle_lock:
+            self._exit_listener = callback
+            if (callback is not None and self._state is ChildProcessState.READY
+                    and self._process is not None and self._exit_watcher is None):
+                self._start_exit_watcher_locked(self._process)
+
+    def _start_exit_watcher_locked(self, process: Any) -> None:
+        if self._exit_listener is None:
+            return
+        self._stop_exit_watcher()
+        cancel = Event()
+        if isinstance(process, mp_process.BaseProcess) and getattr(process, "sentinel", None) is not None:
+            cancel_recv, cancel_send = mp_connection.Pipe(duplex=False)
+            self._exit_cancel = cancel
+            self._exit_cancel_recv = cancel_recv
+            self._exit_cancel_send = cancel_send
+
+            def watch() -> None:
+                try:
+                    ready = mp_connection.wait([process.sentinel, cancel_recv])
+                except (OSError, ValueError):
+                    return
+                if cancel.is_set() or cancel_recv in ready:
+                    return
+                if process.sentinel in ready:
+                    listener = self._exit_listener
+                    if listener is not None and not cancel.is_set():
+                        try:
+                            listener()
+                        except Exception:
+                            logger.exception("%s exit listener failed", self._COMPONENT_NAME)
+        else:
+            self._exit_cancel = cancel
+            self._exit_cancel_recv = None
+            self._exit_cancel_send = None
+
+            def watch() -> None:
+                while not cancel.wait(0.05):
+                    if not process.is_alive():
+                        listener = self._exit_listener
+                        if listener is not None and not cancel.is_set():
+                            try:
+                                listener()
+                            except Exception:
+                                logger.exception("%s exit listener failed", self._COMPONENT_NAME)
+                        return
+
+        watcher = Thread(target=watch, name=f"{self._PROCESS_NAME}-watch", daemon=True)
+        self._exit_watcher = watcher
+        watcher.start()
+
+    def _stop_exit_watcher(self) -> None:
+        cancel = self._exit_cancel
+        send = self._exit_cancel_send
+        recv = self._exit_cancel_recv
+        watcher = self._exit_watcher
+        self._exit_cancel = None
+        self._exit_cancel_send = None
+        self._exit_cancel_recv = None
+        self._exit_watcher = None
+        if cancel is not None:
+            cancel.set()
+        if send is not None:
+            try:
+                send.send_bytes(b"1")
+            except OSError:
+                pass
+            try:
+                send.close()
+            except OSError:
+                pass
+        if watcher is not None and watcher is not current_thread():
+            watcher.join(timeout=1.0)
+        if recv is not None:
+            try:
+                recv.close()
+            except OSError:
+                pass
 
     def _configured_selection(self, snapshot: dict) -> str | None:
         raise NotImplementedError
@@ -607,6 +693,7 @@ class ManagedOutputProcessManager:
 
         self.execution_receipt = report.execution
         self._state = ChildProcessState.READY
+        self._start_exit_watcher_locked(process)
         logger.info(
             "%s subprocess ready (pid=%s, %s=%s)",
             self._COMPONENT_NAME,
@@ -625,6 +712,7 @@ class ManagedOutputProcessManager:
         *,
         final_state: ChildProcessState = ChildProcessState.STOPPED,
     ) -> None:
+        self._stop_exit_watcher()
         process = self._process
         if process is None:
             self._close_startup_receiver()

@@ -3,7 +3,6 @@
 """
 from dataclasses import asdict
 from fastapi import APIRouter, Depends, Path, Query
-from starlette.concurrency import run_in_threadpool
 
 from omnibci.presentation.dependencies import (
     get_acquisition_service, get_engine_service, get_runtime_configuration,
@@ -28,6 +27,7 @@ from omnibci.application.commands.acquisition_commands import (
 )
 from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
 from omnibci.application.services.acquisition_service import AcquisitionAppService
+from omnibci.application.services.command_result_service import call_service_async
 from omnibci.application.services.engine_service import NeuroEngineService
 
 router = APIRouter(prefix="/acquisition", tags=["Acquisition"])
@@ -56,7 +56,9 @@ async def disconnect(svc: AcquisitionAppService = Depends(get_acquisition_servic
     with command_errors():
         try:
             if engine.is_module_running("acquisition"):
-                await run_in_threadpool(svc.handle_disconnect, DisconnectDataProviderCommand())
+                await call_service_async(
+                    svc, "handle_disconnect_async", "handle_disconnect", DisconnectDataProviderCommand(),
+                )
         finally:
             await engine.stop_module("acquisition")
             svc.reset()
@@ -81,9 +83,9 @@ async def start_stream(body: StartReadingRequest, engine: NeuroEngineService = D
     responses=COMMAND_EXECUTION_RESPONSES,
     summary="Stop EEG data stream and wait for execution",
 )
-def stop_stream(svc: AcquisitionAppService = Depends(get_acquisition_service)):
+async def stop_stream(svc: AcquisitionAppService = Depends(get_acquisition_service)):
     with command_errors():
-        svc.handle_stop_stream(StopStreamCommand())
+        await call_service_async(svc, "handle_stop_stream_async", "handle_stop_stream", StopStreamCommand())
         return ApiResponse(message="Stream stopped")
 
 
@@ -97,31 +99,33 @@ def get_status(svc: AcquisitionAppService = Depends(get_acquisition_service)):
     return ApiResponse(data=AcquisitionStatusResponse(**asdict(result)))
 
 
-def _metadata_response(svc: AcquisitionAppService, *, refresh: bool = False):
+async def _metadata_response(svc: AcquisitionAppService, *, refresh: bool = False):
     with command_errors():
-        return ApiResponse(data=svc.get_metadata(refresh=refresh))
+        data = await call_service_async(svc, "get_metadata_async", "get_metadata", refresh=refresh)
+        return ApiResponse(data=data)
 
 
 @router.get(
     "/metadata", response_model=ApiResponse[AcquisitionMetadataResponse], responses=COMMAND_EXECUTION_RESPONSES,
     summary="Read metadata for the current source connection",
 )
-def get_metadata(svc: AcquisitionAppService = Depends(get_acquisition_service)):
-    return _metadata_response(svc)
+async def get_metadata(svc: AcquisitionAppService = Depends(get_acquisition_service)):
+    return await _metadata_response(svc)
 
 
 @router.post(
     "/metadata/refresh", response_model=ApiResponse[AcquisitionMetadataResponse], responses=COMMAND_EXECUTION_RESPONSES,
     summary="Refresh metadata while the source is stopped",
 )
-def refresh_metadata(svc: AcquisitionAppService = Depends(get_acquisition_service)):
-    return _metadata_response(svc, refresh=True)
+async def refresh_metadata(svc: AcquisitionAppService = Depends(get_acquisition_service)):
+    return await _metadata_response(svc, refresh=True)
 
 
-def _preview_response(callback, *args, **kwargs):
+async def _preview_response(svc: AcquisitionAppService, async_name: str, sync_name: str, *args, **kwargs):
     with command_errors():
         try:
-            return ApiResponse(data=callback(*args, **kwargs))
+            data = await call_service_async(svc, async_name, sync_name, *args, **kwargs)
+            return ApiResponse(data=data)
         except LookupError as exc:
             raise ApiError(404, ErrorCode.NOT_FOUND, str(exc)) from exc
         except ValueError as exc:
@@ -130,23 +134,26 @@ def _preview_response(callback, *args, **kwargs):
 
 @router.post("/preview/start", response_model=ApiResponse[AcquisitionPreviewResponse],
              responses=COMMAND_EXECUTION_RESPONSES, summary="Capture a bounded or rolling selection of signal chunks")
-def start_preview(body: StartAcquisitionPreviewRequest,
-                  svc: AcquisitionAppService = Depends(get_acquisition_service)):
-    return _preview_response(svc.start_preview, **body.model_dump())
+async def start_preview(body: StartAcquisitionPreviewRequest,
+                        svc: AcquisitionAppService = Depends(get_acquisition_service)):
+    return await _preview_response(svc, "start_preview_async", "start_preview", **body.model_dump())
 
 
 @router.get("/preview", response_model=ApiResponse[AcquisitionPreviewResponse],
             responses=COMMAND_EXECUTION_RESPONSES, summary="Inspect preview capture and delivery status")
-def get_preview(generation: str = Query(min_length=1, max_length=128),
-                capture_id: str | None = Query(default=None, min_length=1, max_length=128),
-                svc: AcquisitionAppService = Depends(get_acquisition_service)):
-    return _preview_response(svc.get_preview, generation=generation, capture_id=capture_id)
+async def get_preview(generation: str = Query(min_length=1, max_length=128),
+                      capture_id: str | None = Query(default=None, min_length=1, max_length=128),
+                      svc: AcquisitionAppService = Depends(get_acquisition_service)):
+    return await _preview_response(svc, "get_preview_async", "get_preview", generation=generation, capture_id=capture_id)
 
 
 @router.get("/preview/chunks/{sequence_id}", response_model=ApiResponse[AcquisitionPreviewChunkResponse],
             responses=COMMAND_EXECUTION_RESPONSES, summary="Read the exact retained rows and samples of a preview chunk")
-def get_preview_chunk(sequence_id: int = Path(ge=0),
-                      generation: str = Query(min_length=1, max_length=128),
-                      capture_id: str = Query(min_length=1, max_length=128),
-                      svc: AcquisitionAppService = Depends(get_acquisition_service)):
-    return _preview_response(svc.get_preview_chunk, sequence_id, generation=generation, capture_id=capture_id)
+async def get_preview_chunk(sequence_id: int = Path(ge=0),
+                            generation: str = Query(min_length=1, max_length=128),
+                            capture_id: str = Query(min_length=1, max_length=128),
+                            svc: AcquisitionAppService = Depends(get_acquisition_service)):
+    return await _preview_response(
+        svc, "get_preview_chunk_async", "get_preview_chunk",
+        sequence_id, generation=generation, capture_id=capture_id,
+    )
