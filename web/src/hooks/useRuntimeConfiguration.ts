@@ -28,7 +28,13 @@ function operationAffects(operation: RuntimeOperation, module: ConfigurationSect
   return operation.affected_modules.some((section) => sharesRuntimeScope(section, module));
 }
 
-export function useRuntimeConfiguration() {
+export interface ProjectedRuntimeConfiguration {
+  status: RuntimeStatus | null;
+  error: string | null;
+  refresh: () => Promise<RuntimeStatus | null>;
+}
+
+export function useRuntimeConfiguration(projected?: ProjectedRuntimeConfiguration) {
   const { t } = useI18n();
   const [status, setStatus] = useState<RuntimeStatus | null>(null);
   const statusRef = useRef(status);
@@ -39,6 +45,11 @@ export function useRuntimeConfiguration() {
   const [completedRestorations, setCompletedRestorations] = useState<Partial<Record<ConfigurationModule, ModuleRestoration>>>({});
   const alive = useRef(true);
   const refreshSequence = useRef(0);
+  const projectedRef = useRef(projected);
+  projectedRef.current = projected;
+  const activeStatus = projected ? projected.status : status;
+  const activeError = projected ? projected.error : error;
+  statusRef.current = activeStatus;
   const update = useCallback((module: ConfigurationSection, changes: Partial<Attempt>) => {
     values.current = { ...values.current, [module]: { ...values.current[module], ...changes } };
     setAttempts(values.current);
@@ -58,6 +69,22 @@ export function useRuntimeConfiguration() {
         : { ...previous, [module]: { module, operationId: result.operation_id, revision: result.target_revisions[module] } });
     }
   }, [update]);
+  useEffect(() => {
+    const current = projected?.status;
+    if (!current?.operations) return;
+    for (const [module, entry] of Object.entries(values.current)) {
+      if (!entry?.tracked) continue;
+      const op = current.operations[module as ConfigurationSection];
+      if (!op || op.operation_id !== entry.tracked) continue;
+      update(module as ConfigurationSection, {
+        operation: op,
+        uncertain: false,
+        requestError: null,
+        tracked: operationActive(op) ? op.operation_id : null,
+      });
+      recordCompletion(op);
+    }
+  }, [projected?.status, recordCompletion, update]);
   const refresh = useCallback(async (): Promise<RuntimeStatus | null> => {
     const sequence = ++refreshSequence.current;
     const pending = Object.entries(values.current).filter(([, entry]) => entry.tracked);
@@ -72,6 +99,12 @@ export function useRuntimeConfiguration() {
         tracked: operationActive(operation) ? operation.operation_id : null });
       recordCompletion(operation);
     }
+    if (projectedRef.current) {
+      const current = await projectedRef.current.refresh();
+      if (!alive.current || sequence !== refreshSequence.current) return statusRef.current;
+      if (current) statusRef.current = current;
+      return current;
+    }
     try {
       const current = await api.status();
       if (!alive.current || sequence !== refreshSequence.current) return statusRef.current;
@@ -84,11 +117,10 @@ export function useRuntimeConfiguration() {
   }, [recordCompletion, update]);
   useEffect(() => {
     alive.current = true;
-    let mounted = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => { await refresh(); if (mounted) timer = setTimeout(poll, 1000); };
-    void poll();
-    return () => { mounted = false; alive.current = false; clearTimeout(timer); };
+    if (!projectedRef.current) {
+      void refresh();
+    }
+    return () => { alive.current = false; };
   }, [refresh]);
 
   const state = (module: ConfigurationSection) => {
@@ -111,7 +143,7 @@ export function useRuntimeConfiguration() {
     const recoveryRequired = Object.keys(current?.recovery ?? {}).some((section) => sharesRuntimeScope(section, module));
     const requestError = own.requestError;
     return { operation, completedOperation: own.completed, reviewing: !!own.reviewing, submitting: !!own.submitting,
-      uncertain, ownUncertain: !!own.uncertain, recoveryError: current?.recovery?.[module], inProgress, recoveryRequired, blocked: !current?.operations || !current.recovery || inProgress || recoveryRequired || !!error
+      uncertain, ownUncertain: !!own.uncertain, recoveryError: current?.recovery?.[module], inProgress, recoveryRequired, blocked: !current?.operations || !current.recovery || inProgress || recoveryRequired || !!activeError
         || !!current?.errors?.[module] || !isIndependentModule(module) && !!current?.errors?.engine,
       requestError: requestError && typeof requestError !== "string" ? t(requestError.key, requestError.params) : requestError ?? null };
   };
@@ -190,7 +222,7 @@ export function useRuntimeConfiguration() {
       } else update(module, { requestError: errorMessage(cause) });
     } finally { update(module, { submitting: false }); }
   };
-  return { status, plan, error, state, completedRestorations, inProgress: state("engine").inProgress,
+  return { status: activeStatus, plan, error: activeError, state, completedRestorations, inProgress: state("engine").inProgress,
     blocked: state("engine").blocked, review, apply, execute, refresh, retryUnconfirmed,
     reviewPlan: (target: RuntimePlan, restoreModule?: ConfigurationModule) => {
       if (state(target.module).blocked || values.current[target.module]?.reviewing) return;

@@ -5753,6 +5753,107 @@
         }
       }
     },
+    "/api/v1/runtime/snapshot": {
+      "get": {
+        "tags": [
+          "Runtime"
+        ],
+        "summary": "Get the latest revisioned runtime state snapshot",
+        "operationId": "runtime_snapshot_api_v1_runtime_snapshot_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_RuntimeSnapshotResponse_"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "API token or browser session required or invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Browser origin rejected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/plugin-packages": {
       "get": {
         "tags": [
@@ -7072,6 +7173,19 @@
             "type": "integer",
             "title": "Enqueued"
           },
+          "last_enqueued_sequence": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Enqueued Sequence",
+            "description": "Sequence of the last preview chunk successfully enqueued for this capture."
+          },
           "dropped": {
             "type": "integer",
             "title": "Dropped"
@@ -7136,6 +7250,7 @@
           "selection",
           "observed",
           "enqueued",
+          "last_enqueued_sequence",
           "dropped",
           "oversized",
           "enqueued_bytes",
@@ -7271,6 +7386,86 @@
         ],
         "title": "AcquisitionStatusResponse"
       },
+      "ActuationFaultResponse": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "command_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Command Id"
+          },
+          "target_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Id"
+          },
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message"
+          },
+          "quarantined": {
+            "type": "boolean",
+            "title": "Quarantined",
+            "default": false
+          },
+          "session": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session"
+          },
+          "received_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Received At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "received_at"
+        ],
+        "title": "ActuationFaultResponse",
+        "description": "Latest session-scoped fault reported by or for the Actuation subsystem."
+      },
       "ActuationStatusResponse": {
         "properties": {
           "active": {
@@ -7299,6 +7494,30 @@
               }
             ],
             "title": "Effector"
+          },
+          "last_fault": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ActuationFaultResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_state": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last State"
           },
           "engine_connected": {
             "type": "boolean",
@@ -7883,6 +8102,32 @@
         },
         "type": "object",
         "title": "ApiResponse[RuntimePlanResponse]"
+      },
+      "ApiResponse_RuntimeSnapshotResponse_": {
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "title": "Success",
+            "default": true
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "default": "ok"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeSnapshotResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "title": "ApiResponse[RuntimeSnapshotResponse]"
       },
       "ApiResponse_ServerInfoResponse_": {
         "properties": {
@@ -10628,6 +10873,62 @@
         ],
         "title": "RuntimePlanResponse"
       },
+      "RuntimeSnapshotResponse": {
+        "properties": {
+          "instance_id": {
+            "type": "string",
+            "title": "Instance Id"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Revision"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/EngineStatusResponse"
+          },
+          "acquisition": {
+            "$ref": "#/components/schemas/AcquisitionStatusResponse"
+          },
+          "stimulation": {
+            "$ref": "#/components/schemas/StimulationStatusResponse"
+          },
+          "actuation": {
+            "$ref": "#/components/schemas/ActuationStatusResponse"
+          },
+          "runtime": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeConfigurationResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "signal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SignalSetupResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "instance_id",
+          "revision",
+          "engine",
+          "acquisition",
+          "stimulation",
+          "actuation"
+        ],
+        "title": "RuntimeSnapshotResponse",
+        "description": "Authoritative, monotonically revisioned runtime state projection."
+      },
       "SelectProfileBindingRequest": {
         "properties": {
           "slot": {
@@ -11244,6 +11545,362 @@
           "expected_revision"
         ],
         "title": "UpdatePluginProfileRequest"
+      },
+      "ActuationFaultMessage": {
+        "description": "Session-scoped fault reported by the Actuation subsystem or link watchdog.",
+        "properties": {
+          "event": {
+            "const": "ActuationFault",
+            "default": "ActuationFault",
+            "title": "Event",
+            "type": "string"
+          },
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source"
+          },
+          "command_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Command Id"
+          },
+          "target_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Target Id"
+          },
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Message"
+          },
+          "quarantined": {
+            "default": false,
+            "title": "Quarantined",
+            "type": "boolean"
+          },
+          "session": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session"
+          },
+          "received_at": {
+            "format": "date-time",
+            "title": "Received At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event",
+          "code",
+          "source",
+          "command_id",
+          "target_id",
+          "message",
+          "quarantined",
+          "session",
+          "received_at"
+        ],
+        "title": "ActuationFaultMessage",
+        "type": "object"
+      },
+      "ActuationStateMessage": {
+        "description": "Latest non-duplicate device state published by the Actuation subsystem.",
+        "properties": {
+          "event": {
+            "const": "ActuationState",
+            "default": "ActuationState",
+            "title": "Event",
+            "type": "string"
+          },
+          "state": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "State",
+            "type": "object"
+          },
+          "session": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session"
+          },
+          "received_at": {
+            "format": "date-time",
+            "title": "Received At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event",
+          "state",
+          "session",
+          "received_at"
+        ],
+        "title": "ActuationStateMessage",
+        "type": "object"
+      },
+      "PingMessage": {
+        "description": "Server heartbeat (every ~15 s; see websockets/results.py).\n\nCarries no payload — its only job is liveness: the browser cannot observe\nprotocol-level ping/pong, so clients use *any* message (including this one)\nto reset their staleness timer and force a reconnect when the feed goes\nsilent.  Sending it also lets the server reap dead connections during idle\nperiods instead of waiting for the next real broadcast.",
+        "properties": {
+          "event": {
+            "const": "Ping",
+            "default": "Ping",
+            "title": "Event",
+            "type": "string"
+          }
+        },
+        "title": "PingMessage",
+        "type": "object",
+        "required": [
+          "event"
+        ]
+      },
+      "RuntimeStateChangedMessage": {
+        "description": "Event-driven runtime state projection push ordered by (instance_id, revision).",
+        "properties": {
+          "event": {
+            "const": "RuntimeStateChanged",
+            "default": "RuntimeStateChanged",
+            "title": "Event",
+            "type": "string"
+          },
+          "data": {
+            "$ref": "#/components/schemas/RuntimeSnapshotResponse"
+          }
+        },
+        "required": [
+          "event",
+          "data"
+        ],
+        "title": "RuntimeStateChangedMessage",
+        "type": "object"
+      },
+      "StimulationAckMessage": {
+        "description": "Acknowledgement of a stimulation command, originated by the stimulation\nprocess and relayed to clients: tells the operator whether a start/stop/trial\ncommand was actually carried out by the OpenGL renderer.",
+        "properties": {
+          "event": {
+            "const": "StimulationAck",
+            "default": "StimulationAck",
+            "title": "Event",
+            "type": "string"
+          },
+          "command": {
+            "description": "The acknowledged command, e.g. 'StartStimTrial'",
+            "title": "Command",
+            "type": "string"
+          },
+          "trial_params": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Parameters of the acknowledged trial",
+            "title": "Trial Params"
+          },
+          "status": {
+            "description": "Outcome on the stimulation side",
+            "enum": [
+              "ok",
+              "error"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Human-readable detail (e.g. error reason)",
+            "title": "Message"
+          }
+        },
+        "required": [
+          "event",
+          "command",
+          "trial_params",
+          "status",
+          "message"
+        ],
+        "title": "StimulationAckMessage",
+        "type": "object"
+      },
+      "TrialCompletedMessage": {
+        "description": "Sent when a BCI trial finishes and a Classification is available.\n\nMaps 1-to-1 to the domain TrialCompleted event; heavy signal data\n(the Epoch) is intentionally excluded — clients receive the result,\nnot the raw EEG.",
+        "properties": {
+          "event": {
+            "const": "TrialCompleted",
+            "default": "TrialCompleted",
+            "title": "Event",
+            "type": "string"
+          },
+          "generation": {
+            "title": "Generation",
+            "type": "string"
+          },
+          "trial_number": {
+            "title": "Trial Number",
+            "type": "integer"
+          },
+          "processing_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Processing Revision"
+          },
+          "acquisition_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Acquisition Revision"
+          },
+          "target_id": {
+            "description": "Index of the recognised stimulus target",
+            "title": "Target Id",
+            "type": "integer"
+          },
+          "event_id": {
+            "description": "Trigger event that opened the epoch",
+            "title": "Event Id",
+            "type": "integer"
+          },
+          "confidence": {
+            "anyOf": [
+              {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Decoder confidence in [0, 1]; None if unavailable",
+            "title": "Confidence"
+          },
+          "forced": {
+            "default": false,
+            "description": "True when recognition was triggered by an end/reset event",
+            "title": "Forced",
+            "type": "boolean"
+          },
+          "produced_at": {
+            "description": "UTC timestamp of classification",
+            "format": "date-time",
+            "title": "Produced At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event",
+          "generation",
+          "trial_number",
+          "processing_revision",
+          "acquisition_revision",
+          "target_id",
+          "event_id",
+          "confidence",
+          "forced",
+          "produced_at"
+        ],
+        "title": "TrialCompletedMessage",
+        "type": "object"
+      },
+      "WsMessage": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/RuntimeStateChangedMessage"
+          },
+          {
+            "$ref": "#/components/schemas/TrialCompletedMessage"
+          },
+          {
+            "$ref": "#/components/schemas/StimulationAckMessage"
+          },
+          {
+            "$ref": "#/components/schemas/ActuationFaultMessage"
+          },
+          {
+            "$ref": "#/components/schemas/ActuationStateMessage"
+          },
+          {
+            "$ref": "#/components/schemas/PingMessage"
+          }
+        ]
       }
     }
   }

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import multiprocessing
+from pathlib import Path
 from typing import Any
 from uuid import uuid4  # noqa: F401 - patched by tests via module attribute
 
@@ -48,6 +49,7 @@ def _run_stimulation(
     startup_connection: Any = None,
     *,
     settings_snapshot: dict,
+    controller_roots: tuple[Path, ...] = (),
 ) -> None:
     """Stimulation subprocess entry point.  Runs in the spawned child process."""
     # Spawn does not inherit logging setup. Match the standalone entry point;
@@ -68,6 +70,7 @@ def _run_stimulation(
         stop_event=stop_event,
         startup_connection=startup_connection,
         settings_snapshot=settings_snapshot,
+        controller_roots=controller_roots,
     )
 
 

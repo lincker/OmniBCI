@@ -23,8 +23,9 @@ logger = logging.getLogger(__name__)
 
 
 class PeerGateway:
-    def __init__(self, event_bus: EventBus) -> None:
+    def __init__(self, event_bus: EventBus, *, on_peer_state_change=None) -> None:
         self._bus = event_bus
+        self._on_peer_state_change = on_peer_state_change
         self._channels: Dict[str, PeerChannel] = {}
         self._started = False
         self._dirty = False
@@ -38,7 +39,9 @@ class PeerGateway:
             raise RuntimeError("Cannot add peers after gateway startup has begun")
         if config.name in self._channels:
             raise ValueError(f"Peer already registered: {config.name}")
-        self._channels[config.name] = PeerChannel(config, self._bus)
+        self._channels[config.name] = PeerChannel(
+            config, self._bus, on_state_change=self._on_peer_state_change,
+        )
 
     def peer(self, name: str) -> PeerChannel:
         return self._channels[name]
@@ -62,7 +65,9 @@ class PeerGateway:
             if config is None:
                 self._channels.pop(name, None)
                 return
-            candidate = PeerChannel(config, self._bus)
+            candidate = PeerChannel(
+                config, self._bus, on_state_change=self._on_peer_state_change,
+            )
             self._channels[name] = candidate
             try:
                 await candidate.start()

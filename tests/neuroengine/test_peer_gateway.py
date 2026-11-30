@@ -17,8 +17,8 @@ import pytest
 from omnibci.shared.events import Event, EventType
 from omnibci.infrastructure.ipc.routing import RouteSpec, PeerConfig
 from omnibci.infrastructure.ipc.peer_channel import PeerChannel
-from omnibci.infrastructure.neuroengine.gateway.peer_gateway import PeerGateway
-from omnibci.infrastructure.neuroengine.gateway.peers import stimulation_peer_config, STIMULATION
+from omnibci.infrastructure.ipc.peer_gateway import PeerGateway
+from omnibci.infrastructure.ipc.peer_configs import stimulation_peer_config, STIMULATION
 
 
 # ---------------------------------------------------------------------------
@@ -751,7 +751,7 @@ class TestUnmonitored:
 
 class TestActuationConfigSafety:
     def test_actuation_config_has_failsafe_and_watchdog(self):
-        from omnibci.infrastructure.neuroengine.gateway.peers import ACTUATION_LINK_LOST, actuation_peer_config
+        from omnibci.infrastructure.ipc.peer_configs import ACTUATION_LINK_LOST, actuation_peer_config
 
         cfg = actuation_peer_config(host="127.0.0.1", port=8001, watchdog_timeout_s=2.5)
         assert cfg.watchdog_timeout_s == 2.5
@@ -769,7 +769,7 @@ from omnibci.application.plugin_management.execution import bindings_fingerprint
 from omnibci.infrastructure.ipc.peer_identity import PeerIdentity
 from omnibci.infrastructure.ipc.peer_transport import ListenTransport
 from omnibci.infrastructure.neuroengine import builder
-from omnibci.infrastructure.neuroengine.gateway.peers import actuation_peer_config
+from omnibci.infrastructure.ipc.peer_configs import actuation_peer_config
 from tests.execution_helpers import output_bindings
 
 

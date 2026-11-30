@@ -110,6 +110,7 @@ pip-selfcheck.json
 
 # backup files
 /backup
+/docs/refactor-architecture.md
 
 # plugin implementations — vendor/user plugin packages are not committed
 # until reviewed. The first-party file-reader and Neuroscan plugins are tracked;

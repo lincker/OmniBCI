@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 InboundHandler = Callable[[Event], bool]
 LivenessHandler = Callable[[], None]
+ConnectionHandler = Callable[[bool], None]
 
 
 class PeerTransport(abc.ABC):
@@ -41,6 +42,10 @@ class PeerTransport(abc.ABC):
     def set_liveness_handler(self, handler: LivenessHandler) -> None:
         """Register a callback fired for keep-alives and accepted Event frames."""
         ...
+
+    def set_connection_handler(self, handler: Optional[ConnectionHandler]) -> None:
+        """Optionally register a callback fired when connection presence changes."""
+        return None
 
     @abc.abstractmethod
     async def start(self) -> None:
@@ -104,6 +109,9 @@ class ListenTransport(PeerTransport):
 
     def set_liveness_handler(self, handler: LivenessHandler) -> None:
         self._server.set_liveness_handler(handler)
+
+    def set_connection_handler(self, handler: Optional[ConnectionHandler]) -> None:
+        self._server.set_connection_handler(handler)
 
     async def start(self) -> None:
         """Bind the listening socket and return only once it is ready."""

@@ -10,8 +10,8 @@ const server = await createServer({ server: { middlewareMode: true, hmr: false, 
 after(() => server.close());
 const { default: App } = await server.ssrLoadModule("/src/App.tsx");
 const { I18nProvider } = await server.ssrLoadModule("/src/i18n.tsx");
-const { PluginMarket } = await server.ssrLoadModule("/src/PluginMarket.tsx");
-const { DecoderDeveloperGuide } = await server.ssrLoadModule("/src/DecoderDeveloperGuide.tsx");
+const { PluginMarket } = await server.ssrLoadModule("/src/features/plugins/PluginMarket.tsx");
+const { DecoderDeveloperGuide } = await server.ssrLoadModule("/src/features/plugins/DecoderDeveloperGuide.tsx");
 const { pluginMarketApi } = await server.ssrLoadModule("/src/api/plugin-market.ts");
 globalThis.window = { location: { hash: "#plugins" }, localStorage: { getItem: () => "en" }, navigator: { language: "en" } };
 Object.defineProperty(globalThis, "localStorage", { configurable: true, value: window.localStorage });
@@ -23,7 +23,7 @@ test("Plugins hash opens the library without a routine configuration status bar"
   assert.match(html, /<h1>Installed plugins<\/h1>/);
   assert.doesNotMatch(html, /aria-label="Configuration status"|Configuration details/);
   assert.match(html, /aria-label="Plugin library"/);
-  assert.match(html, /Open Setup/);
+  assert.match(html, /Open Session/);
   assert.match(html, /Decoder developer guide/);
   assert.doesNotMatch(html, /<h1>New profile<\/h1>/);
 });
@@ -52,7 +52,9 @@ test("offline Decoder guide downloads the executable starter and complete author
   assert.match(html, /teardown\(\)/);
   assert.match(html, /omnibci-plugin validate/);
   assert.match(html, /omnibci-plugin package/);
-  assert.doesNotMatch(html, /API 2|PluginContext|signal_input_contract|context\.|for_new_epoch|latest_samples/);
+  assert.match(html, /Session → Signal Processing → Decoder/);
+  assert.match(html, /package\.engines\.omnibci/);
+  assert.doesNotMatch(html, /API 2|PluginContext|signal_input_contract|context\.|for_new_epoch|latest_samples|not version ranges/);
   assert.doesNotMatch(html, /href="https?:/);
 });
 

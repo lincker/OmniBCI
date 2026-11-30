@@ -3,7 +3,7 @@ import asyncio
 from concurrent.futures import Future
 from contextlib import suppress
 from queue import Queue
-from threading import RLock, Thread, current_thread
+from threading import Lock, RLock, Thread, current_thread
 
 from omnibci.application.command_contracts import command_contract
 from omnibci.application.configuration.definitions import MODULE_SETTING_DEFAULTS
@@ -19,7 +19,9 @@ class IpcRuntime:
 
     def __init__(self, *, record_execution=None):
         self._bus = EventBus(Queue())
-        self._gateway = PeerGateway(self._bus)
+        self._listeners_lock = Lock()
+        self._state_listeners = []
+        self._gateway = PeerGateway(self._bus, on_peer_state_change=self._notify_state_changed)
         self._peers = {}
         self._peer_lock = asyncio.Lock()
         self._lifecycle = RLock()
@@ -29,6 +31,21 @@ class IpcRuntime:
         self._started = Future()
         self._finished = Future()
         self._record_execution = record_execution
+
+    def add_state_listener(self, callback) -> None:
+        """Register a non-blocking callback fired when IPC readiness or peer state changes."""
+        with self._listeners_lock:
+            if callback not in self._state_listeners:
+                self._state_listeners.append(callback)
+
+    def _notify_state_changed(self, scope: str | None = None) -> None:
+        with self._listeners_lock:
+            listeners = tuple(self._state_listeners)
+        for listener in listeners:
+            try:
+                listener(scope)
+            except Exception:
+                pass
 
     @property
     def is_ready(self):
@@ -41,6 +58,13 @@ class IpcRuntime:
     @property
     def has_owned_resources(self):
         return self._thread is not None and not self.shutdown_complete
+
+    def on_shutdown_complete(self, callback):
+        """Run the callback only after the runtime has released its resources."""
+        def finished(result):
+            if result.exception() is None:
+                callback()
+        self._finished.add_done_callback(finished)
 
     def start(self):
         with self._lifecycle:
@@ -95,6 +119,7 @@ class IpcRuntime:
                     await self._gateway.stop()
             finally:
                 self._loop = None
+                self._notify_state_changed(None)
                 self._bus.put_event(None)
                 await self._bus.stop()
 
@@ -103,6 +128,7 @@ class IpcRuntime:
             if self._thread is None:
                 return
             self._closing = True
+            self._notify_state_changed(None)
             loop = self._loop
             if loop is not None:
                 with suppress(RuntimeError):
@@ -151,6 +177,7 @@ class IpcRuntime:
                 config = current[1]
             await self._gateway.replace_peer(role, config)
             self._peers[role] = identity_key, config, peer_identity
+            self._notify_state_changed(role)
 
     async def ensure_peer(self, role, config, *, identity_key, peer_identity=None):
         await asyncio.wrap_future(self.submit(self._ensure(role, config, identity_key, peer_identity)))
@@ -191,6 +218,7 @@ class IpcRuntime:
                 return False
             await self._gateway.replace_peer(role, None)
             self._peers.pop(role, None)
+            self._notify_state_changed(role)
             return True
 
     async def close_peer(self, role):
@@ -199,8 +227,16 @@ class IpcRuntime:
     def close_peer_sync(self, role):
         self._wait(self._close(role))
 
+    async def cancel_unaccepted_peer_async(self, role):
+        return await asyncio.wrap_future(self.submit(self._close(role, only_unaccepted=True)))
+
     def cancel_unaccepted_peer(self, role):
         return self._wait(self._close(role, only_unaccepted=True))
+
+    async def close_settled_peer_async(self, role, connection):
+        return connection is not None and await asyncio.wrap_future(
+            self.submit(self._close(role, settled_connection=connection))
+        )
 
     def close_settled_peer(self, role, connection):
         return connection is not None and self._wait(self._close(role, settled_connection=connection))

@@ -69,6 +69,7 @@ def main():
         assert pack.idle_frame.shape == (990, 1920, 1)
         assert sum(1 for _ in pack.iter_stimulation_frames()) == 240
         assert sum(1 for _ in pack.iter_cue_frames()) == 40
+        assert sum(1 for _ in pack.iter_result_frames()) == 40
     command10 = catalog.resolve_selection(
         "paradigm", PluginSelection("OmniBCI.command10SSVEP", "default", "0.1.0"),
     )
@@ -104,7 +105,7 @@ def main():
     finally:
         decoder.teardown()
     print(f"Installed wheel verified: {len(contributions)} API v1 contributions, 18 SDK exports, "
-          "author CLI, 281 Classic40 frames, 11 Command10 textures and 10 FBCCA target predictions")
+          "author CLI, 321 Classic40 frames, 11 Command10 textures and 10 FBCCA target predictions")
 
 
 if __name__ == "__main__":

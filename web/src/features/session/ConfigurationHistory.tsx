@@ -1,9 +1,9 @@
 /** History restores create new entries; module changes still use the runtime review. */
 import { useEffect, useState } from "react";
 import { pluginConfigApi as api, type ConfigurationModule, type ModuleActivation,
-  type ModuleHistory, type PluginProfile, type ProfileHistory } from "./api/plugin-config";
-import type { RuntimeConfiguration } from "./hooks/useRuntimeConfiguration";
-import { useI18n } from "./i18n";
+  type ModuleHistory, type PluginProfile, type ProfileHistory } from "../../api/plugin-config";
+import type { RuntimeConfiguration } from "../../hooks/useRuntimeConfiguration";
+import { useI18n } from "../../i18n";
 
 export function ConfigurationHistory({ module, profile, runtime, onProfileRestored }: {
   module: ConfigurationModule; profile: PluginProfile | null; runtime: RuntimeConfiguration;

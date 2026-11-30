@@ -3,13 +3,21 @@
 # @Author   : lincker <haolin.d.wu@gmail.com>
 # @Date     : 2025-04-21 10:16
 import asyncio
+from contextlib import suppress
+from copy import deepcopy
 import inspect
 import logging
 import queue
+import threading
 from typing import Optional
 from omnibci.shared.events import EventType, Event
 
 logger = logging.getLogger(__name__)
+
+
+def _is_mutable_payload(value) -> bool:
+    """Return True for mutable container payloads that need in-process value isolation."""
+    return isinstance(value, (dict, list, set, bytearray))
 
 
 class EventBus:
@@ -31,6 +39,10 @@ class EventBus:
         # can be constructed outside an event loop and so child-process pickle
         # state contains no loop-bound synchronization primitive.
         self._lifecycle_lock: Optional[asyncio.Lock] = None
+        self._wake_lock: Optional[threading.Lock] = None
+        self._wake_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._wake_event: Optional[asyncio.Event] = None
+        self._wake_pending = False
 
     def set_event_queue(self, queue) -> None:
         self._event_queue = queue
@@ -51,6 +63,10 @@ class EventBus:
         state['_event_handlers'] = {}
         state['_process_task'] = None
         state['_lifecycle_lock'] = None
+        state['_wake_lock'] = None
+        state['_wake_loop'] = None
+        state['_wake_event'] = None
+        state['_wake_pending'] = False
         state['_active'] = False
         return state
 
@@ -60,6 +76,25 @@ class EventBus:
             lock = asyncio.Lock()
             self._lifecycle_lock = lock
         return lock
+
+    def _get_wake_lock(self) -> threading.Lock:
+        lock = getattr(self, '_wake_lock', None)
+        if lock is None:
+            lock = threading.Lock()
+            self._wake_lock = lock
+        return lock
+
+    def _is_inprocess_queue(self) -> bool:
+        return type(self._event_queue) is queue.Queue
+
+    def _signal_wake(self) -> None:
+        with self._get_wake_lock():
+            self._wake_pending = True
+            loop = getattr(self, '_wake_loop', None)
+            event = getattr(self, '_wake_event', None)
+        if loop is not None and event is not None:
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(event.set)
 
     #: Blocking wait window (seconds) for queue reads. After stop(), the
     #: consumer loop exits within at most one window, while incoming events
@@ -73,26 +108,49 @@ class EventBus:
         except queue.Empty:
             return None
 
-    async def _process_event(self) -> None:
-        """Consume events from the queue in a background executor thread.
+    async def _next_event(self, loop: asyncio.AbstractEventLoop, wake: asyncio.Event) -> "Event | None":
+        if self._is_inprocess_queue():
+            try:
+                return self._event_queue.get_nowait()
+            except queue.Empty:
+                pass
+            with self._get_wake_lock():
+                if self._wake_pending:
+                    self._wake_pending = False
+                    return None
+                wake.clear()
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=self._GET_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                pass
+            with self._get_wake_lock():
+                self._wake_pending = False
+            return None
+        return await loop.run_in_executor(None, self._get_blocking)
 
-        Running blocking ``get(timeout)`` on the default executor wakes the
-        loop as soon as an event arrives while keeping idle wakeups bounded to
-        ``1 / _GET_TIMEOUT_S`` per second. Each listener is isolated so one
-        handler error does not block the remaining listeners.
+    async def _process_event(self) -> None:
+        """Consume events from the queue and dispatch to registered listeners.
+
+        In-process ``queue.Queue`` instances wake directly via an ``asyncio.Event``
+        without occupying a thread-pool worker; cross-process ``mp.Queue`` instances
+        use blocking ``get(timeout)`` on the executor. Each listener is isolated so
+        one handler error or mutable payload edit does not corrupt the rest.
         """
         logger.info('EventBus: processing started')
         loop = asyncio.get_running_loop()
+        wake = asyncio.Event()
+        with self._get_wake_lock():
+            self._wake_loop = loop
+            self._wake_event = wake
+            self._wake_pending = False
         try:
             while self._active:
                 if self._event_queue is None:
                     await asyncio.sleep(0.01)
                     continue
 
-                event: "Event | None" = await loop.run_in_executor(
-                    None, self._get_blocking
-                )
-                # stop() can run while the executor thread is blocked in get().
+                event: "Event | None" = await self._next_event(loop, wake)
+                # stop() can run while waiting for the next event.
                 # The returned item has already left the queue, but it must not
                 # be dispatched after the bus crossed into the stopped state.
                 if not self._active:
@@ -101,17 +159,24 @@ class EventBus:
                     continue
                 event_type = event.type
                 if event_type in self._event_handlers:
+                    handlers = list(self._event_handlers[event_type])
+                    isolate_handlers = (
+                        len(handlers) > 1
+                        and isinstance(self._event_queue, queue.Queue)
+                        and _is_mutable_payload(event.data)
+                    )
                     # Isolate each handler so one failure never skips the rest.
-                    for handler in list(self._event_handlers[event_type]):
+                    for handler in handlers:
                         # An async handler may yield while another task stops the
                         # bus.  Do not begin any remaining handlers afterwards.
                         if not self._active:
                             break
+                        dispatched = Event(event_type, deepcopy(event.data)) if isolate_handlers else event
                         try:
                             if inspect.iscoroutinefunction(handler):
-                                await handler(event)
+                                await handler(dispatched)
                             else:
-                                handler(event)
+                                handler(dispatched)
                         except Exception as exc:
                             logger.error(
                                 'EventBus: handler %s raised for event %s: %s',
@@ -120,7 +185,16 @@ class EventBus:
                                 exc,
                                 exc_info=True,
                             )
+                if self._active and self._is_inprocess_queue():
+                    # Yield after each in-process event so ready coroutines
+                    # (such as PeerChannel's sender task) can drain outbound
+                    # frames instead of starving under bursty sync handlers.
+                    await asyncio.sleep(0)
         finally:
+            with self._get_wake_lock():
+                self._wake_loop = None
+                self._wake_event = None
+                self._wake_pending = False
             logger.info('EventBus: processing stopped')
 
     def register_event_listener(self, event_type: EventType, handler) -> None:
@@ -173,6 +247,7 @@ class EventBus:
         """
         async with self._get_lifecycle_lock():
             self._active = False
+            self._signal_wake()
             task = self._process_task
             if task is None:
                 return
@@ -202,4 +277,8 @@ class EventBus:
         if self._event_queue is None:
             logger.warning('EventBus.put_event called before queue is set; event dropped: %s', event)
             return
+        if event is not None and isinstance(self._event_queue, queue.Queue) and _is_mutable_payload(event.data):
+            event = Event(event.type, deepcopy(event.data))
         self._event_queue.put_nowait(event)
+        if self._is_inprocess_queue():
+            self._signal_wake()

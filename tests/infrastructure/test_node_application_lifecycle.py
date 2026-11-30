@@ -69,9 +69,11 @@ def make_app(monkeypatch, role, *, external=True, setup_error=False, cleanup_err
     peer.stop = AsyncMock(side_effect=stop_peer)
     peer.wait_until_connected = AsyncMock()
     peer_factory = Mock(return_value=peer)
-    monkeypatch.setattr(module.mp, "Queue", Mock(return_value=queue))
-    monkeypatch.setattr(module, "EventBus", Mock(return_value=bus))
-    monkeypatch.setattr(module, "PeerChannel", peer_factory)
+    from omnibci.infrastructure.ipc import output_node_host
+
+    monkeypatch.setattr(output_node_host, "Queue", Mock(return_value=queue))
+    monkeypatch.setattr(output_node_host, "EventBus", Mock(return_value=bus))
+    monkeypatch.setattr(output_node_host, "PeerChannel", peer_factory)
     monkeypatch.setattr(module, "Stimulator" if role == "stimulation" else "Actuator",
                         Mock(return_value=driver))
     snapshot = {"CONFIG.module_revisions": {'acquisition': "a" * 64, 'processing': "a" * 64, 'stimulation': "a" * 64, 'actuation': "a" * 64}, "CONFIG.engine_revision": "c" * 64, "CONFIG.generation": "run-1"}
@@ -614,3 +616,37 @@ async def test_stimulation_rejects_invalid_payload_before_stopping(event_name, m
         assert events[-1].data.error_code == "INVALID_COMMAND_PAYLOAD"
     finally:
         await app._render_task
+
+
+def test_output_hosts_use_inprocess_queue_and_shared_output_node_host(role):
+    from queue import Queue
+    from omnibci.infrastructure.ipc.output_node_host import OutputNodeHost
+
+    module = import_module(f"omnibci.infrastructure.{role}.application")
+    app = getattr(module, role.capitalize())(settings_snapshot={})
+    try:
+        assert isinstance(app, OutputNodeHost)
+        assert type(app._event_queue) is Queue
+    finally:
+        app._close_event_queue()
+
+
+@pytest.mark.asyncio
+async def test_output_node_host_wakeup_is_event_driven(monkeypatch, role):
+    import time
+    from omnibci.infrastructure.ipc import output_node_host
+
+    monkeypatch.setattr(output_node_host, "_LOOP_WAIT_S", 2.0)
+    module = import_module(f"omnibci.infrastructure.{role}.application")
+    app = getattr(module, role.capitalize())(settings_snapshot={})
+    try:
+        loop = asyncio.get_running_loop()
+        started = time.perf_counter()
+        waiter = asyncio.create_task(app._wait_for_wakeup(timeout_s=2.0))
+        await asyncio.sleep(0.01)
+        assert not waiter.done()
+        loop.call_soon_threadsafe(app._signal_wake)
+        await asyncio.wait_for(waiter, timeout=0.5)
+        assert time.perf_counter() - started < 0.5
+    finally:
+        app._close_event_queue()

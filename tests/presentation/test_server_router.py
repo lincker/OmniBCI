@@ -99,9 +99,8 @@ def test_cookie_writes_require_same_origin_but_native_bearer_requests_do_not():
 
 
 def test_browser_and_desktop_receive_results_and_disconnect_independently():
-    from omnibci.presentation.websockets.results import results_broadcaster
-
     app = create_app(api_token="private-token")
+    broadcaster = app.state.results_broadcaster
     with TestClient(app) as browser:
         login(browser)
         with pytest.raises(WebSocketDisconnect):
@@ -109,9 +108,9 @@ def test_browser_and_desktop_receive_results_and_disconnect_independently():
                 pass
         with browser.websocket_connect(RESULTS, headers=TOKEN) as desktop_socket:
             with browser.websocket_connect(RESULTS, headers=ORIGIN) as browser_socket:
-                browser.portal.call(results_broadcaster._broadcast, '{"event":"Ping"}')
+                browser.portal.call(broadcaster._broadcast, '{"event":"Ping"}')
                 assert desktop_socket.receive_json() == browser_socket.receive_json() == {"event": "Ping"}
-            browser.portal.call(results_broadcaster._broadcast, '{"event":"Ping"}')
+            browser.portal.call(broadcaster._broadcast, '{"event":"Ping"}')
             assert desktop_socket.receive_json() == {"event": "Ping"}
             assert browser.get(INFO, headers=TOKEN).status_code == 200
             assert not app.state.request_gate.prepared

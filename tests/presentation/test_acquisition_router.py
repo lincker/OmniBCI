@@ -402,7 +402,7 @@ def preview_service(acquisition_service):
     state = {"capture_id": "capture", "generation": "generation", "acquisition_revision": "a" * 64, "engine_revision": "engine",
              "source_id": "source", "connection_id": "connection", "status": "finished", "reason": "timeout",
              "selection": PreviewSelection().to_dict(), "observed": 1, "enqueued": 1, "dropped": 0,
-             "oversized": 0, "enqueued_bytes": 128, "limits": limits(),
+             "oversized": 0, "enqueued_bytes": 128, "last_enqueued_sequence": 1, "limits": limits(),
              "stream_chunk_count": 3, "stream_sample_count": 384, "last_sequence": 2,
              "available": True, "cache_errors": 0, "received": 0, "retained_bytes": 0, "chunks": []}
     for method in ("start_preview", "get_preview"):
@@ -456,6 +456,7 @@ def test_capture_timeout_is_data_not_http_timeout(api_client, preview_service):
     assert response.status_code == 200
     data = response.json()["data"]
     assert data["reason"] == "timeout" and data["received"] == 0 and data["enqueued"] == 1
+    assert data["last_enqueued_sequence"] == 1
     preview_service.get_preview.assert_called_once_with(generation="generation", capture_id=None)
 
 

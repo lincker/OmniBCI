@@ -61,7 +61,7 @@ def test_cli_starts_fresh_real_hosts_and_cleans_up_only_after_shutdown(tmp_path,
             available.bind(("127.0.0.1", 0))
             port = available.getsockname()[1]
         log = tmp_path / f"host-{iteration}.log"
-        with log.open("w") as stream:
+        with log.open("w", encoding="utf-8") as stream:
             process = subprocess.Popen([
                 sys.executable, "-B", "-m", "omnibci.plugin_cli", "develop", str(project),
                 "--configuration", str(configuration), "--contribution", target, "--port", str(port),
@@ -71,7 +71,7 @@ def test_cli_starts_fresh_real_hosts_and_cleans_up_only_after_shutdown(tmp_path,
             try:
                 deadline = time.monotonic() + 60
                 while True:
-                    assert process.poll() is None, log.read_text()
+                    assert process.poll() is None, log.read_text(encoding="utf-8")
                     ready = list((project / ".omnibci-dev").glob("run-*/ready.json"))
                     if ready:
                         run = ready[0].parent
@@ -84,21 +84,25 @@ def test_cli_starts_fresh_real_hosts_and_cleans_up_only_after_shutdown(tmp_path,
                             break
                         except OSError:
                             pass
-                    assert time.monotonic() < deadline, log.read_text()
+                    assert time.monotonic() < deadline, log.read_text(encoding="utf-8")
                     time.sleep(.1)
-                identities.append(json.loads(ready[0].read_text())["pid"])
+                identities.append(json.loads(ready[0].read_text(encoding="utf-8"))["pid"])
                 assert status["running"]
                 assert actuation_status["active"] if target == "effector" else status["processor_alive"]
-                records = [json.loads(path.read_text()) for path in (run / "configuration/execution-history").glob("*.json")]
-                assert records, log.read_text()
+                records = [json.loads(path.read_text(encoding="utf-8")) for path in (run / "configuration/execution-history").glob("*.json")]
+                assert records, log.read_text(encoding="utf-8")
                 assert '"origin": "development"' in json.dumps(records)
                 expected = "first" if iteration == 0 else "second"
                 snapshot = run / "plugins/packages/test.device/1.0.0/value.txt"
-                assert snapshot.read_text() == expected
-                (project / "value.txt").write_text("second")
-                assert snapshot.read_text() == expected
-                process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
-                assert process.wait(timeout=45) == 0, log.read_text()
+                assert snapshot.read_text(encoding="utf-8") == expected
+                (project / "value.txt").write_text("second", encoding="utf-8")
+                assert snapshot.read_text(encoding="utf-8") == expected
+                if iteration == 1 and os.name != "nt":
+                    # Mirror console Ctrl+C / Windows CTRL_BREAK_EVENT broadcast across the host group.
+                    os.killpg(identities[-1], signal.SIGINT)
+                else:
+                    process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+                assert process.wait(timeout=45) == 0, log.read_text(encoding="utf-8")
                 assert not run.exists()
                 assert not (project / ".omnibci-dev/state").exists()
             finally:

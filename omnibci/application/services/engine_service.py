@@ -8,6 +8,7 @@ command / query objects.  The API layer never touches NeuroEngine directly.
 import asyncio
 import inspect
 import logging
+from concurrent.futures import Future
 from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from threading import RLock, Thread
@@ -15,11 +16,20 @@ from typing import Callable, Optional
 from uuid import uuid4
 
 from omnibci.application.runtime_admission import RuntimeAdmission
-from omnibci.application.configuration.definitions import merge_module_settings
+from omnibci.application.configuration.definitions import (
+    RuntimeSnapshot,
+    merge_module_settings,
+    snapshot_engine_revision,
+    snapshot_generation,
+    snapshot_is_auto_spawn,
+    snapshot_module_revision,
+    snapshot_module_revisions,
+)
 from omnibci.application.configuration.errors import ProfileRevisionConflict
 from omnibci.application.command_contracts import command_contract, command_event
 from omnibci.application.commands.acquisition_commands import StartStreamCommand
 from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
+from omnibci.application.services.command_result_service import call_service_async
 
 from omnibci.shared.events import Event, EventType
 from omnibci.application.ports.engine_port import (
@@ -79,6 +89,7 @@ class NeuroEngineService(EnginePort):
         self._engine: Optional[EngineHandle] = None
         self._initialized = False
         self._engine_thread: Optional[Thread] = None
+        self._thread_exit: Future[None] | None = None
         self._running = False
         # Runtime command admission is intentionally separate from ownership.
         # A timed-out stop keeps _running=True so a second graph cannot start,
@@ -98,6 +109,30 @@ class NeuroEngineService(EnginePort):
         self._lifecycle_lock = asyncio.Lock()
         self._configuration_lock = RLock()
         self._transitioning = False
+        self._state_listeners: list[Callable[[str | None], None]] = []
+
+    def add_state_listener(self, callback: Callable[[str | None], None]) -> None:
+        """Register a non-blocking callback invoked on engine or worker lifecycle changes."""
+        with self._configuration_lock:
+            if callback not in self._state_listeners:
+                self._state_listeners.append(callback)
+
+    def _notify_state_changed(self, scope: str | None = None) -> None:
+        with self._configuration_lock:
+            listeners = tuple(self._state_listeners)
+        for listener in listeners:
+            try:
+                listener(scope)
+            except Exception:
+                logger.exception("Engine state listener failed")
+
+    def _on_unexpected_module_exit(self, module: str) -> None:
+        self._notify_command_waiters(module)
+        if module == "acquisition" and self._acquisition is not None:
+            self._acquisition.reset()
+        if module == "processing" and self._signal_setup is not None:
+            self._signal_setup.reset()
+        self._notify_state_changed(module)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -123,6 +158,16 @@ class NeuroEngineService(EnginePort):
     async def shutdown(self) -> None:
         """Stop everything cleanly."""
         await self.handle_stop_engine(StopEngineCommand())
+
+    def after_thread_exit(self, callback: Callable[[], None]) -> bool:
+        """Run the callback once the current graph thread finishes. Return whether it was deferred."""
+        exited = self._thread_exit
+        thread = self._engine_thread
+        if thread is not None and thread.is_alive() and exited is not None and not exited.done():
+            exited.add_done_callback(lambda _: callback())
+            return True
+        callback()
+        return False
 
     # ------------------------------------------------------------------
     # Command handlers
@@ -161,6 +206,9 @@ class NeuroEngineService(EnginePort):
             snapshot = deepcopy(snapshot)
             snapshot["CONFIG.generation"] = str(uuid4())
             self._engine = self._engine_factory(deepcopy(snapshot))
+            set_exit = getattr(self._engine, "set_module_exit_listener", None)
+            if callable(set_exit):
+                set_exit(self._on_unexpected_module_exit)
             self._graph_snapshot = snapshot
             for event_type, handler in self._subscriptions:
                 self._engine.subscribe(event_type, handler)
@@ -174,7 +222,9 @@ class NeuroEngineService(EnginePort):
         # thread.  Starting the OS thread is not readiness: wait for the engine's
         # explicit barrier so parent-loop IPC/listener bind failures reach this
         # caller. Output modules acknowledge their own readiness when used.
-        self._engine_thread = Thread(target=self._run_engine, daemon=True, name="neuro-engine")
+        exited = Future()
+        self._engine_thread = Thread(target=self._run_engine, args=(exited,), daemon=True, name="neuro-engine")
+        self._thread_exit = exited
         self._engine_thread.start()
         try:
             await asyncio.to_thread(
@@ -204,17 +254,22 @@ class NeuroEngineService(EnginePort):
         with self._configuration_lock:
             self._applied_snapshot = deepcopy(self._graph_snapshot)
             self._accepting_commands = True
+        self._notify_state_changed(None)
         logger.info("NeuroEngine started")
+
+    def bind_output_peers(self, *, stimulation=None, actuation=None) -> None:
+        """Bind independent output peer owners without mutating private attributes."""
+        self._stimulation = stimulation
+        self._actuation = actuation
 
     def configure_modules(self, acquisition, commands, signal_setup, snapshot_provider,
                           *, stimulation=None, actuation=None):
         """Wire module-specific preparation after the application services exist."""
         self._acquisition = acquisition
         self._commands = commands
-        self._actuation = actuation
         self._signal_setup = signal_setup
         self._module_snapshot_provider = snapshot_provider
-        self._stimulation = stimulation
+        self.bind_output_peers(stimulation=stimulation, actuation=actuation)
 
     def is_module_running(self, module: str) -> bool:
         if module == "stimulation":
@@ -233,19 +288,24 @@ class NeuroEngineService(EnginePort):
             return self.is_module_running(owner)
         return self.is_engine_ready
 
-    def selected_module_snapshot(self, module):
+    def _notify_command_waiters(self, scope: str | None = None) -> None:
+        notify = getattr(self._commands, "notify_state_changed", None)
+        if callable(notify):
+            notify(scope)
+
+    def selected_module_snapshot(self, module) -> RuntimeSnapshot:
         snapshot = self.applied_snapshot or {}
         if self._module_snapshot_provider is not None:
             selected = self._module_snapshot_provider(module)
-            if selected["CONFIG.engine_revision"] != snapshot.get("CONFIG.engine_revision"):
+            if snapshot_engine_revision(selected) != snapshot_engine_revision(snapshot):
                 raise RuntimeError("Apply the current Engine settings before starting a module")
             snapshot = merge_module_settings(snapshot, selected, (module,))
         return self.prepare_plugins(snapshot, (module,))
 
-    def prepare_plugins(self, snapshot: dict, modules) -> dict:
+    def prepare_plugins(self, snapshot: RuntimeSnapshot, modules) -> RuntimeSnapshot:
         """Prepare only modules executed locally; external nodes resolve their own files."""
         local = tuple(module for module in modules if module not in ('stimulation', 'actuation')
-                      or snapshot.get(f'{module.upper()}.auto_spawn', True))
+                      or snapshot_is_auto_spawn(snapshot, module))
         snapshot = deepcopy(snapshot)
         if self._plugin_preparer is None:
             if any(binding.get('slot', '').split('.', 1)[0] in local
@@ -264,14 +324,20 @@ class NeuroEngineService(EnginePort):
                 raise RuntimeError("Start the engine and connect the source before reading")
             snapshot = self.applied_snapshot or {}
             source = self._acquisition.handle_get_status(GetAcquisitionStatusQuery())
-            if (snapshot.get("CONFIG.generation") != generation
-                    or snapshot.get("CONFIG.module_revisions", {}).get("acquisition") != expected_revision
+            if (snapshot_generation(snapshot) != generation
+                    or snapshot_module_revision(snapshot, "acquisition") != expected_revision
                     or not source.connected or source.connection_id != connection_id):
                 raise ProfileRevisionConflict("Source connection changed; refresh before reading")
-            await asyncio.to_thread(self._acquisition.handle_start_stream, StartStreamCommand(),
-                                    prepare_processing=False)
-        await self._owned_lifecycle("read", "acquisition", start,
-                                    after_transition=lambda: asyncio.to_thread(self._acquisition.prepare_processing))
+            await call_service_async(
+                self._acquisition, "handle_start_stream_async", "handle_start_stream",
+                StartStreamCommand(), prepare_processing=False,
+            )
+        await self._owned_lifecycle(
+            "read", "acquisition", start,
+            after_transition=lambda: call_service_async(
+                self._acquisition, "prepare_processing_async", "prepare_processing",
+            ),
+        )
 
     async def _owned_lifecycle(self, operation, scope, action, *, after_transition=None):
         key = operation, scope
@@ -324,9 +390,11 @@ class NeuroEngineService(EnginePort):
             boundary_error = None
             try:
                 if module == "processing" and self._signal_setup is not None:
-                    await asyncio.to_thread(self._signal_setup.detach)
+                    await call_service_async(self._signal_setup, "detach_async", "detach")
                 if module == "acquisition" and self._acquisition is not None and self.is_module_running(module):
-                    await asyncio.to_thread(self._acquisition.handle_stop_and_drain)
+                    await call_service_async(
+                        self._acquisition, "handle_stop_and_drain_async", "handle_stop_and_drain",
+                    )
             except Exception as exc:
                 boundary_error = exc
                 self._admission.quarantine(str(exc), "processing")
@@ -361,15 +429,18 @@ class NeuroEngineService(EnginePort):
         await self._engine.start_module(module, deepcopy(snapshot))
         if module == "processing" and self._signal_setup is not None:
             self._signal_setup.reset()
+        self._notify_state_changed(module)
 
     async def stop_module_for_configuration(self, module):
         if not self._admission.is_transition_owner or not self._admission.owns(module):
             raise RuntimeError("A runtime transition must own module shutdown")
         await self._engine.stop_module(module)
+        self._notify_command_waiters(module)
         if module == "acquisition" and self._acquisition is not None:
             self._acquisition.reset()
         if module == "processing" and self._signal_setup is not None:
             self._signal_setup.reset()
+        self._notify_state_changed(module)
 
     async def handle_stop_engine(self, cmd: StopEngineCommand) -> None:
         async def stop():
@@ -402,10 +473,13 @@ class NeuroEngineService(EnginePort):
         if self._acquisition is not None and self.is_module_running("acquisition"):
             try:
                 if self._acquisition.is_streaming:
-                    await asyncio.to_thread(self._acquisition.handle_stop_and_drain)
+                    await call_service_async(
+                        self._acquisition, "handle_stop_and_drain_async", "handle_stop_and_drain",
+                    )
             except Exception:
                 logger.exception("Acquisition failed to drain before foundation shutdown")
         self._accepting_commands = False
+        self._notify_command_waiters(None)
         self._engine.request_stop()
         if self._engine_thread:
             await asyncio.to_thread(
@@ -441,6 +515,7 @@ class NeuroEngineService(EnginePort):
             self._acquisition.reset()
         if self._signal_setup is not None:
             self._signal_setup.reset()
+        self._notify_state_changed(None)
         logger.info("NeuroEngine stopped")
 
     # ------------------------------------------------------------------
@@ -521,6 +596,7 @@ class NeuroEngineService(EnginePort):
             snapshot["CONFIG.generation"] = self.generation
             self._applied_snapshot = snapshot
             self._graph_snapshot = deepcopy(snapshot)
+        self._notify_state_changed(None)
 
     @property
     def is_initialized(self) -> bool:
@@ -573,16 +649,13 @@ class NeuroEngineService(EnginePort):
         with self._configuration_lock:
             if self._applied_snapshot is None:
                 return None
-            return {**self._applied_snapshot.get("CONFIG.module_revisions", {}),
-                    "engine": self._applied_snapshot.get("CONFIG.engine_revision")}
+            return {**snapshot_module_revisions(self._applied_snapshot),
+                    "engine": snapshot_engine_revision(self._applied_snapshot)}
 
     @property
     def generation(self) -> str | None:
         with self._configuration_lock:
-            return (
-                self._applied_snapshot.get("CONFIG.generation")
-                if self._applied_snapshot is not None else None
-            )
+            return snapshot_generation(self._applied_snapshot)
 
     def is_peer_connected(self, peer_name: str) -> bool:
         owner = {"stimulation": self._stimulation, "actuation": self._actuation}.get(peer_name)
@@ -607,7 +680,7 @@ class NeuroEngineService(EnginePort):
     # Internal
     # ------------------------------------------------------------------
 
-    def _run_engine(self):
+    def _run_engine(self, exited: Future[None]):
         try:
             self._engine.run()
         except BaseException as exc:
@@ -618,3 +691,6 @@ class NeuroEngineService(EnginePort):
             logger.exception("NeuroEngine execution failed")
         finally:
             self._accepting_commands = False
+            self._notify_command_waiters(None)
+            self._notify_state_changed(None)
+            exited.set_result(None)

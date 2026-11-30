@@ -118,7 +118,7 @@ async def test_real_capture_round_trip_preserves_selected_values_and_main_stream
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_automatic_rolling_preview_retains_latest_chunks_without_changing_main_stream():
+async def test_automatic_rolling_preview_retains_latest_chunks_without_changing_main_stream(monkeypatch):
     commands, diagnostics, main = Queue(), PreviewChannel(), Queue()
     cache = PreviewCache(diagnostics, generation="g")
     routes = {EventType.GetAcquisitionPreview: AcquisitionCommand.get_preview}
@@ -153,6 +153,7 @@ async def test_automatic_rolling_preview_retains_latest_chunks_without_changing_
         assert capture_id
         assert initial["continuous"] is True and initial["status"] == "capturing"
         assert initial["observed"] == 0
+        assert initial["last_enqueued_sequence"] is None
         params = {"generation": "g", "capture_id": capture_id}
 
         frames = [np.array([
@@ -186,21 +187,36 @@ async def test_automatic_rolling_preview_retains_latest_chunks_without_changing_
         assert latest["sample_count"] == 4 and latest["trigger_row_index"] == 2
         assert latest["dtype"] == "int64"
 
-        await runtime._on_stop_stream()
-        stopped = await asyncio.to_thread(client.get, "/api/v1/acquisition/preview", params=params)
-        assert stopped.status_code == 200, stopped.text
-        assert stopped.json()["data"]["status"] == "finished"
-        assert stopped.json()["data"]["reason"] == "source_stopped"
-        retained = await asyncio.to_thread(client.get, "/api/v1/acquisition/preview/chunks/39", params=params)
+        # Hold one delivered frame just before cache insertion while the independent worker reports its stop.
+        delayed = asyncio.get_running_loop().create_future()
+        with monkeypatch.context() as delivery:
+            delivery.setattr(cache, "accept", delayed.set_result)
+            await source.input.put(frames[-1].copy())
+            payload = await asyncio.wait_for(delayed, 2)
+            await runtime._on_stop_stream()
+            stopped = await asyncio.to_thread(client.get, "/api/v1/acquisition/preview", params=params)
+            assert stopped.status_code == 200, stopped.text
+            final = stopped.json()["data"]
+            assert final["status"] == "finished" and final["reason"] == "source_stopped"
+            assert (final["enqueued"], final["received"], final["last_enqueued_sequence"]) == (41, 32, 40)
+            assert final["chunks"][-1]["sequence_id"] == 39
+        cache.accept(payload)
+        previous = await asyncio.to_thread(client.get, "/api/v1/acquisition/preview/chunks/39", params=params)
+        assert previous.status_code == 200 and previous.json()["data"] == latest
+        retained = await asyncio.to_thread(client.get, "/api/v1/acquisition/preview/chunks/40", params=params)
         assert retained.status_code == 200, retained.text
-        assert retained.json()["data"] == latest
+        assert retained.json()["data"]["sequence_id"] == 40
+        assert retained.json()["data"]["values"] == latest["values"]
 
-        assert main.qsize() == 40
+        assert main.qsize() == 41
         for sequence, original in enumerate(expected):
             delivered = main.get_nowait()
             assert delivered.sequence_id == sequence
             np.testing.assert_array_equal(delivered.raw_data, original)
             np.testing.assert_array_equal(frames[sequence], original)
+        last = main.get_nowait()
+        assert last.sequence_id == 40
+        np.testing.assert_array_equal(last.raw_data, expected[-1])
         assert main.empty()
 
         await runtime._on_start_stream()
@@ -210,6 +226,7 @@ async def test_automatic_rolling_preview_retains_latest_chunks_without_changing_
         assert next_capture["capture_id"] != capture_id
         assert next_capture["continuous"] is True and next_capture["status"] == "capturing"
         assert next_capture["observed"] == next_capture["received"] == 0
+        assert next_capture["last_enqueued_sequence"] is None
     finally:
         runtime.should_exit = True
         await loop_task

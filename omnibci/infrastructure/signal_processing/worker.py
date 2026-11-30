@@ -12,7 +12,7 @@ from typing import Optional
 
 from omnibci.infrastructure.plugin_management.execution_history import PluginExecutionHistory
 from omnibci.infrastructure.signal_processing.signal_processor import SignalProcessor
-from omnibci.infrastructure.process_lifecycle import StartupReporter
+from omnibci.infrastructure.process_lifecycle import StartupReporter, ignore_console_interrupts, managed_worker_lifetime
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +29,7 @@ class SignalProcessingWorker(mp.Process):
                  *, settings_snapshot: dict,
                  startup_reporter: StartupReporter | None = None,
                  runtime_counters=None,
-                 execution_history_root: Path | None = None) -> None:
+                 execution_history_root: Path | None = None, controller_roots: tuple[Path, ...] = ()) -> None:
         super().__init__()
         self.data_manager = data_manager
         self.event_bus = event_bus
@@ -40,19 +40,24 @@ class SignalProcessingWorker(mp.Process):
         self.signal_processor: Optional[SignalProcessor] = None
         self.startup_reporter = startup_reporter
         self.runtime_counters = runtime_counters
+        self._controller_roots = controller_roots
+        self._stop_event = None
         self.execution_history_root = execution_history_root.resolve() if execution_history_root is not None else None
 
     def run(self) -> None:
-        try:
-            self._startup_stage = "processor"
-            self._run_processor()
-        except BaseException as exc:
-            if self.startup_reporter is not None:
-                self.startup_reporter.failed(self._startup_stage, exc)
-            raise
-        finally:
-            if self.startup_reporter is not None:
-                self.startup_reporter.close()
+        with ignore_console_interrupts():
+            try:
+                self._startup_stage = "processor"
+                with managed_worker_lifetime("processing", self._controller_roots) as stopped:
+                    self._stop_event = stopped
+                    self._run_processor()
+            except BaseException as exc:
+                if self.startup_reporter is not None:
+                    self.startup_reporter.failed(self._startup_stage, exc)
+                raise
+            finally:
+                if self.startup_reporter is not None:
+                    self.startup_reporter.close()
 
     def _run_processor(self) -> None:
         record_execution = (PluginExecutionHistory(self.execution_history_root).record
@@ -72,6 +77,7 @@ class SignalProcessingWorker(mp.Process):
             settings_snapshot=self.settings_snapshot,
             runtime_counters=self.runtime_counters,
             record_execution=record_execution,
+            stop_event=self._stop_event,
         )
         if self.startup_reporter is not None:
             self.startup_reporter.ready()

@@ -26,7 +26,58 @@ def test_actuation_status_mirrors_stimulation_status_contract(
         "engine_linked": True,
         "connected": True,
         "effector": "omnibci.logger/default@0.1.0",
+        "last_fault": None,
+        "last_state": None,
     }
+
+
+def test_actuation_status_exposes_session_scoped_fault_and_device_state(
+    api_client, engine_service, actuation_service, actuation_host
+):
+    from omnibci.shared.events import Event, EventType
+
+    engine_service._running = True
+    engine_service._accepting_commands = True
+    engine_service._engine_thread = MagicMock(is_alive=lambda: True)
+    actuation_host.is_peer_connected.return_value = True
+    actuation_host.is_current_peer_channel.side_effect = lambda role, cid: role == "actuation" and cid == "ch-1"
+    actuation_service._start({"CONFIG.module_revisions": {"actuation": "a" * 64}})
+    session = actuation_service.applied_snapshot["CONFIG.generation"]
+
+    actuation_service.on_actuation_state(Event(EventType.ActuationState, {
+        "peer": "actuation",
+        "channel_id": "ch-1",
+        "position": 42,
+        "armed": True,
+    }))
+    actuation_service.on_actuation_fault(Event(EventType.ActuationFault, {
+        "peer": "actuation",
+        "channel_id": "ch-1",
+        "code": "COMMAND_FAILED",
+        "source": "actuation_subsystem",
+        "command_id": "cmd-1",
+        "target_id": 2,
+        "message": "overload",
+    }))
+
+    response = api_client.get("/api/v1/actuation/status")
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["active"] is False
+    assert data["last_state"] == {"position": 42, "armed": True}
+    assert data["last_fault"]["code"] == "COMMAND_FAILED"
+    assert data["last_fault"]["command_id"] == "cmd-1"
+    assert data["last_fault"]["target_id"] == 2
+    assert data["last_fault"]["message"] == "overload"
+    assert data["last_fault"]["quarantined"] is True
+    assert data["last_fault"]["session"] == session
+    assert data["last_fault"]["received_at"]
+
+    # Stopping the managed session clears session-scoped telemetry.
+    assert api_client.post("/api/v1/actuation/stop").status_code == 200
+    cleared = api_client.get("/api/v1/actuation/status").json()["data"]
+    assert cleared["last_fault"] is None
+    assert cleared["last_state"] is None
 
 
 def test_actuation_start_uses_single_server_operation(api_client):

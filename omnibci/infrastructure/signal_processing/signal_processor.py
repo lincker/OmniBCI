@@ -70,11 +70,13 @@ class SignalProcessor:
         settings_snapshot: dict | None = None,
         runtime_counters=None,
         record_execution=None,
+        stop_event=None,
     ) -> None:
         self.data_manager = data_manager
         self.event_bus = event_bus
         self.command_queue = command_queue
         self._record_execution = record_execution
+        self._stop_event = stop_event
 
         # EpochDetector: reads epoch start/end markers from each chunk. Owned
         # here (the orchestration/state-machine level), not by EpochProcessor —
@@ -368,7 +370,7 @@ class SignalProcessor:
 
     async def serve(self) -> None:
         try:
-            while not self._should_stop:
+            while not self._should_stop and not (self._stop_event and self._stop_event.is_set()):
                 try:
                     command = self.command_queue.get_nowait()
                 except Empty:

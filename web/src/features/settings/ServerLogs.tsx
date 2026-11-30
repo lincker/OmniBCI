@@ -1,8 +1,8 @@
 import type { ReactNode } from "react";
-import { api } from "./api/client";
-import { usePoll } from "./hooks/usePoll";
-import { useI18n } from "./i18n";
-import { WorkbenchIcon as Icon } from "./WorkbenchIcon";
+import { api } from "../../api/client";
+import { usePoll } from "../../hooks/usePoll";
+import { useI18n } from "../../i18n";
+import { WorkbenchIcon as Icon } from "../../shared/ui/WorkbenchIcon";
 
 export function ServerLogs({ navigation }: { navigation: ReactNode }) {
   const { t } = useI18n();

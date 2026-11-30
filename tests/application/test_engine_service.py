@@ -67,7 +67,7 @@ class TestNeuroEngineServicePortState:
 
     @pytest.mark.parametrize("alive", [None, False, True])
     def test_actuation_process_liveness_is_independent_of_engine_readiness(self, engine_service, alive, actuation_service):
-        engine_service._actuation = actuation_service
+        engine_service.bind_output_peers(actuation=actuation_service)
         actuation_service._process_manager = None if alive is None else MagicMock(is_alive=alive)
         assert engine_service.actuation_process_alive is (alive is True)
         assert not engine_service.is_engine_ready
@@ -180,12 +180,16 @@ class TestNeuroEngineServicePortState:
 
     @pytest.mark.parametrize("running", [False, True])
     def test_execution_failure_quarantines_only_a_running_graph(self, engine_service, mock_engine, running):
+        from concurrent.futures import Future
+
         engine_service._running = running
         engine_service._accepting_commands = running
         mock_engine.run.side_effect = RuntimeError("worker exited")
 
-        engine_service._run_engine()
+        exited = Future()
+        engine_service._run_engine(exited)
 
+        assert exited.done()
         assert not engine_service._accepting_commands
         assert engine_service.admission.recovery_required is running
 

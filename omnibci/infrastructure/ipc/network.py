@@ -158,6 +158,8 @@ class NetworkServer:
         self._client_tasks: set[asyncio.Task] = set()
         self._inbound_handler = None
         self._liveness_handler = None
+        self._connection_handler = None
+        self._notified_connected = False
         self._lifecycle_lock = asyncio.Lock()
         self._send_lock = asyncio.Lock()
         self._stopping = False
@@ -167,6 +169,20 @@ class NetworkServer:
 
     def set_liveness_handler(self, handler) -> None:
         self._liveness_handler = handler
+
+    def set_connection_handler(self, handler) -> None:
+        self._connection_handler = handler
+
+    def _notify_connection_changed(self) -> None:
+        connected = self.is_connected
+        if connected == self._notified_connected:
+            return
+        self._notified_connected = connected
+        if self._connection_handler is not None:
+            try:
+                self._connection_handler(connected)
+            except Exception:
+                logger.exception("NetworkServer connection handler failed")
 
     def _dispatch_inbound(self, event) -> bool:
         """Only an explicitly accepted Event proves application liveness."""
@@ -289,6 +305,7 @@ class NetworkServer:
             self._clients.add(writer)
             if self.identity is not None and self.max_clients == 1:
                 self._last_connection_token = self.connection_token
+            self._notify_connection_changed()
             logger.info("Peer client connected: %s (%d total)", addr, len(self._clients))
             while True:
                 event = await read_event_frame(
@@ -327,6 +344,7 @@ class NetworkServer:
         """Close a writer while retaining ownership until close is confirmed."""
         self._clients.discard(writer)
         self._pending_clients.discard(writer)
+        self._notify_connection_changed()
         self._closing_writers.add(writer)
         closed = await _close_stream_writer(writer, self.write_timeout)
         if closed:
@@ -384,6 +402,7 @@ class NetworkServer:
                 return_exceptions=True,
             )
             self._clients.clear()
+            self._notify_connection_changed()
             self._client_tasks = {
                 task for task in self._client_tasks if not task.done()
             }
@@ -459,6 +478,8 @@ class NetworkServer:
             dead = [writer for writer, ok in results if not ok]
             for writer in dead:
                 self._clients.discard(writer)
+            if dead:
+                self._notify_connection_changed()
             await asyncio.gather(
                 *(
                     self._close_owned_writer(writer)

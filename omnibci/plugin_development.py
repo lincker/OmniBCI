@@ -106,7 +106,10 @@ def _wait_host(process):
     stopping = False
     while True:
         try:
-            return process.wait()
+            # Bounded waits let CPython on Windows evaluate pending SIGBREAK signals.
+            return process.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            continue
         except KeyboardInterrupt:
             if not stopping:
                 stopping = True
@@ -133,8 +136,8 @@ def develop_project(project: Path, configuration: Path, contribution: str, *, co
                           "selection": record["selection"], "url": f"http://127.0.0.1:{port}"}), flush=True)
         launch_attempted = True
         process = subprocess.Popen(
-            [sys.executable, "-I", "-B", "-m", "omnibci.plugin_development", str(run), str(port)],
-            cwd=run, env=_child_environment(run), start_new_session=os.name != "nt",
+            [sys.executable, "-I", "-B", "-X", "utf8", "-m", "omnibci.plugin_development", str(run), str(port)],
+            cwd=workspace, env=_child_environment(run), start_new_session=os.name != "nt",
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
         )
         result = _wait_host(process)

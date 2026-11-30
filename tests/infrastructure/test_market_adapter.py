@@ -19,8 +19,8 @@ from omnibci.application.services.engine_service import NeuroEngineService
 from omnibci.application.configuration.service import ConfigurationService
 from omnibci.application.services.runtime_configuration_service import RuntimeConfigurationService
 from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter
-from omnibci.infrastructure.plugin_management.market import MarketRepositoryAdapter, configured_market_service
-from omnibci.infrastructure.plugin_management.market import StaticMarketRepository
+from omnibci.bootstrap import configured_market_service
+from omnibci.infrastructure.plugin_management.market import MarketRepositoryAdapter, StaticMarketRepository
 from omnibci.infrastructure.plugin_management.store import ManagedPluginPackageStore
 from omnibci.infrastructure.repositories.configuration_repository import TomlConfigurationRepository
 from tests.infrastructure.test_market_repository import _NOW, _URL, _DOWNLOAD, _Opener, _index, _signed

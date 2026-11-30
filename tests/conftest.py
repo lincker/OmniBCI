@@ -56,6 +56,9 @@ class ImmediateCommandExecutor:
                  if event_type.name == "StopAndDrain" else None,
         )
 
+    async def request_async(self, event_type, payload=None, *, timeout_s=None):
+        return self.request(event_type, payload, timeout_s=timeout_s)
+
 # ---------------------------------------------------------------------------
 # Mock NeuroEngine so importing application services never triggers hardware
 # ---------------------------------------------------------------------------
@@ -118,8 +121,13 @@ def _peer_host():
     host = MagicMock(spec=PeerHostPort)
     host.is_peer_connected.return_value = False
     host.is_peer_ready.return_value = True
-    host.node_operation_id.side_effect = lambda role: host.ensure_peer_ready_sync.call_args.args[1]["CONFIG.operation_id"]
+    def _node_operation_id(role):
+        call = host.ensure_peer_ready.call_args or host.ensure_peer_ready_sync.call_args
+        return call.args[1]["CONFIG.operation_id"]
+    host.node_operation_id.side_effect = _node_operation_id
     host.cancel_unaccepted_peer.return_value = True
+    host.cancel_unaccepted_peer_async.side_effect = lambda role: host.cancel_unaccepted_peer(role)
+    host.close_settled_peer_async.side_effect = lambda role, connection: host.close_settled_peer(role, connection)
     host.is_current_peer_channel.side_effect = lambda role, channel: channel == "current"
     host.peer_connection_token.side_effect = lambda role: "socket" if host.is_peer_connected(role) else None
     return host
@@ -192,10 +200,21 @@ def api_client(engine_service, acquisition_service, stimulation_service, actuati
 
         # Inject mock services before first request
         with TestClient(app, raise_server_exceptions=True) as client:
-            engine_service._stimulation = stimulation_service
-            engine_service._actuation = actuation_service
+            engine_service.bind_output_peers(stimulation=stimulation_service, actuation=actuation_service)
             app.state.engine_service = engine_service
             app.state.acquisition_service = acquisition_service
             app.state.stimulation_service = stimulation_service
             app.state.actuation_service = actuation_service
+            from omnibci.application.services.runtime_state_projection import RuntimeStateProjection
+            projection = RuntimeStateProjection(
+                instance_id=app.state.instance_id,
+                engine=engine_service,
+                acquisition=acquisition_service,
+                stimulation=stimulation_service,
+                actuation=actuation_service,
+                runtime_configuration=getattr(getattr(app.state, "container", None), "runtime_configuration", None),
+                signal_setup=getattr(getattr(app.state, "container", None), "signal_setup_service", None),
+            )
+            projection.bind_sources(admission=engine_service.admission)
+            app.state.runtime_state_projection = projection
             yield client

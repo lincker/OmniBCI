@@ -5,7 +5,7 @@ from tests.execution_helpers import output_bindings
 
 import pytest
 
-from omnibci.infrastructure.neuroengine.gateway.peer_gateway import PeerGateway
+from omnibci.infrastructure.ipc.peer_gateway import PeerGateway
 from omnibci.infrastructure.ipc.routing import PeerConfig, RouteSpec
 from omnibci.shared.events import EventType
 from tests.neuroengine.test_neuro_engine import _make_engine

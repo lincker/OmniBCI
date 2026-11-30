@@ -87,9 +87,18 @@ def test_source_symlinks_are_not_followed(tools, project, tmp_path, name):
     assert not (tmp_path / "release.zip").exists()
 
 
-@pytest.mark.parametrize("name", ["CON.txt", "bad\\name.py", ".omnibci-install.json", "omnibci.py"])
+@pytest.mark.parametrize("name", [
+    pytest.param("CON.txt", marks=pytest.mark.skipif(
+        os.name == "nt", reason="Windows reserves DOS device names at the filesystem layer",
+    )),
+    pytest.param("bad\\name.py", marks=pytest.mark.skipif(
+        os.name == "nt", reason="Windows treats backslash as a path separator",
+    )),
+    ".omnibci-install.json",
+    "omnibci.py",
+])
 def test_shared_installer_rejects_nonportable_and_host_owned_paths(tools, project, tmp_path, name):
-    (project / name).write_text("invalid archive member")
+    (project / name).write_text("invalid archive member", encoding="utf-8")
     with pytest.raises(PackageInstallError):
         tools.package_project(project, tmp_path / "release.zip")
 

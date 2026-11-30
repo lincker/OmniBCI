@@ -1,7 +1,7 @@
 /** Render the documented plugin schema subset; the server remains authoritative. */
 import { useId, useState } from "react";
-import { usePlatformHost } from "./platform";
-import { useI18n, translate, type Translate } from "./i18n";
+import { usePlatformHost } from "../../platform";
+import { useI18n, translate, type Translate } from "../../i18n";
 import {
   initialSchemaValue,
   isRecordObject as object,
@@ -10,7 +10,7 @@ import {
   schemaErrors as validateSchema,
   schemaText,
   type ConfigurationSchema,
-} from "./domain/schema-validation";
+} from "../../domain/schema-validation";
 
 export { initialSchemaValue, normalizedParameters, sameParameters, type ConfigurationSchema };
 

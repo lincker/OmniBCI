@@ -27,12 +27,17 @@ export type ConfigData = S["ConfigResponse"];
 type PatchConfigResult = S["PatchConfigResponse"];
 export type StimulationStatus = S["StimulationStatusResponse"];
 export type ActuationStatus = S["ActuationStatusResponse"];
+export type ActuationFault = S["ActuationFaultResponse"];
+export type RuntimeSnapshot = Omit<S["RuntimeSnapshotResponse"], "signal"> & {
+  signal?: import("./signal-config").SignalConfiguration | null;
+};
 
 const get = <T>(path: string) => requestEnvelope<T>(path);
 const post = <T = unknown>(path: string, body?: unknown) => requestEnvelope<T>(path, "POST", body);
 
 export const api = {
   serverLogs: () => get<S["ServerLogsResponse"]>("/api/v1/server/logs"),
+  runtimeSnapshot: () => get<RuntimeSnapshot>("/api/v1/runtime/snapshot"),
   engineStatus: () => get<EngineStatus>("/api/v1/engine/status"),
   acquisitionStatus: () => get<AcquisitionStatus>("/api/v1/acquisition/status"),
   stimulationStatus: () => get<StimulationStatus>("/api/v1/stimulation/status"),

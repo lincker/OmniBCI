@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from omnibci.application.acquisition_preview import PreviewSelection, limits
+from omnibci.application.command_contracts import command_contract
 from omnibci.application.commands.acquisition_commands import StopStreamCommand
 from omnibci.application.events import CommandResult, StreamDrainReceipt
 from omnibci.application.configuration.errors import ProfileRevisionConflict
@@ -19,8 +20,15 @@ def snapshot(**changes):
     return {"capture_id": "capture", "generation": "generation", "acquisition_revision": "a" * 64, "engine_revision": "engine",
             "source_id": "source", "connection_id": "connection", "status": "finished", "reason": "chunk_limit",
             "selection": PreviewSelection().to_dict(), "observed": 32, "enqueued": 2, "dropped": 30,
-            "oversized": 0, "enqueued_bytes": 256, "limits": limits(),
+            "oversized": 0, "enqueued_bytes": 256, "last_enqueued_sequence": 5, "limits": limits(),
             "stream_chunk_count": 40, "stream_sample_count": 5120, "last_sequence": 39, **changes}
+
+
+@pytest.mark.parametrize(("enqueued", "tail"), [(1, None), (0, 0), (1, -1), (1, True)])
+def test_invalid_preview_tail_receipts_are_rejected(enqueued, tail):
+    receipt = snapshot(continuous=True, enqueued=enqueued, last_enqueued_sequence=tail)
+    with pytest.raises(ValueError):
+        command_contract(EventType.GetAcquisitionPreview).parse_result(receipt)
 
 
 @pytest.fixture

@@ -8,6 +8,7 @@ import pytest
 
 from omnibci.domain.signal import SignalChunk
 from omnibci.infrastructure.acquisition.preprocessing import TriggerEdgePreprocessor
+from omnibci.infrastructure.acquisition.preview_codec import decode_preview_frame
 from omnibci.infrastructure.plugins.acquisition.file.reader import FileReader
 from omnibci.infrastructure.plugins.acquisition.neuroscan.curry8.curry8 import Curry8DataReader
 from omnibci.infrastructure.plugins.acquisition.neuroscan.scan45.scan45 import Scan45DataReader
@@ -207,7 +208,6 @@ async def _receive(data):
 
 @pytest.mark.asyncio
 async def test_level_triggers_are_normalized_across_chunks_before_delivery_and_preview():
-    import pickle
     from omnibci.application.events import CommandRequest, StreamBarrier
     from omnibci.infrastructure.acquisition.acquisition import AcquisitionCommand
 
@@ -227,7 +227,7 @@ async def test_level_triggers_are_normalized_across_chunks_before_delivery_and_p
         np.testing.assert_array_equal(original, snapshot)
         assert [c.sequence_id for c in delivered] == [0, 1, 2]
         for c in delivered:
-            frame = pickle.loads(frames.get_nowait())
+            frame = decode_preview_frame(frames.get_nowait())
             np.testing.assert_array_equal(frame["values"], c.raw_data)
             assert frame["sequence_id"] == c.sequence_id
             assert frame["timestamp_ns"] == str(c.timestamp)
@@ -298,7 +298,6 @@ async def test_a_new_stream_keeps_its_first_nonzero_trigger(restart):
 
 @pytest.mark.asyncio
 async def test_discrete_file_events_and_cached_views_survive_replay_unchanged():
-    import pickle
     from types import SimpleNamespace
 
     original = _samples([7, 7, 8, 8, 0, 7])
@@ -318,7 +317,7 @@ async def test_discrete_file_events_and_cached_views_survive_replay_unchanged():
             chunks = [data.get_data() for _ in range(3)]
             np.testing.assert_array_equal(np.concatenate([item.raw_data for item in chunks], axis=1), snapshot)
             for c in chunks:
-                np.testing.assert_array_equal(pickle.loads(frames.get_nowait())["values"], c.raw_data)
+                np.testing.assert_array_equal(decode_preview_frame(frames.get_nowait())["values"], c.raw_data)
             assert data.empty()
         np.testing.assert_array_equal(original, snapshot)
     finally:
@@ -337,7 +336,6 @@ async def test_sources_without_a_valid_trigger_mode_are_rejected(declaration):
 @pytest.mark.asyncio
 async def test_additional_steps_run_in_order_before_both_consumers_and_reset_on_restart():
     from dataclasses import replace
-    import pickle
 
     class SignalTransform:
         def __init__(self, scale, offset):
@@ -367,7 +365,7 @@ async def test_additional_steps_run_in_order_before_both_consumers_and_reset_on_
             np.testing.assert_array_equal(delivered.data, [[6, 8]])
             np.testing.assert_array_equal(delivered.triggers, [7, 0])
             np.testing.assert_array_equal(original, _samples([7, 7]))
-            np.testing.assert_array_equal(pickle.loads(frames.get_nowait())["values"], delivered.raw_data)
+            np.testing.assert_array_equal(decode_preview_frame(frames.get_nowait())["values"], delivered.raw_data)
             assert (add.resets, scale.resets) == tuple(count + 1 for count in resets_before_start)
             await acquisition._on_stop_stream()
     finally:

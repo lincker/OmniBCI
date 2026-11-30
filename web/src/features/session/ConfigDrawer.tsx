@@ -6,17 +6,17 @@ import {
   deriveAcquisitionObservationState,
   observedParameters,
   renderAcquisitionDimensions,
-} from "../../AcquisitionMetadata";
+} from "./AcquisitionMetadata";
 import { selectionId, selectionKey, type ConfigurationModule } from "../../api/plugin-config";
 import { useConsole } from "../../app/ConsoleProvider";
-import { ConfigDialog } from "../../ConfigDialog";
+import { ConfigDialog } from "../../shared/ui/ConfigDialog";
 import { processingInputErrors } from "../../domain/processing-input";
 import { sameParameters, schemaErrors } from "../../domain/schema-validation";
 import { emptyCurrentConfiguration } from "../../hooks/useCurrentConfiguration";
 import { translatePluginName, useI18n } from "../../i18n";
-import { ModuleRuntime } from "../../ModuleRuntime";
-import { ProcessingInput } from "../../ProcessingInput";
-import { SchemaForm } from "../../SchemaForm";
+import { ModuleRuntime } from "./ModuleRuntime";
+import { ProcessingInput } from "./ProcessingInput";
+import { SchemaForm } from "../../shared/ui/SchemaForm";
 import { Disclosure, Drawer } from "../../shared/ui";
 import { DrawerAdvancedSettings } from "./DrawerAdvancedSettings";
 import { DrawerFilterChain } from "./DrawerFilterChain";

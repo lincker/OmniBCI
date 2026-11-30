@@ -1,6 +1,5 @@
 """Bounded, best-effort copies of selected normalized acquisition samples."""
 import logging
-import pickle
 from queue import Full
 from time import monotonic
 
@@ -8,6 +7,7 @@ from omnibci.application.acquisition_preview import (
     CAPTURE_TIMEOUT_SECONDS, MAX_CACHE_BYTES, MAX_FRAME_BYTES, MAX_ROWS, MAX_SAMPLES,
     MAX_VALUES, PreviewSelection, limits,
 )
+from omnibci.infrastructure.acquisition.preview_codec import encode_preview_frame
 
 
 logger = logging.getLogger(__name__)
@@ -22,7 +22,7 @@ class PreviewCapture:
         self._state = {
             "capture_id": None, "generation": None, "acquisition_revision": None, "engine_revision": None,
             "source_id": None, "connection_id": None, "status": "idle", "reason": None,
-            "continuous": False,
+            "continuous": False, "last_enqueued_sequence": None,
             "observed": 0, "enqueued": 0, "dropped": 0, "oversized": 0, "enqueued_bytes": 0,
         }
 
@@ -43,7 +43,7 @@ class PreviewCapture:
         self._deadline = None if continuous else self._clock() + CAPTURE_TIMEOUT_SECONDS
         self._state = {
             "capture_id": capture_id, **identity, "status": "capturing", "reason": None,
-            "continuous": continuous,
+            "continuous": continuous, "last_enqueued_sequence": None,
             "observed": 0, "enqueued": 0, "dropped": 0, "oversized": 0, "enqueued_bytes": 0,
         }
         return self.snapshot()
@@ -107,7 +107,7 @@ class PreviewCapture:
                 "trigger_row_index": raw.shape[0] - 1,
                 "values": raw[rows, min(start, raw.shape[1]):stop].copy(), "descriptor": descriptor,
             }
-            encoded = pickle.dumps(frame, protocol=pickle.HIGHEST_PROTOCOL)
+            encoded = encode_preview_frame(frame)
             if len(encoded) > MAX_FRAME_BYTES:
                 self._state["oversized"] += 1
                 self._state["dropped"] += 1
@@ -118,6 +118,7 @@ class PreviewCapture:
                 self.finish("byte_limit")
                 return
             self.queue.put_nowait(encoded)
+            self._state["last_enqueued_sequence"] = chunk.sequence_id
             self._state["enqueued"] += 1
             self._state["enqueued_bytes"] += len(encoded)
         except Full:

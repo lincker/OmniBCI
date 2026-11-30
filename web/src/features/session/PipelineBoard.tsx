@@ -6,7 +6,7 @@ import { PIPELINE_STEPS, derivePipelineOverview } from "../../domain/pipeline";
 import { currentBindings } from "../../hooks/useCurrentConfiguration";
 import { useI18n } from "../../i18n";
 import { StatusRing } from "../../shared/ui";
-import { WorkbenchIcon as Icon } from "../../WorkbenchIcon";
+import { WorkbenchIcon as Icon } from "../../shared/ui/WorkbenchIcon";
 import { PipelineNodeCard } from "./PipelineNodeCard";
 
 export function PipelineBoard({
@@ -54,6 +54,8 @@ export function PipelineBoard({
         progress: state.progress,
         waitingForEngine: state.waitingForEngine,
         restartNeeded: state.restartNeeded,
+        recoveryReason: state.recoveryReason,
+        faultNotice: state.faultNotice,
         startPending: state.start.pending,
         stopPending: state.stop.pending,
         readPending: step.id === "acquisition" ? state.read.pending : false,

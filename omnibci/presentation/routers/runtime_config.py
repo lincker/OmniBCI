@@ -3,18 +3,28 @@ from typing import Literal
 from fastapi import APIRouter, Depends
 
 from omnibci.presentation.dependencies import (
-    get_node_configuration_service, get_runtime_configuration,
+    get_node_configuration_service, get_runtime_configuration, get_runtime_state_projection,
 )
 from omnibci.presentation.errors import ApiError, configuration_errors
 from omnibci.presentation.schemas.common import ApiResponse, ErrorCode
 from omnibci.presentation.schemas.plugin_config import ConfigurationModule, RevertModuleRequest
 from omnibci.presentation.schemas.runtime_config import (
     RuntimeConfigurationResponse, RuntimePlanRequest, RuntimePlanResponse,
-    RuntimeApplyRequest, RuntimeOperationResponse,
+    RuntimeApplyRequest, RuntimeOperationResponse, RuntimeSnapshotResponse,
     NodeConfigurationPublicationResponse,
 )
 
 router = APIRouter(prefix="/config", tags=["Runtime configuration"])
+runtime_router = APIRouter(prefix="/runtime", tags=["Runtime"])
+
+
+@runtime_router.get(
+    "/snapshot",
+    response_model=ApiResponse[RuntimeSnapshotResponse],
+    summary="Get the latest revisioned runtime state snapshot",
+)
+def runtime_snapshot(projection=Depends(get_runtime_state_projection)):
+    return ApiResponse(data=projection.snapshot())
 
 
 @router.get("/nodes/{role}", response_model=ApiResponse[NodeConfigurationPublicationResponse])

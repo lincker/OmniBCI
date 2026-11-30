@@ -108,9 +108,9 @@ Use repeated `--companion /path/release.zip` arguments for non-builtin companion
 
 ## Edit, stop, restart
 
-Press Ctrl+C and wait for the host to finish cleanup. Then edit source and run the same command again. A running Instance continues reading its original fixed resources. A new run gets new processes, configuration, inventory and digest, even when the project's development version is unchanged. There is no hot reload or automatic hardware replay.
+Press Ctrl+C (or Ctrl+Break on Windows) and wait for the host to finish cleanup. Managed child processes defer console interrupt signals to the host so shutdown settles outputs and workers in order. Then edit source and run the same command again. A running Instance continues reading its original fixed resources. A new run gets new processes, configuration, inventory and digest, even when the project's development version is unchanged. There is no hot reload or automatic hardware replay.
 
-Each project uses `.omnibci-dev` for its restart guard and temporary runs. Successful confirmed shutdown removes the run artifacts. An interrupted launch, abnormal exit or unresolved cleanup retains them and blocks another run. Stop the retained hosts and device operations before explicitly acknowledging recovery by removing the marker named in the error. The tool does not infer resource release from a dead PID or retry cleanup automatically. Keep the retained files while investigating.
+Each project uses `.omnibci-dev` for isolated `run-*` snapshot directories. Successful confirmed shutdown removes that run's directory automatically. An interrupted launch, abnormal exit or unconfirmed cleanup retains that `run-*` directory for diagnostics without creating a persistent workspace lock or blocking subsequent runs. Before starting another run that uses exclusive hardware or fixed ports, confirm that any orphaned processes or device operations from the failed run have stopped. Keep retained run directories while investigating.
 
 Development is not an OS security sandbox. Plugin code runs with the host process's permissions and normal device admission. The fixed snapshot path supports source debugging without symlinking execution back to mutable workspace files.
 

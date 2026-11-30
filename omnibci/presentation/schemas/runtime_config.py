@@ -5,11 +5,15 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from omnibci.application.plugin_management.identity import valid_engine_revision
 
+from omnibci.presentation.schemas.acquisition import AcquisitionStatusResponse
+from omnibci.presentation.schemas.actuation import ActuationStatusResponse
+from omnibci.presentation.schemas.engine import EngineStatusResponse
 from omnibci.presentation.schemas.plugin_config import (
     ProfileBindingResponse, SelectProfileBindingRequest,
 )
 from omnibci.presentation.schemas.plugin_selection import PluginSelectionResponse
-from omnibci.presentation.schemas.signal_setup import ProcessingInputModel
+from omnibci.presentation.schemas.signal_setup import ProcessingInputModel, SignalSetupResponse
+from omnibci.presentation.schemas.stimulation import StimulationStatusResponse
 
 
 class DraftPluginBindingRequest(BaseModel):
@@ -116,3 +120,15 @@ class NodeConfigurationResponse(BaseModel):
 class NodeConfigurationPublicationResponse(BaseModel):
     state: Literal["selected", "running"]
     configuration: NodeConfigurationResponse
+
+
+class RuntimeSnapshotResponse(BaseModel):
+    """Authoritative, monotonically revisioned runtime state projection."""
+    instance_id: str
+    revision: int = Field(..., ge=1)
+    engine: EngineStatusResponse
+    acquisition: AcquisitionStatusResponse
+    stimulation: StimulationStatusResponse
+    actuation: ActuationStatusResponse
+    runtime: RuntimeConfigurationResponse | None = None
+    signal: SignalSetupResponse | None = None

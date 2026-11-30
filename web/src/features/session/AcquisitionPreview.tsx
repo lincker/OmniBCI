@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type AcquisitionPreview as Preview, type AcquisitionPreviewChunk,
-  type PreviewLimits, type PreviewSelection } from "./api/client";
-import { usePoll } from "./hooks/usePoll";
+  type PreviewLimits, type PreviewSelection } from "../../api/client";
+import { usePreviewPoll, type PreviewReaders } from "../../hooks/useAcquisitionPreview";
 import "./AcquisitionPreview.css";
 
 type PreviewForm = { rows: string; sampleStart: string; sampleCount: string; chunkCount: string; includeTrigger: boolean };
-type Context = { generation: string; revision: string; connectionId: string | null; streaming: boolean; disabled: boolean };
+type Context = PreviewReaders & { generation: string; revision: string; connectionId: string | null; streaming: boolean; disabled: boolean };
 
 function integer(value: string, name: string, minimum = 0): number {
   if (!/^\d+$/.test(value.trim()) || !Number.isSafeInteger(Number(value)) || Number(value) < minimum) {
@@ -48,8 +48,9 @@ export function previewValueKey(value: string): string | null {
 
 type PreviewMatch = { chunk: AcquisitionPreviewChunk; row: number; column: number };
 
-export function PreviewChunkTable({ chunk, snapshot, onSelectChunk }: {
+export function PreviewChunkTable({ chunk, snapshot, onSelectChunk, readChunk = api.acqPreviewChunk }: {
   chunk: AcquisitionPreviewChunk; snapshot?: Preview; onSelectChunk?: (chunk: AcquisitionPreviewChunk) => void;
+  readChunk?: typeof api.acqPreviewChunk;
 }) {
   const descriptor = chunk.descriptor;
   const [scope, setScope] = useState("current");
@@ -106,7 +107,7 @@ export function PreviewChunkTable({ chunk, snapshot, onSelectChunk }: {
       for (let start = 0; start < window.length; start += 4) {
         const batch = window.slice(start, start + 4);
         const results = await Promise.allSettled(batch.map(async (item) =>
-          api.acqPreviewChunk(chunk.generation, chunk.capture_id, item.sequence_id)));
+          readChunk(chunk.generation, chunk.capture_id, item.sequence_id)));
         if (ticket !== request.current) return;
         results.forEach((result, index) => {
           const value = result.status === "fulfilled" ? result.value : null;
@@ -222,9 +223,10 @@ export function PreviewChunkTable({ chunk, snapshot, onSelectChunk }: {
   </div>;
 }
 
-export function PreviewChunkDetail({ generation, captureId, sequenceId, snapshot, selectionKey = 0, onSelectSequence }: {
+export function PreviewChunkDetail({ generation, captureId, sequenceId, snapshot, selectionKey = 0, onSelectSequence, readChunk = api.acqPreviewChunk }: {
   generation: string; captureId: string; sequenceId: number; snapshot?: Preview;
   selectionKey?: number; onSelectSequence?: (sequence: number) => void;
+  readChunk?: typeof api.acqPreviewChunk;
 }) {
   const [chunk, setChunk] = useState<AcquisitionPreviewChunk | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -232,22 +234,22 @@ export function PreviewChunkDetail({ generation, captureId, sequenceId, snapshot
     if (chunk?.generation === generation && chunk.capture_id === captureId && chunk.sequence_id === sequenceId) return;
     let alive = true;
     setChunk(null); setError(null);
-    api.acqPreviewChunk(generation, captureId, sequenceId).then((value) => {
+    readChunk(generation, captureId, sequenceId).then((value) => {
       if (!alive) return;
       if (!value || value.generation !== generation || value.capture_id !== captureId || value.sequence_id !== sequenceId) {
         setError("The requested chunk is unavailable or belongs to a different capture.");
       } else setChunk(value);
     }).catch((cause: Error) => { if (alive) setError(cause.message); });
     return () => { alive = false; };
-  }, [generation, captureId, sequenceId]);
+  }, [generation, captureId, sequenceId, readChunk]);
   if (error) return <p className="error" role="alert">{error}</p>;
   return chunk && chunk.generation === generation && chunk.capture_id === captureId && chunk.sequence_id === sequenceId
-    ? <PreviewChunkTable key={selectionKey} chunk={chunk} snapshot={snapshot} onSelectChunk={(value) => {
+    ? <PreviewChunkTable key={selectionKey} chunk={chunk} snapshot={snapshot} readChunk={readChunk} onSelectChunk={(value) => {
       setChunk(value); onSelectSequence?.(value.sequence_id);
     }} /> : <p role="status">Loading chunk…</p>;
 }
 
-export function PreviewChunks({ snapshot }: { snapshot: Preview }) {
+export function PreviewChunks({ snapshot, readChunk }: { snapshot: Preview; readChunk?: typeof api.acqPreviewChunk }) {
   const [sequence, setSequence] = useState<number | null>(null);
   const [selectionKey, setSelectionKey] = useState(0);
   const [wasRetained, setWasRetained] = useState(false);
@@ -290,17 +292,17 @@ export function PreviewChunks({ snapshot }: { snapshot: Preview }) {
     {error && <p className="error" role="alert">{error}</p>}
     {wasRetained && !retained && <p role="status">Selected chunk #{sequence} has left the live window.</p>}
     {sequence !== null && snapshot.capture_id && <PreviewChunkDetail
-      generation={snapshot.generation} captureId={snapshot.capture_id} sequenceId={sequence} snapshot={snapshot}
+      generation={snapshot.generation} captureId={snapshot.capture_id} sequenceId={sequence} snapshot={snapshot} readChunk={readChunk}
       selectionKey={selectionKey} onSelectSequence={(value) => {
         setSequence(value); setWasRetained(true); setError(null);
       }} />}
   </>;
 }
 
-export function PreviewStatus({ generation, onSnapshot }: {
-  generation: string; onSnapshot: (snapshot: Preview | null) => void;
+export function PreviewStatus({ generation, streaming, onSnapshot, onPreview, readChunk }: PreviewReaders & {
+  generation: string; streaming: boolean; onSnapshot: (snapshot: Preview | null) => void;
 }) {
-  const status = usePoll(() => api.acqPreview(generation), 250);
+  const status = usePreviewPoll(generation, streaming, 250, onPreview);
   useEffect(() => { onSnapshot(status.error ? null : status.data); }, [status.data, status.error, onSnapshot]);
   const snapshot = status.data;
   if (!snapshot) return status.error ? <p className="error" role="alert">{status.error.message}</p>
@@ -316,11 +318,11 @@ export function PreviewStatus({ generation, onSnapshot }: {
       Oversized: {snapshot.oversized}. Cache errors: {snapshot.cache_errors}.</p>}
     {!snapshot.continuous && snapshot.status === "finished" && snapshot.received < snapshot.enqueued
       && <p role="status">Some sent chunks have not reached the cache. Only retained chunks can be inspected.</p>}
-    <PreviewChunks key={snapshot.capture_id ?? "idle"} snapshot={snapshot} />
+    <PreviewChunks key={snapshot.capture_id ?? "idle"} snapshot={snapshot} readChunk={readChunk} />
   </>;
 }
 
-function CapturePanel({ generation, revision, connectionId, streaming, disabled }: Context) {
+function CapturePanel({ generation, revision, connectionId, streaming, disabled, onPreview, readChunk }: Context) {
   const [form, setForm] = useState<PreviewForm>({ rows: "0", sampleStart: "0", sampleCount: "128", chunkCount: "32", includeTrigger: true });
   const [snapshot, setSnapshot] = useState<Preview | null>(null);
   const [epoch, setEpoch] = useState(0);
@@ -365,19 +367,24 @@ function CapturePanel({ generation, revision, connectionId, streaming, disabled 
     </details>
     {!streaming && <p className="meta">Start reading to accumulate green dots. After reading stops, the last window remains available while the engine is running.</p>}
     {error && <p className="error" role="alert">{error}</p>}
-    <PreviewStatus key={epoch} generation={generation} onSnapshot={setSnapshot} />
+    <PreviewStatus key={epoch} generation={generation} streaming={streaming} onSnapshot={setSnapshot} onPreview={onPreview} readChunk={readChunk} />
   </>;
 }
 
-export function AcquisitionPreview({ generation, revision, connectionId, streaming, disabled }: {
+export function AcquisitionPreview({ generation, revision, connectionId, streaming, disabled, onPreview, readChunk, onOpenChange }: PreviewReaders & {
   generation: string | null | undefined; revision: string | null | undefined;
   connectionId: string | null; streaming: boolean; disabled: boolean;
+  onOpenChange?: (open: boolean) => void;
 }) {
-  const [open, setOpen] = useState(true);
-  return <details className="acquisition-preview" open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+  const [open, setOpen] = useState(false);
+  return <details className="acquisition-preview" open={open} onToggle={(event) => {
+    setOpen(event.currentTarget.open);
+    onOpenChange?.(event.currentTarget.open);
+  }}>
     <summary>Inspect acquisition chunks</summary>
     {open && (generation && revision ? <CapturePanel key={`${generation}:${connectionId}:${revision}`}
-      generation={generation} revision={revision} connectionId={connectionId} streaming={streaming} disabled={disabled} />
+      generation={generation} revision={revision} connectionId={connectionId} streaming={streaming}
+      disabled={disabled} onPreview={onPreview} readChunk={readChunk} />
       : <p className="meta">Start the engine to inspect acquisition output.</p>)}
   </details>;
 }

@@ -62,7 +62,7 @@ class NeuroEngineBuilder:
     def __init__(self, config: NeuroEngineConfig | None = None,
                  *, settings_snapshot: dict | None = None,
                  allow_process_termination: bool = True,
-                 execution_history_root: Path | None = None) -> None:
+                 execution_history_root: Path | None = None, controller_roots: tuple[Path, ...] = ()) -> None:
         if settings_snapshot is None:
             raise ValueError("NeuroEngineBuilder requires a pinned settings snapshot")
         self._execution_history_root = execution_history_root.resolve() if execution_history_root is not None else None
@@ -71,6 +71,7 @@ class NeuroEngineBuilder:
         self._settings_snapshot = deepcopy(settings_snapshot)
         self._config = config or NeuroEngineConfig.from_settings(self._settings_snapshot)
         self._allow_process_termination = allow_process_termination
+        self._controller_roots = controller_roots
 
     def build(self) -> NeuroEngine:
         """
@@ -125,6 +126,7 @@ class NeuroEngineBuilder:
                         startup_reporter=reporter, preview_queue=preview_queue,
                         log_queue=acquisition_log_queue, processing_active=processing_active,
                         runtime_counters=runtime_counters, stop_event=acquisition_stop_event,
+                        controller_roots=self._controller_roots,
                     )
                 else:
                     worker = SignalProcessingWorker(
@@ -136,6 +138,7 @@ class NeuroEngineBuilder:
                         )),
                         startup_reporter=reporter, runtime_counters=runtime_counters,
                         execution_history_root=self._execution_history_root,
+                        controller_roots=self._controller_roots,
                     )
                 return StartupChannel(component, worker, receiver, reporter, expected_execution)
             except BaseException:

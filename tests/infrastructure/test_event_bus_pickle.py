@@ -237,3 +237,46 @@ class TestEventBusLifecycle:
         assert consumer.done()
         assert bus._process_task is None
         assert bus._active is False
+
+
+class TestInProcessEventBusIsolationAndWakeup:
+    @pytest.mark.asyncio
+    async def test_mutable_payload_is_isolated_from_producer_and_between_listeners(self):
+        from copy import deepcopy
+
+        bus = EventBus(_queue.Queue())
+        seen_first = []
+        seen_second = []
+        done = asyncio.Event()
+
+        def first(ev: Event) -> None:
+            seen_first.append(deepcopy(ev.data))
+            ev.data["nested"]["count"] = 999
+
+        def second(ev: Event) -> None:
+            seen_second.append(deepcopy(ev.data))
+            done.set()
+
+        bus.register_event_listener(EventType.ActuationState, first)
+        bus.register_event_listener(EventType.ActuationState, second)
+        await bus.start()
+        try:
+            payload = {"nested": {"count": 1}}
+            bus.put_event(Event(EventType.ActuationState, payload))
+            # Mutating producer dict immediately after put_event must not leak.
+            payload["nested"]["count"] = -1
+            await asyncio.wait_for(done.wait(), timeout=1.0)
+            assert seen_first == [{"nested": {"count": 1}}]
+            assert seen_second == [{"nested": {"count": 1}}]
+        finally:
+            await bus.stop()
+
+    @pytest.mark.asyncio
+    async def test_inprocess_stop_wakes_immediately_without_waiting_for_timeout(self, monkeypatch):
+        bus = EventBus(_queue.Queue())
+        monkeypatch.setattr(bus, "_GET_TIMEOUT_S", 2.0)
+        await bus.start()
+        await asyncio.sleep(0.01)
+        t0 = time.perf_counter()
+        await asyncio.wait_for(bus.stop(), timeout=0.5)
+        assert time.perf_counter() - t0 < 0.5

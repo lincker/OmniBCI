@@ -6,9 +6,11 @@ import { createServer } from "vite";
 
 const server = await createServer({ server: { middlewareMode: true, hmr: false, ws: false, watch: null } });
 after(() => server.close());
-const { TrialResults } = await server.ssrLoadModule("/src/TrialResults.tsx");
+const { TrialResults } = await server.ssrLoadModule("/src/features/results/TrialResults.tsx");
 const { translate } = await server.ssrLoadModule("/src/i18n.tsx");
-const { useResultsFeed } = await server.ssrLoadModule("/src/hooks/useResultsFeed.ts");
+const { useResultsFeed, reconcileRuntimeSnapshot } = await server.ssrLoadModule("/src/hooks/useResultsFeed.ts");
+const { useProjectedStatus } = await server.ssrLoadModule("/src/hooks/usePoll.ts");
+const { useRuntimeConfiguration } = await server.ssrLoadModule("/src/hooks/useRuntimeConfiguration.ts");
 const { api } = await server.ssrLoadModule("/src/api/client.ts");
 const desktop = await server.ssrLoadModule("/src/platform/index.tsx");
 const english = { language: "en", t: (key, params) => translate("en", key, params) };
@@ -133,7 +135,7 @@ const deferred = () => { let resolve; const promise = new Promise((done) => { re
 const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
 
 function feedHarness() {
-  const original = { window: globalThis.window, results: api.results,
+  const original = { window: globalThis.window, results: api.results, runtimeSnapshot: api.runtimeSnapshot,
     setInterval: globalThis.setInterval, clearInterval: globalThis.clearInterval,
     setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout };
   let deliver, interval, reconnect, cleanup;
@@ -143,6 +145,7 @@ function feedHarness() {
   globalThis.clearTimeout = () => {};
   globalThis.window = { omnibciDesktop: { subscribeResults(_id, listener) { deliver = listener; return () => {}; } } };
   desktop.setDesktopConnection({ id: "server", kind: "owned", status: "ready" });
+  api.runtimeSnapshot = async () => null;
   const values = [], effects = [];
   let cursor = 0;
   const dispatcher = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
@@ -173,18 +176,189 @@ function feedHarness() {
       Object.assign(globalThis, { window: original.window, setInterval: original.setInterval,
         clearInterval: original.clearInterval, setTimeout: original.setTimeout, clearTimeout: original.clearTimeout });
       api.results = original.results;
+      api.runtimeSnapshot = original.runtimeSnapshot;
     },
   };
 }
 
-test("stimulation status push updates the live feed immediately without waiting for polling", async () => {
+const runtimeSnap = (revision, overrides = {}) => ({
+  instance_id: "inst-1",
+  revision,
+  engine: { running: false, acquisition_alive: false, processor_alive: false, stimulation_connected: false, actuation_connected: false },
+  acquisition: { connected: false, streaming: false, source: null, sample_rate: null, channel_count: null, metadata_available: false, metadata_provenance: null, connection_id: null },
+  stimulation: { active: false, connected: false, engine_linked: false, engine_connected: false, process_alive: false, paradigm: null },
+  actuation: { active: false, connected: false, engine_linked: false, engine_connected: false, process_alive: false, effector: null, last_fault: null, last_state: null },
+  runtime: { running: false, stimulation_state: "stopped", stimulation_session: null, actuation_state: "stopped", actuation_session: null, recovery: {}, accepted: {}, applied: null, generation: "engine-1", operations: {}, errors: {} },
+  signal: null,
+  ...overrides,
+});
+
+test("RuntimeStateChanged push updates live slices immediately without polling", async () => {
+  const h = feedHarness();
+  api.results = async () => ({ generation: "engine-1", trials: [] });
+  api.runtimeSnapshot = async () => runtimeSnap(1);
+  try {
+    h.open(); await flush();
+    const stim = { active: true, connected: true, engine_linked: false, engine_connected: true, process_alive: true, paradigm: "OmniBCI.classic40SSVEP/default" };
+    h.send({ event: "RuntimeStateChanged", data: runtimeSnap(2, { stimulation: stim }) });
+    assert.deepEqual(h.render().stimulationStatus, stim);
+    assert.equal(h.render().runtimeSnapshot.revision, 2);
+  } finally { h.close(); }
+});
+
+test("stale GET /api/v1/runtime/snapshot is rejected after a newer RuntimeStateChanged push", async () => {
+  const h = feedHarness();
+  api.results = async () => ({ generation: "engine-1", trials: [] });
+  const slowGet = deferred();
+  api.runtimeSnapshot = () => slowGet.promise;
+  try {
+    h.open();
+    // Newer WS push arrives while initial GET is still in flight.
+    h.send({
+      event: "RuntimeStateChanged",
+      data: runtimeSnap(5, { engine: { running: true, acquisition_alive: true, processor_alive: false, stimulation_connected: false, actuation_connected: false } }),
+    });
+    assert.equal(h.render().runtimeSnapshot.revision, 5);
+    assert.equal(h.render().runtimeSnapshot.engine.running, true);
+
+    // Older GET resolves later and must be discarded.
+    slowGet.resolve(runtimeSnap(2, { engine: { running: false, acquisition_alive: false, processor_alive: false, stimulation_connected: false, actuation_connected: false } }));
+    await flush();
+    assert.equal(h.render().runtimeSnapshot.revision, 5);
+    assert.equal(h.render().runtimeSnapshot.engine.running, true);
+
+    // Duplicate/older WS push is also discarded.
+    h.send({ event: "RuntimeStateChanged", data: runtimeSnap(4) });
+    assert.equal(h.render().runtimeSnapshot.revision, 5);
+  } finally { h.close(); }
+});
+
+test("WS reconnect resyncs /api/v1/runtime/snapshot and rejects pre-reconnect GETs", async () => {
+  const h = feedHarness();
+  api.results = async () => ({ generation: "engine-1", trials: [] });
+  const preReconnectGet = deferred();
+  let calls = 0;
+  api.runtimeSnapshot = () => {
+    calls += 1;
+    if (calls === 1) return preReconnectGet.promise;
+    return Promise.resolve(runtimeSnap(8, { engine: { running: true, acquisition_alive: false, processor_alive: false, stimulation_connected: false, actuation_connected: false } }));
+  };
+  try {
+    h.open();
+    h.reconnect();
+    await flush();
+    assert.equal(calls, 2);
+    assert.equal(h.render().runtimeSnapshot.revision, 8);
+    assert.equal(h.render().runtimeSnapshot.engine.running, true);
+
+    // Pre-reconnect GET arriving late with an even higher revision from before reconnect is still dropped.
+    preReconnectGet.resolve(runtimeSnap(99, { engine: { running: false, acquisition_alive: false, processor_alive: false, stimulation_connected: false, actuation_connected: false } }));
+    await flush();
+    assert.equal(h.render().runtimeSnapshot.revision, 8);
+    assert.equal(h.render().runtimeSnapshot.engine.running, true);
+  } finally { h.close(); }
+});
+
+test("instance_id restart resets revision baseline and rejects late GETs from the old instance", async () => {
+  const h = feedHarness();
+  api.results = async () => ({ generation: "engine-1", trials: [] });
+  const oldInstanceGet = deferred();
+  let getCount = 0;
+  api.runtimeSnapshot = () => {
+    getCount += 1;
+    if (getCount === 1) return Promise.resolve(runtimeSnap(20, { instance_id: "inst-old" }));
+    if (getCount === 2) return oldInstanceGet.promise;
+    return Promise.resolve(runtimeSnap(1, { instance_id: "inst-new" }));
+  };
+  try {
+    h.open(); await flush();
+    assert.equal(h.render().runtimeSnapshot.instance_id, "inst-old");
+    assert.equal(h.render().runtimeSnapshot.revision, 20);
+    assert.equal(h.render().instanceVersion, 0);
+
+    // Start an explicit refresh against inst-old that hangs across the server restart.
+    const lateRefresh = h.render().refreshRuntimeSnapshot();
+    await flush();
+
+    // Server restarts with inst-new and revision 1.
+    h.send({ event: "RuntimeStateChanged", data: runtimeSnap(1, { instance_id: "inst-new" }) });
+    await flush();
+    assert.equal(h.render().runtimeSnapshot.instance_id, "inst-new");
+    assert.equal(h.render().runtimeSnapshot.revision, 1);
+    assert.equal(h.render().instanceVersion, 1);
+
+    // Late GET from inst-old resolves with revision 21 -> must NOT flip instance_id back!
+    oldInstanceGet.resolve(runtimeSnap(21, { instance_id: "inst-old" }));
+    await lateRefresh;
+    await flush();
+    assert.equal(h.render().runtimeSnapshot.instance_id, "inst-new");
+    assert.equal(h.render().runtimeSnapshot.revision, 1);
+
+    // Pure reconciler check as well.
+    const state = { snapshot: runtimeSnap(1, { instance_id: "inst-new" }), epoch: 1 };
+    const rejected = reconcileRuntimeSnapshot(state, runtimeSnap(21, { instance_id: "inst-old" }), "get", 0);
+    assert.equal(rejected.accepted, false);
+    assert.equal(rejected.next.snapshot.instance_id, "inst-new");
+  } finally { h.close(); }
+});
+
+test("retired status hooks schedule zero background polling timers", () => {
+  const originalTimeout = globalThis.setTimeout;
+  const originalInterval = globalThis.setInterval;
+  let timers = 0;
+  globalThis.setTimeout = () => { timers += 1; return 1; };
+  globalThis.setInterval = () => { timers += 1; return 1; };
+  const effects = [];
+  const refs = [];
+  const states = [];
+  let s = 0, r = 0;
+  const dispatcher = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
+  const previous = dispatcher.current;
+  dispatcher.current = {
+    useContext: () => english,
+    useState(init) { const i = s++; states[i] ??= typeof init === "function" ? init() : init; return [states[i], (v) => { states[i] = v; }]; },
+    useRef(init) { return refs[r++] ??= { current: init }; },
+    useCallback: (cb) => cb,
+    useEffect(fn) { effects.push(fn); },
+  };
+  try {
+    useProjectedStatus(async () => ({}), { data: {}, error: null, revision: 1, refresh: async () => ({}) });
+    useRuntimeConfiguration({ status: null, error: null, refresh: async () => null });
+    for (const effect of effects) effect();
+    assert.equal(timers, 0);
+  } finally {
+    dispatcher.current = previous;
+    globalThis.setTimeout = originalTimeout;
+    globalThis.setInterval = originalInterval;
+  }
+});
+
+test("actuation fault and device state pushes update the live feed immediately", async () => {
   const h = feedHarness();
   api.results = async () => ({ generation: "engine-1", trials: [] });
   try {
     h.open(); await flush();
-    const status = { active: true, connected: true, engine_linked: false, process_alive: true, paradigm: "OmniBCI.classic40SSVEP/default" };
-    h.send({ event: "StimulationStatus", data: status });
-    assert.deepEqual(h.render().stimulationStatus, status);
+    const stateMsg = {
+      event: "ActuationState",
+      state: { position: 1.5, armed: true },
+      session: "sess-1",
+      received_at: "2026-01-01T00:00:00Z",
+    };
+    const faultMsg = {
+      event: "ActuationFault",
+      code: "COMMAND_FAILED",
+      source: "actuation_subsystem",
+      command_id: "cmd-7",
+      target_id: 2,
+      message: "overload",
+      quarantined: true,
+      session: "sess-1",
+      received_at: "2026-01-01T00:00:01Z",
+    };
+    h.send(stateMsg);
+    h.send(faultMsg);
+    assert.deepEqual(h.render().actuationState, stateMsg);
+    assert.deepEqual(h.render().actuationFault, faultMsg);
   } finally { h.close(); }
 });
 

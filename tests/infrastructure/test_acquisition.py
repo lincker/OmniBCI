@@ -566,3 +566,32 @@ async def test_eof_boundary_separates_reads_without_waiting_for_processing(recon
         assert all(record.status == "interrupted" and record.reason == "stream_stop" for record in records)
     finally:
         await acquisition.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_main_loop_wakes_immediately_on_blocking_command_queue(monkeypatch):
+    from queue import Queue
+    import time
+
+    cmd_queue = Queue()
+    acq = AcquisitionRuntime(
+        data_source=_FakeDataSource(),
+        command_queue=cmd_queue,
+        data_manager=_FakeDataManager(),
+        source_id="test",
+    )
+    monkeypatch.setattr(acq, "_COMMAND_WAIT_S", 2.0)
+
+    loop_task = asyncio.create_task(acq.main_loop())
+    try:
+        await asyncio.sleep(0.02)
+        t0 = time.perf_counter()
+        cmd_queue.put((AcquisitionCommand.connect, None))
+        cmd_queue.put((AcquisitionCommand.stop_acquisition, None))
+        await asyncio.wait_for(loop_task, timeout=0.5)
+        assert time.perf_counter() - t0 < 0.5
+        assert "connect" in acq.data_source.calls
+    finally:
+        acq.should_exit = True
+        if not loop_task.done():
+            await asyncio.wait_for(loop_task, timeout=2.5)

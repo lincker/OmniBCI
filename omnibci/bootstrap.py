@@ -1,10 +1,12 @@
 """Composition root for application services and infrastructure adapters."""
 
+import asyncio
 import logging
 import os
-from contextlib import contextmanager
-from dataclasses import dataclass
-from threading import RLock
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from threading import Lock, RLock
 from typing import Callable, Iterable
 
 from omnibci.shared.events import EventType
@@ -26,14 +28,16 @@ from omnibci.application.configuration.accepted import accepted_runtime_settings
 from omnibci.application.plugin_management.package_service import PluginPackageService
 from omnibci.application.plugin_management.market_service import PluginMarketService
 from omnibci.application.plugin_management.packages import package_references_from_settings
+from omnibci.infrastructure.async_lifecycle import await_owned
 from omnibci.infrastructure.ipc.runtime import IpcRuntime
 from omnibci.infrastructure.server_logging import ServerLogging
+from omnibci.infrastructure.storage import acquire_controller_locks
 from omnibci.infrastructure.neuroengine.builder import NeuroEngineBuilder
 from omnibci.infrastructure.repositories.configuration_repository import TomlConfigurationRepository
 from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter, user_plugins_dir
 from omnibci.infrastructure.plugin_management.store import ManagedPluginPackageStore
 from omnibci.infrastructure.plugin_management.execution_history import PluginExecutionHistory
-from omnibci.infrastructure.plugin_management.market import configured_market_service
+from omnibci.infrastructure.plugin_management.market import configured_market_repository
 from omnibci.infrastructure.plugin_management.preparation import PluginArtifactPreparer
 from omnibci.infrastructure.stimulation.process_manager import StimulationProcessManager
 from omnibci.infrastructure.actuation.feedback import ActuationFeedbackHandler
@@ -91,6 +95,93 @@ class AppContainer:
     plugin_market_service: PluginMarketService | None = None
     signal_setup_service: SignalSetupService | None = None
     ipc_runtime: IpcRuntime | None = None
+    controller_roots: tuple[Path, ...] = ()
+    _controller_locks: ExitStack | None = field(default=None, init=False, repr=False)
+    _lifecycle_lock: RLock = field(default_factory=RLock, init=False, repr=False)
+    _release_lock: Lock = field(default_factory=Lock, init=False, repr=False)
+    _start_attempted: bool = field(default=False, init=False, repr=False)
+
+    def _release_controller_locks(self) -> None:
+        # A late completion can run on a thread another stop() is joining.
+        with self._release_lock:
+            if self._controller_locks is not None:
+                self._controller_locks.close()
+                self._controller_locks = None
+
+    def _release_after_engine_exit(self) -> bool:
+        return self.engine_service.after_thread_exit(self._release_controller_locks)
+
+    def start(
+        self,
+        *,
+        ipc_subscriptions: Iterable[tuple[EventType, Callable]] = (),
+        engine_subscriptions: Iterable[tuple[EventType, Callable]] = (),
+    ) -> int:
+        """Start owned runtime infrastructure and register presentation/read-model listeners."""
+        with self._lifecycle_lock:
+            if self._start_attempted:
+                raise RuntimeError("This container has already been started")
+            if self.controller_roots:
+                self._controller_locks = acquire_controller_locks(self.controller_roots)
+            self._start_attempted = True
+            if self.ipc_runtime is not None:
+                try:
+                    self.ipc_runtime.start()
+                except BaseException:
+                    # IPC start performs its own rollback. Retain ownership if it failed.
+                    if not self.ipc_runtime.has_owned_resources:
+                        self._release_controller_locks()
+                    raise
+            try:
+                if self.ipc_runtime is not None:
+                    for event_type, handler in ipc_subscriptions:
+                        self.ipc_runtime.subscribe(event_type, handler)
+                return register_engine_listeners(self, engine_subscriptions)
+            except BaseException as exc:
+                for error in self._stop():
+                    exc.add_note(error)
+                raise
+
+    async def start_async(
+        self,
+        *,
+        ipc_subscriptions: Iterable[tuple[EventType, Callable]] = (),
+        engine_subscriptions: Iterable[tuple[EventType, Callable]] = (),
+    ) -> int:
+        """Keep the server loop responsive and finish startup before teardown on cancellation."""
+        startup = asyncio.to_thread(self.start, ipc_subscriptions=ipc_subscriptions,
+                                    engine_subscriptions=engine_subscriptions)
+        return await await_owned(asyncio.create_task(startup))
+
+    async def stop(self) -> list[str]:
+        """Release owned runtime infrastructure and return any teardown errors."""
+        return await asyncio.to_thread(self._stop)
+
+    def _stop(self) -> list[str]:
+        with self._lifecycle_lock:
+            errors = []
+            if self.ipc_runtime is not None and self.ipc_runtime.has_owned_resources:
+                try:
+                    self.ipc_runtime.stop()
+                except Exception as exc:
+                    errors.append(f"IPC runtime: {exc}")
+                if self.ipc_runtime.has_owned_resources and self._controller_locks is not None:
+                    self.ipc_runtime.on_shutdown_complete(self._release_after_engine_exit)
+                    return errors or ["IPC runtime still owns resources"]
+            if self._controller_locks is not None and self._release_after_engine_exit():
+                errors.append("Controller locks retained until the NeuroEngine thread exits")
+            return errors
+
+
+def configured_market_service(installation: PluginPackageService, *, environ=None) -> PluginMarketService | None:
+    """Assemble the market application service around a configured repository adapter."""
+    repository = configured_market_repository(
+        max_archive_bytes=installation.max_archive_bytes,
+        environ=environ,
+    )
+    if repository is None:
+        return None
+    return PluginMarketService(repository, installation)
 
 
 # ---------------------------------------------------------------------------
@@ -138,15 +229,20 @@ def assemble(
     actuation = ActuationAppService(ipc_runtime, actuation_process_manager, output_results, admission,
                                     plugin_preparer=plugin_preparer, snapshot_provider=actuation_snapshot)
     ipc_runtime.subscribe(EventType.CommandResult, output_results.on_result)
+    add_state_listener = getattr(ipc_runtime, "add_state_listener", None)
+    if callable(add_state_listener):
+        add_state_listener(output_results.notify_state_changed)
     ipc_runtime.subscribe(EventType.PeerDeliveryFault, stimulation.on_peer_delivery_fault)
     ipc_runtime.subscribe(EventType.PeerDeliveryFault, actuation.on_peer_delivery_fault)
+    ipc_runtime.subscribe(EventType.ActuationFault, actuation.on_actuation_fault)
+    ipc_runtime.subscribe(EventType.ActuationState, actuation.on_actuation_state)
     feedback = ActuationFeedbackHandler()
     for event_type in (EventType.ActuationAck, EventType.ActuationState, EventType.ActuationFault):
         ipc_runtime.subscribe(event_type, feedback.on_feedback)
-    engine_service._actuation = actuation
-
     ipc_runtime.subscribe(EventType.StimulationAck, engine_service.on_stimulation_ack)
-    engine_service._stimulation = stimulation
+    bind_peers = getattr(engine_service, "bind_output_peers", None)
+    if callable(bind_peers):
+        bind_peers(stimulation=stimulation, actuation=actuation)
     return AppContainer(
         ipc_runtime=ipc_runtime,
         engine_service=engine_service,
@@ -177,6 +273,7 @@ async def build_container(*, host_settings: dict | None = None,
 
 
 async def _build_container_services(host_settings, allow_process_termination, package_store, repository, package_references_lock):
+    controller_roots = (repository.root, package_store.plugin_dir)
     execution_history = PluginExecutionHistory(repository.root)
     artifact_preparer = PluginArtifactPreparer(package_store)
 
@@ -192,9 +289,11 @@ async def _build_container_services(host_settings, allow_process_termination, pa
     )
     actuation_manager = ActuationProcessManager(
         allow_process_termination=allow_process_termination, record_execution=execution_history.record,
+        controller_roots=controller_roots,
     )
     stimulation_manager = StimulationProcessManager(
         allow_process_termination=allow_process_termination, record_execution=execution_history.record,
+        controller_roots=controller_roots,
     )
 
     # Processes are single-use, so every restart requires a fresh engine graph.
@@ -210,7 +309,7 @@ async def _build_container_services(host_settings, allow_process_termination, pa
     engine_service = NeuroEngineService(
         engine_factory=lambda snapshot: NeuroEngineBuilder(
             settings_snapshot=snapshot, allow_process_termination=allow_process_termination,
-            execution_history_root=repository.root,
+            execution_history_root=repository.root, controller_roots=controller_roots,
         ).build(),
         snapshot_provider=startup_snapshot,
         plugin_preparer=prepare_plugins,
@@ -231,7 +330,10 @@ async def _build_container_services(host_settings, allow_process_termination, pa
         configuration, engine_service, container.acquisition_service,
         container.command_results,
     )
-    container.acquisition_service.set_signal_preparer(container.signal_setup_service.try_prepare)
+    container.acquisition_service.set_signal_preparer(
+        container.signal_setup_service.try_prepare,
+        async_callback=container.signal_setup_service.try_prepare_async,
+    )
     engine_service.configure_modules(
         container.acquisition_service, container.command_results, container.signal_setup_service,
         lambda module: accepted_runtime_settings(profiles=configuration, active_kinds=MODULE_KINDS[module]),
@@ -247,8 +349,8 @@ async def _build_container_services(host_settings, allow_process_termination, pa
                                           container.stimulation_service,
                                           container.command_results, repository=repository,
                                           actuation=container.actuation_service,
-                                          signal_preparer=container.signal_setup_service.prepare,
-                                          signal_detacher=container.signal_setup_service.detach),
+                                          signal_preparer=container.signal_setup_service.prepare_async,
+                                          signal_detacher=container.signal_setup_service.detach_async),
     )
     packages = PluginPackageService(
         package_store, configuration_references=configuration.package_references,
@@ -262,6 +364,7 @@ async def _build_container_services(host_settings, allow_process_termination, pa
     )
     container.plugin_package_service = packages
     container.plugin_market_service = configured_market_service(packages)
+    container.controller_roots = controller_roots
     return container
 
 

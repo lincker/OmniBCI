@@ -52,7 +52,11 @@ Both clients see the same Server instance, module state and results. Configurati
 revision checks reject conflicting edits; unsubmitted drafts remain local to each
 client. Use one Server process for a runtime/configuration directory. Multiple
 Server processes or ASGI workers have separate Engines and cannot coordinate
-hardware merely by sharing configuration files.
+hardware merely by sharing configuration files; server startup acquires exclusive
+OS locks (`locks/controller.lock` and probes `locks/worker-<module>.lock` across a
+shared 3 s grace window for workers exiting after a prior crash) on both the
+configuration and plugin roots so a second Server sharing either directory is
+rejected before mutating state.
 
 ## Authenticate an existing Server
 
@@ -246,7 +250,7 @@ normal first-open approval. This is not a public distribution signing setup.
 ## CI and dependency updates
 
 [desktop.yml](../.github/workflows/desktop.yml) runs inexpensive contract, unit and
-packaging-input checks on relevant main/dev/feat-ui pushes and pull requests.
+packaging-input checks on relevant main/dev pushes and pull requests.
 Relevant pull requests and manual dispatch also run four independent native jobs.
 Each native job builds the UI and runtime,
 packages an unpacked app, verifies relocated Python and exercises the actual app.

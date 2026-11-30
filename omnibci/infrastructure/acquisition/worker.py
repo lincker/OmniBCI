@@ -6,11 +6,12 @@ Plugin loading and source construction remain outside the domain layer.
 import multiprocessing as mp
 from contextlib import nullcontext
 from copy import deepcopy
+from pathlib import Path
 from typing import Optional
 
 from omnibci.application.processing_source import source_id_for
 from omnibci.domain.ports.acquisition import SignalSource
-from omnibci.infrastructure.process_lifecycle import StartupReporter
+from omnibci.infrastructure.process_lifecycle import StartupReporter, ignore_console_interrupts, managed_worker_lifetime
 from omnibci.infrastructure.plugin_management.preparation import execution_receipt
 from omnibci.infrastructure.acquisition.logging import AcquisitionLogForwarder
 from omnibci.infrastructure.acquisition.acquisition import (
@@ -43,6 +44,7 @@ class AcquisitionWorker(mp.Process):
         processing_active=None,
         runtime_counters=None,
         stop_event=None,
+        controller_roots: tuple[Path, ...] = (),
     ) -> None:
         super().__init__()
         self.data_source: SignalSource
@@ -58,20 +60,24 @@ class AcquisitionWorker(mp.Process):
         self.processing_active = processing_active
         self.runtime_counters = runtime_counters
         self.stop_event = stop_event
+        self._controller_roots = controller_roots
 
     def run(self) -> None:
-        try:
-            self._startup_stage = "signal_source"
-            self._load_data_source()
-            self._startup_stage = "acquisition"
-            self._run()
-        except BaseException as exc:
-            if self.startup_reporter is not None:
-                self.startup_reporter.failed(self._startup_stage, exc)
-            raise
-        finally:
-            if self.startup_reporter is not None:
-                self.startup_reporter.close()
+        with ignore_console_interrupts():
+            try:
+                self._startup_stage = "signal_source"
+                with managed_worker_lifetime("acquisition", self._controller_roots, self.stop_event) as stopped:
+                    self.stop_event = stopped
+                    self._load_data_source()
+                    self._startup_stage = "acquisition"
+                    self._run()
+            except BaseException as exc:
+                if self.startup_reporter is not None:
+                    self.startup_reporter.failed(self._startup_stage, exc)
+                raise
+            finally:
+                if self.startup_reporter is not None:
+                    self.startup_reporter.close()
 
     def _run(self) -> None:
         snapshot = self.settings_snapshot

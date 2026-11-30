@@ -76,8 +76,9 @@ class Actuator:
     def execute(self, command: Mapping[str, object]) -> None:
         """Carry out one ActuationCommand payload via the effector.
 
-        Exceptions propagate — the application loop translates them into an
-        ActuationFault without killing the process.
+        If this method raises, the application pauses device commands and
+        reports COMMAND_FAILED. Commands can resume after SettleActuation
+        confirms quiescence and ResumeActuation succeeds.
         """
         if self.effector is None:
             raise RuntimeError("Actuator.execute called before setup()")

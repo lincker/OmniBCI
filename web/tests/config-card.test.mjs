@@ -10,8 +10,8 @@ const server = await createServer({ server: { middlewareMode: true, hmr: false, 
 after(() => server.close());
 const { I18nProvider, translate } = await server.ssrLoadModule("/src/i18n.tsx");
 const english = { language: "en", t: (key, params) => translate("en", key, params) };
-const { ConfigCard } = await server.ssrLoadModule("/src/ConfigCard.tsx");
-const { ServerLogs } = await server.ssrLoadModule("/src/ServerLogs.tsx");
+const { ConfigCard } = await server.ssrLoadModule("/src/features/settings/ConfigCard.tsx");
+const { ServerLogs } = await server.ssrLoadModule("/src/features/settings/ServerLogs.tsx");
 const { default: App } = await server.ssrLoadModule("/src/App.tsx");
 const originalWindow = globalThis.window;
 afterEach(() => { globalThis.window = originalWindow; });

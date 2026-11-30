@@ -1,12 +1,12 @@
 /** Shared Engine settings apply directly; server settings take effect on restart. */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { api, ApiError, type ConfigData, type ConfigEntry } from "./api/client";
-import { ConfigDialog, type ConfigDialogProps } from "./ConfigDialog";
-import { useI18n, type TranslationKey } from "./i18n";
-import { WorkbenchIcon as Icon } from "./WorkbenchIcon";
-import { pluginConfigApi } from "./api/plugin-config";
-import type { RuntimeConfiguration } from "./hooks/useRuntimeConfiguration";
-import { RuntimeConfigurationProgress, runtimeBlockReason } from "./RuntimeConfiguration";
+import { api, ApiError, type ConfigData, type ConfigEntry } from "../../api/client";
+import { ConfigDialog, type ConfigDialogProps } from "../../shared/ui/ConfigDialog";
+import { useI18n, type TranslationKey } from "../../i18n";
+import { WorkbenchIcon as Icon } from "../../shared/ui/WorkbenchIcon";
+import { pluginConfigApi } from "../../api/plugin-config";
+import type { RuntimeConfiguration } from "../../hooks/useRuntimeConfiguration";
+import { RuntimeConfigurationProgress, runtimeBlockReason } from "../session/RuntimeConfiguration";
 
 type EngineConfiguration = Awaited<ReturnType<typeof pluginConfigApi.engine>>;
 type EngineDraft = Record<string, string | boolean>;

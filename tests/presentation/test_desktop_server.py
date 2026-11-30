@@ -194,6 +194,7 @@ async def test_late_lifespan_failure_is_not_acknowledged_as_clean_shutdown(monke
 async def test_lifespan_preserves_ipc_startup_error_and_retries_only_retained_resources(monkeypatch, rollback_fails):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
+    from omnibci.bootstrap import AppContainer
     from omnibci.presentation import main
 
     ipc = MagicMock()
@@ -201,10 +202,12 @@ async def test_lifespan_preserves_ipc_startup_error_and_retries_only_retained_re
     ipc.start.side_effect = RuntimeError("ipc startup boom")
     if rollback_fails:
         ipc.stop.side_effect = OSError("outer stop retry failed")
-    container = SimpleNamespace(
+    container = AppContainer(
         engine_service=SimpleNamespace(is_engine_ready=False, is_initialized=False),
         acquisition_service=SimpleNamespace(),
         stimulation_service=SimpleNamespace(status=lambda _: {}),
+        stimulation_process_manager=SimpleNamespace(),
+        results_service=SimpleNamespace(),
         actuation_service=SimpleNamespace(),
         runtime_configuration=None,
         plugin_package_service=None,
@@ -235,14 +238,17 @@ async def test_lifespan_preserves_ipc_startup_error_and_retries_only_retained_re
 async def test_lifespan_runs_full_teardown_when_status_publisher_task_fails(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
+    from omnibci.bootstrap import AppContainer
     from omnibci.presentation import main
 
     ipc = MagicMock()
     ipc.has_owned_resources = True
-    container = SimpleNamespace(
+    container = AppContainer(
         engine_service=SimpleNamespace(is_engine_ready=False, is_initialized=False),
         acquisition_service=SimpleNamespace(),
         stimulation_service=SimpleNamespace(status=lambda _: {}),
+        stimulation_process_manager=SimpleNamespace(),
+        results_service=SimpleNamespace(),
         actuation_service=SimpleNamespace(),
         runtime_configuration=None,
         plugin_package_service=None,
@@ -256,9 +262,9 @@ async def test_lifespan_runs_full_teardown_when_status_publisher_task_fails(monk
 
     monkeypatch.setattr(main, "build_container", AsyncMock(return_value=container))
     monkeypatch.setattr(main, "ServerShutdownService", lambda **_: SimpleNamespace(prepare=shutdown_prepare))
-    monkeypatch.setattr(main.results_broadcaster, "publish_stimulation_status", failing_publisher)
 
     app = main.create_app()
+    monkeypatch.setattr(app.state.results_broadcaster, "publish_runtime_state", failing_publisher)
     with pytest.raises(RuntimeError, match="Status publisher: publisher died"):
         async with main._services_lifespan(app, {}):
             await asyncio.sleep(0)

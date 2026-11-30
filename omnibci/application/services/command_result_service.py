@@ -1,19 +1,23 @@
-"""Correlated command execution results for synchronous control use cases.
+"""Correlated command execution results for synchronous and async control use cases.
 
-REST control handlers run in FastAPI's worker thread pool.  They may therefore
-block for a short, bounded interval while the engine thread and a subprocess
-execute a command.  ``CommandResultBroker`` owns that thread-safe rendezvous:
+Async control handlers await ``CommandResultBroker.request_async()`` directly on
+the event loop without consuming worker threads, while legacy/synchronous callers
+continue to use ``request()``.  ``CommandResultBroker`` owns that thread-safe
+rendezvous:
 
     caller -> Event(CommandRequest) -> worker
     caller <- Event(CommandResult)  <- worker
 
 The EventBus callback never blocks; it only stores the result and signals the
-waiting request thread.  Late results are ignored after the timeout removes the
-waiter.
+waiting caller immediately.  Late results are ignored after the timeout removes
+the waiter.
 """
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import suppress
+import inspect
 import logging
 from omnibci.application.runtime_admission import admitted
 from omnibci.application.command_contracts import CommandContract, command_contract
@@ -32,6 +36,7 @@ from omnibci.application.ports.ipc_port import CommandDispatcherPort
 from omnibci.shared.events import Event, EventType
 
 logger = logging.getLogger(__name__)
+_STATE_POLL_S = 0.1
 
 
 class CommandExecutor(Protocol):
@@ -44,6 +49,40 @@ class CommandExecutor(Protocol):
         *,
         timeout_s: float | None = None,
     ) -> CommandResult: ...
+
+    async def request_async(
+        self,
+        event_type: EventType,
+        payload=None,
+        *,
+        timeout_s: float | None = None,
+    ) -> CommandResult: ...
+
+
+async def request_command_async(executor, event_type: EventType, *args, **kwargs) -> CommandResult:
+    """Await ``request_async`` when available, falling back to sync ``request`` for sync-only doubles."""
+    if "request" in getattr(executor, "__dict__", ()):
+        request_fn = executor.request
+        if inspect.iscoroutinefunction(request_fn):
+            return await request_fn(event_type, *args, **kwargs)
+        return await asyncio.to_thread(request_fn, event_type, *args, **kwargs)
+    method = getattr(executor, "request_async", None)
+    if inspect.iscoroutinefunction(method):
+        return await method(event_type, *args, **kwargs)
+    return await asyncio.to_thread(executor.request, event_type, *args, **kwargs)
+
+
+async def call_service_async(obj, async_name: str, sync_name: str, *args, **kwargs):
+    """Invoke a native async service method while respecting sync-method test patches and doubles."""
+    if sync_name in getattr(obj, "__dict__", ()):
+        fn = getattr(obj, sync_name)
+        if inspect.iscoroutinefunction(fn):
+            return await fn(*args, **kwargs)
+        return await asyncio.to_thread(fn, *args, **kwargs)
+    async_fn = getattr(obj, async_name, None)
+    if inspect.iscoroutinefunction(async_fn):
+        return await async_fn(*args, **kwargs)
+    return await asyncio.to_thread(getattr(obj, sync_name), *args, **kwargs)
 
 
 class CommandRejectedError(RuntimeError):
@@ -91,12 +130,22 @@ class CommandDeliveryError(RuntimeError):
 
 @dataclass
 class _PendingCommand:
-    done: threading.Event
+    event_type: EventType
     command: str
     contract: CommandContract
     peer: str | None = None
+    done: threading.Event | None = None
+    loop: asyncio.AbstractEventLoop | None = None
+    async_wake: asyncio.Event | None = None
     result: CommandResult | None = None
     delivery_error: CommandDeliveryError | None = None
+
+    def signal(self) -> None:
+        if self.done is not None:
+            self.done.set()
+        if self.loop is not None and self.async_wake is not None:
+            with suppress(RuntimeError):
+                self.loop.call_soon_threadsafe(self.async_wake.set)
 
 
 class CommandResultBroker:
@@ -112,19 +161,20 @@ class CommandResultBroker:
         self._pending: dict[str, _PendingCommand] = {}
         self._lock = threading.Lock()
 
-    @admitted(scopes=lambda self, event_type, *args, **kwargs: command_contract(event_type).scopes)
-    def request(
+    def _dispatcher_ready(self) -> bool:
+        ready = getattr(self._dispatcher, "is_ready", None)
+        if ready is not None:
+            return bool(ready)
+        return bool(getattr(self._dispatcher, "is_engine_ready", False))
+
+    def _prepare_request(
         self,
         event_type: EventType,
-        payload=None,
+        payload,
+        timeout_s: float | None,
         *,
-        timeout_s: float | None = None,
-    ) -> CommandResult:
-        """Dispatch one command and return only after a successful worker result.
-
-        Rejections preserve the consumer's error details, execution failures
-        remain distinct from state rejection, and missing results time out.
-        """
+        asynchronous: bool,
+    ) -> tuple[str, str, float, _PendingCommand]:
         wait_s = self._timeout_s if timeout_s is None else float(timeout_s)
         if wait_s <= 0:
             raise ValueError("command timeout must be greater than zero")
@@ -135,9 +185,25 @@ class CommandResultBroker:
         payload = contract.parse_payload(payload)
         command_id = str(uuid.uuid4())
         command_name = event_type.name
-        scopes = contract.scopes
-        peer = next((scope for scope in scopes if scope in {"stimulation", "actuation"}), None)
-        pending = _PendingCommand(done=threading.Event(), command=command_name, contract=contract, peer=peer)
+        peer = next((scope for scope in contract.scopes if scope in {"stimulation", "actuation"}), None)
+        pending = (
+            _PendingCommand(
+                event_type=event_type,
+                command=command_name,
+                contract=contract,
+                peer=peer,
+                loop=asyncio.get_running_loop(),
+                async_wake=asyncio.Event(),
+            )
+            if asynchronous
+            else _PendingCommand(
+                event_type=event_type,
+                command=command_name,
+                contract=contract,
+                peer=peer,
+                done=threading.Event(),
+            )
+        )
         with self._lock:
             self._pending[command_id] = pending
 
@@ -150,24 +216,19 @@ class CommandResultBroker:
             with self._lock:
                 self._pending.pop(command_id, None)
             raise
+        return command_id, command_name, wait_s, pending
 
-        deadline = time.monotonic() + wait_s
-        dispatcher_stopped = False
-        module_stopped = False
-        while not pending.done.wait(min(max(deadline - time.monotonic(), 0), 0.1)):
-            if not self._dispatcher.is_ready:
-                dispatcher_stopped = True
-                break
-            if not self._dispatcher.is_command_ready(event_type):
-                module_stopped = True
-                break
-            if time.monotonic() >= deadline:
-                break
-        with self._lock:
-            self._pending.pop(command_id, None)
-            result = pending.result
-            delivery_error = pending.delivery_error
-
+    def _resolve_outcome(
+        self,
+        command_id: str,
+        command_name: str,
+        wait_s: float,
+        result: CommandResult | None,
+        delivery_error: CommandDeliveryError | None,
+        *,
+        dispatcher_stopped: bool,
+        module_stopped: bool,
+    ) -> CommandResult:
         # A result may race the timeout boundary: prefer an already-stored
         # terminal result even when a deadline or worker exit was just observed.
         if result is None and delivery_error is not None:
@@ -192,6 +253,111 @@ class CommandResultBroker:
             raise CommandRejectedError(result)
         return result
 
+    @admitted(scopes=lambda self, event_type, *args, **kwargs: command_contract(event_type).scopes)
+    def request(
+        self,
+        event_type: EventType,
+        payload=None,
+        *,
+        timeout_s: float | None = None,
+    ) -> CommandResult:
+        """Dispatch one command and return only after a successful worker result.
+
+        Rejections preserve the consumer's error details, execution failures
+        remain distinct from state rejection, and missing results time out.
+        """
+        command_id, command_name, wait_s, pending = self._prepare_request(
+            event_type, payload, timeout_s, asynchronous=False,
+        )
+        deadline = time.monotonic() + wait_s
+        dispatcher_stopped = False
+        module_stopped = False
+        done = pending.done
+        assert done is not None
+        try:
+            while True:
+                with self._lock:
+                    if pending.result is not None or pending.delivery_error is not None:
+                        break
+                    done.clear()
+                if not self._dispatcher_ready():
+                    dispatcher_stopped = True
+                    break
+                if not self._dispatcher.is_command_ready(event_type):
+                    module_stopped = True
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                done.wait(min(remaining, _STATE_POLL_S))
+        finally:
+            with self._lock:
+                self._pending.pop(command_id, None)
+                result = pending.result
+                delivery_error = pending.delivery_error
+
+        return self._resolve_outcome(
+            command_id, command_name, wait_s, result, delivery_error,
+            dispatcher_stopped=dispatcher_stopped, module_stopped=module_stopped,
+        )
+
+    @admitted(scopes=lambda self, event_type, *args, **kwargs: command_contract(event_type).scopes)
+    async def request_async(
+        self,
+        event_type: EventType,
+        payload=None,
+        *,
+        timeout_s: float | None = None,
+    ) -> CommandResult:
+        """Dispatch one command and await its terminal result without occupying a worker thread."""
+        command_id, command_name, wait_s, pending = self._prepare_request(
+            event_type, payload, timeout_s, asynchronous=True,
+        )
+        deadline = time.monotonic() + wait_s
+        dispatcher_stopped = False
+        module_stopped = False
+        wake = pending.async_wake
+        assert wake is not None
+        try:
+            while True:
+                with self._lock:
+                    if pending.result is not None or pending.delivery_error is not None:
+                        break
+                    wake.clear()
+                if not self._dispatcher_ready():
+                    dispatcher_stopped = True
+                    break
+                if not self._dispatcher.is_command_ready(event_type):
+                    module_stopped = True
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=min(remaining, _STATE_POLL_S))
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            with self._lock:
+                self._pending.pop(command_id, None)
+                result = pending.result
+                delivery_error = pending.delivery_error
+
+        return self._resolve_outcome(
+            command_id, command_name, wait_s, result, delivery_error,
+            dispatcher_stopped=dispatcher_stopped, module_stopped=module_stopped,
+        )
+
+    def notify_state_changed(self, scope: str | None = None) -> None:
+        """Wake waiting callers immediately when the dispatcher or a module stops."""
+        with self._lock:
+            waiters = [
+                pending for pending in self._pending.values()
+                if scope is None or pending.contract.owner == scope or pending.peer == scope
+            ]
+        for pending in waiters:
+            pending.signal()
+
     def on_peer_delivery_fault(self, event: Event) -> None:
         """Release this peer's waiters without fabricating execution receipts."""
         fault = event.data
@@ -206,7 +372,7 @@ class CommandResultBroker:
                     command_id, pending.command, fault["reason"],
                     execution_unknown=command_id not in unsent,
                 )
-                pending.done.set()
+                pending.signal()
 
     def on_result(self, event: Event) -> None:
         """EventBus callback; safe to invoke from the engine thread."""
@@ -261,7 +427,7 @@ class CommandResultBroker:
                         failure_kind=CommandFailureKind.EXECUTION_FAILED,
                     )
             pending.result = result
-            pending.done.set()
+            pending.signal()
 
     @property
     def pending_count(self) -> int:

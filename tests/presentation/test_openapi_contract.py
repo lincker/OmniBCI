@@ -81,6 +81,7 @@ EXPECTED_OPERATIONS = {
     ("/api/v1/config/plugin-profiles/{profile_id}/history", "get"),
     ("/api/v1/config/plugin-profiles/{profile_id}/revert", "post"),
     ("/api/v1/config/runtime", "get"),
+    ("/api/v1/runtime/snapshot", "get"),
     ("/api/v1/config/nodes/{role}", "get"),
     ("/api/v1/config/apply-plan", "post"),
     ("/api/v1/config/apply", "post"),
@@ -211,14 +212,26 @@ class TestResponseDtos:
         assert "/api/v1/stimulation/prepare" in spec["paths"]
         assert "/api/v1/actuation/prepare" in spec["paths"]
         assert "/api/v1/engine/modules/{module}/prepare" not in spec["paths"]
+        snapshot = _schema(spec, "RuntimeSnapshotResponse")
+        assert set(snapshot["properties"]) == {
+            "instance_id", "revision", "engine", "acquisition", "stimulation", "actuation", "runtime", "signal",
+        }
+        assert {"instance_id", "revision", "engine", "acquisition", "stimulation", "actuation"} <= set(snapshot["required"])
 
     def test_engine_status_fields(self, spec):
         props = _schema(spec, "EngineStatusResponse")["properties"]
         assert set(props) == {"running", "acquisition_alive", "processor_alive",
                               "stimulation_connected", "actuation_connected"}
         actuation = _schema(spec, "ActuationStatusResponse")["properties"]
-        assert set(actuation) == {"active", "process_alive", "connected", "engine_linked", "engine_connected", "effector"}
+        assert set(actuation) == {
+            "active", "process_alive", "connected", "engine_linked", "engine_connected",
+            "effector", "last_fault", "last_state",
+        }
         assert actuation["engine_connected"]["deprecated"] is True
+        fault = _schema(spec, "ActuationFaultResponse")["properties"]
+        assert set(fault) == {
+            "code", "source", "command_id", "target_id", "message", "quarantined", "session", "received_at",
+        }
 
     def test_acquisition_status_fields(self, spec):
         props = _schema(spec, "AcquisitionStatusResponse")["properties"]
@@ -280,3 +293,33 @@ class TestErrorContract:
         # A representative endpoint advertises the unified error envelope.
         responses = spec["paths"]["/api/v1/acquisition/stream/start"]["post"]["responses"]
         assert "503" in responses
+
+
+class TestWebSocketContract:
+    def test_exported_spec_includes_ws_message_schemas_and_matches_committed_file(self):
+        import json
+        from pathlib import Path
+        from scripts.export_openapi import build_spec
+
+        exported = build_spec()
+        schemas = exported["components"]["schemas"]
+        assert "WsMessage" in schemas
+        refs = {entry["$ref"] for entry in schemas["WsMessage"]["anyOf"]}
+        expected_members = {
+            "RuntimeStateChangedMessage",
+            "TrialCompletedMessage",
+            "StimulationAckMessage",
+            "ActuationFaultMessage",
+            "ActuationStateMessage",
+            "PingMessage",
+        }
+        assert refs == {f"#/components/schemas/{name}" for name in expected_members}
+        for name in expected_members:
+            member = schemas[name]
+            assert "event" in member["required"]
+            assert isinstance(member["properties"]["event"]["const"], str)
+
+        committed = json.loads(
+            (Path(__file__).resolve().parents[2] / "docs" / "openapi.json").read_text(encoding="utf-8")
+        )
+        assert committed == exported

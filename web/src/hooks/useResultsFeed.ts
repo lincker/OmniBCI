@@ -1,10 +1,55 @@
-/** Live results: REST snapshots reconcile WebSocket increments by engine generation. */
+/** Live results and revisioned runtime state: REST snapshots reconcile WebSocket pushes. */
 import { useEffect, useState } from "react";
-import { api, errorMessage, type StimulationStatus, type Trial } from "../api/client";
-import { isWsMessage, type StimulationAckMessage } from "../api/ws-types";
+import { api, errorMessage, type RuntimeSnapshot, type StimulationStatus, type Trial } from "../api/client";
+import {
+  isWsMessage,
+  type ActuationFaultMessage,
+  type ActuationStateMessage,
+  type StimulationAckMessage,
+} from "../api/ws-types";
 import { openResultsSocket, type ResultsSocket } from "../api/results-socket";
 
 type ConnectionState = "connecting" | "open" | "closed";
+
+export interface RuntimeSnapshotState {
+  snapshot: RuntimeSnapshot | null;
+  epoch: number;
+}
+
+/** Reconcile incoming REST GET or WS push snapshots strictly by (instance_id, revision). */
+export function reconcileRuntimeSnapshot(
+  current: RuntimeSnapshotState,
+  incoming: RuntimeSnapshot,
+  source: "push" | "get",
+  requestEpoch?: number,
+): { next: RuntimeSnapshotState; accepted: boolean; instanceChanged: boolean } {
+  if (source === "get" && requestEpoch !== undefined && requestEpoch < current.epoch) {
+    return { next: current, accepted: false, instanceChanged: false };
+  }
+  const previous = current.snapshot;
+  if (previous === null) {
+    return {
+      next: { snapshot: incoming, epoch: current.epoch },
+      accepted: true,
+      instanceChanged: false,
+    };
+  }
+  if (incoming.instance_id !== previous.instance_id) {
+    return {
+      next: { snapshot: incoming, epoch: current.epoch + 1 },
+      accepted: true,
+      instanceChanged: true,
+    };
+  }
+  if (incoming.revision <= previous.revision) {
+    return { next: current, accepted: false, instanceChanged: false };
+  }
+  return {
+    next: { snapshot: incoming, epoch: current.epoch },
+    accepted: true,
+    instanceChanged: false,
+  };
+}
 
 export interface ResultsFeed {
   connection: ConnectionState;
@@ -12,6 +57,12 @@ export interface ResultsFeed {
   trials: Trial[];
   acks: StimulationAckMessage[];
   stimulationStatus: StimulationStatus | null;
+  runtimeSnapshot: RuntimeSnapshot | null;
+  runtimeError: Error | null;
+  instanceVersion: number;
+  refreshRuntimeSnapshot: () => Promise<RuntimeSnapshot | null>;
+  actuationFault: ActuationFaultMessage | null;
+  actuationState: ActuationStateMessage | null;
   error: string | null;
 }
 
@@ -25,11 +76,25 @@ export function useResultsFeed(enabled = true): ResultsFeed {
   const [generation, setGeneration] = useState<string | null>(null);
   const [trials, setTrials] = useState<Trial[]>([]);
   const [acks, setAcks] = useState<StimulationAckMessage[]>([]);
-  const [stimulationStatus, setStimulationStatus] = useState<StimulationStatus | null>(null);
+  const [runtimeSnapshot, setRuntimeSnapshot] = useState<RuntimeSnapshot | null>(null);
+  const [runtimeError, setRuntimeError] = useState<Error | null>(null);
+  const [instanceVersion, setInstanceVersion] = useState(0);
+  const [actuationFault, setActuationFault] = useState<ActuationFaultMessage | null>(null);
+  const [actuationState, setActuationState] = useState<ActuationStateMessage | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [refreshHolder] = useState<{ fn: () => Promise<RuntimeSnapshot | null> }>(() => ({
+    fn: async () => null,
+  }));
+  const [refreshRuntimeSnapshot] = useState<() => Promise<RuntimeSnapshot | null>>(
+    () => () => refreshHolder.fn(),
+  );
 
   useEffect(() => {
-    if (!enabled) { setConnection("closed"); return; }
+    if (!enabled) {
+      setConnection("closed");
+      refreshHolder.fn = async () => null;
+      return;
+    }
     let alive = true;
     let ws: ResultsSocket | null = null;
     let socketOpen = false;
@@ -37,6 +102,8 @@ export function useResultsFeed(enabled = true): ResultsFeed {
     let snapshotGeneration = 0;
     let currentGeneration: string | null = null;
     let currentTrials = new Map<number, Trial>();
+    let runtimeState: RuntimeSnapshotState = { snapshot: null, epoch: 0 };
+    let runtimeFetchSequence = 0;
     let backoff = 1000;
     let reconnectTimer: ReturnType<typeof setTimeout>;
     let lastMsgAt = Date.now();
@@ -66,6 +133,54 @@ export function useResultsFeed(enabled = true): ResultsFeed {
         if (alive && request === snapshotGeneration) setError(errorMessage(cause));
       }
     };
+    const applyRuntimeSnapshot = (
+      incoming: RuntimeSnapshot,
+      source: "push" | "get",
+      requestEpoch?: number,
+    ): RuntimeSnapshot | null => {
+      const { next, accepted, instanceChanged } = reconcileRuntimeSnapshot(
+        runtimeState,
+        incoming,
+        source,
+        requestEpoch,
+      );
+      if (!accepted) return runtimeState.snapshot;
+      const previousGeneration = runtimeState.snapshot?.runtime?.generation ?? null;
+      const hadSnapshot = runtimeState.snapshot !== null;
+      runtimeState = next;
+      if (source === "push") runtimeFetchSequence += 1;
+      setRuntimeSnapshot(incoming);
+      setRuntimeError(null);
+      if (instanceChanged) {
+        setInstanceVersion((count) => count + 1);
+        setActuationFault(null);
+        setActuationState(null);
+        if (socketOpen) void resync();
+      } else if (
+        socketOpen &&
+        hadSnapshot &&
+        incoming.runtime &&
+        incoming.runtime.generation !== previousGeneration
+      ) {
+        void resync();
+      }
+      return incoming;
+    };
+    const fetchRuntimeSnapshot = async (): Promise<RuntimeSnapshot | null> => {
+      const requestEpoch = runtimeState.epoch;
+      const sequence = ++runtimeFetchSequence;
+      try {
+        const snapshot = await api.runtimeSnapshot();
+        if (!alive || !snapshot) return runtimeState.snapshot;
+        return applyRuntimeSnapshot(snapshot, "get", requestEpoch);
+      } catch (cause) {
+        if (alive && sequence === runtimeFetchSequence && requestEpoch >= runtimeState.epoch) {
+          setRuntimeError(cause instanceof Error ? cause : new Error(errorMessage(cause)));
+        }
+        return null;
+      }
+    };
+    refreshHolder.fn = fetchRuntimeSnapshot;
 
     // Also observe engine restarts when no decoded trial has arrived yet.
     const snapshotTimer = setInterval(() => {
@@ -83,7 +198,10 @@ export function useResultsFeed(enabled = true): ResultsFeed {
           socketOpen = true;
           backoff = 1000;
           lastMsgAt = Date.now();
+          // Reject any GET initiated before this socket opened/reconnected.
+          runtimeState = { snapshot: runtimeState.snapshot, epoch: runtimeState.epoch + 1 };
           setConnection("open");
+          void fetchRuntimeSnapshot();
           void resync();
           return;
         }
@@ -125,8 +243,14 @@ export function useResultsFeed(enabled = true): ResultsFeed {
           case "StimulationAck":
             setAcks((previous) => [msg, ...previous].slice(0, MAX_ACKS));
             break;
-          case "StimulationStatus":
-            setStimulationStatus(msg.data);
+          case "RuntimeStateChanged":
+            applyRuntimeSnapshot(msg.data, "push");
+            break;
+          case "ActuationFault":
+            setActuationFault(msg);
+            break;
+          case "ActuationState":
+            setActuationState(msg);
             break;
           case "Ping":
             break;
@@ -135,13 +259,28 @@ export function useResultsFeed(enabled = true): ResultsFeed {
     };
 
     connect();
+    void fetchRuntimeSnapshot();
     return () => {
       alive = false;
+      refreshHolder.fn = async () => null;
       clearTimeout(reconnectTimer);
       clearInterval(snapshotTimer);
       ws?.close();
     };
   }, [enabled]);
 
-  return { connection, generation, trials, acks, stimulationStatus, error };
+  return {
+    connection,
+    generation,
+    trials,
+    acks,
+    stimulationStatus: runtimeSnapshot?.stimulation ?? null,
+    runtimeSnapshot,
+    runtimeError,
+    instanceVersion,
+    refreshRuntimeSnapshot,
+    actuationFault,
+    actuationState,
+    error,
+  };
 }

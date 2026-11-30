@@ -6,7 +6,7 @@ import { createServer } from "vite";
 
 const server = await createServer({ server: { middlewareMode: true, hmr: false, ws: false, watch: null } });
 after(() => server.close());
-const { EpochProcessing } = await server.ssrLoadModule("/src/EpochProcessing.tsx");
+const { EpochProcessing } = await server.ssrLoadModule("/src/features/results/EpochProcessing.tsx");
 const { api } = await server.ssrLoadModule("/src/api/client.ts");
 const { translate } = await server.ssrLoadModule("/src/i18n.tsx");
 const english = { language: "en", t: (key, params) => translate("en", key, params) };

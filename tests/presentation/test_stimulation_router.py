@@ -149,3 +149,215 @@ def test_stimulation_stop_targets_only_stimulation_module(api_client, stimulatio
         response = api_client.post("/api/v1/stimulation/stop")
     assert response.status_code == 200
     operation.assert_called_once_with()
+
+
+def _make_async_stimulation_app(*, timeout_s: float = 0.2):
+    import asyncio
+    from omnibci.application.commands.stimulation_commands import StartStimulationCommand
+    from omnibci.application.events import CommandResult
+    from omnibci.application.runtime_admission import RuntimeAdmission
+    from omnibci.application.services.command_result_service import CommandResultBroker
+    from omnibci.application.services.stimulation_service import StimulationAppService
+    from omnibci.presentation.dependencies import get_stimulation_service
+    from omnibci.presentation.main import create_app
+    from omnibci.shared.events import Event, EventType
+
+    admission = RuntimeAdmission()
+    dispatched: list[Event] = []
+    dispatched_events: list[asyncio.Event] = []
+
+    class _FakeStimulationHost:
+        is_ready = True
+
+        def is_command_ready(self, _event_type):
+            return True
+
+        def is_peer_connected(self, role):
+            return role == "stimulation"
+
+        def is_peer_ready(self, role):
+            return role == "stimulation"
+
+        async def cancel_unaccepted_peer_async(self, _role):
+            return False
+
+        async def close_peer(self, _role):
+            pass
+
+        def ensure_peer_ready_sync(self, _role, _snapshot):
+            pass
+
+        async def ensure_peer_ready(self, _role, _snapshot):
+            pass
+
+        def dispatch(self, event: Event):
+            dispatched.append(event)
+            for waiter in list(dispatched_events):
+                waiter.set()
+
+    host = _FakeStimulationHost()
+    broker = CommandResultBroker(host, timeout_s=timeout_s, admission=admission, dispatcher_name="Stimulation")
+    snapshot = {
+        "CONFIG.module_revisions": {"stimulation": "a" * 64},
+        "STIMULATION.auto_spawn": False,
+    }
+    service = StimulationAppService(host, None, broker, admission, snapshot_provider=lambda: snapshot)
+    service.handle_start_stimulation(StartStimulationCommand(), settings_snapshot=snapshot)
+
+    app = create_app()
+    app.dependency_overrides[get_stimulation_service] = lambda: service
+
+    async def wait_dispatched(count: int) -> None:
+        while len(dispatched) < count:
+            flag = asyncio.Event()
+            dispatched_events.append(flag)
+            try:
+                if len(dispatched) >= count:
+                    return
+                await asyncio.wait_for(flag.wait(), timeout=1.0)
+            finally:
+                dispatched_events.remove(flag)
+
+    def complete(index: int, *, ok: bool = True) -> None:
+        event = dispatched[index]
+        req = event.data
+        broker.on_result(Event(
+            EventType.CommandResult,
+            CommandResult(command_id=req.command_id, command=event.type.name, ok=ok),
+        ))
+
+    return app, service, broker, admission, dispatched, wait_dispatched, complete
+
+
+@pytest.mark.asyncio
+async def test_cancelled_trial_request_stays_tracked_until_receipt_before_allowing_next_trial():
+    import asyncio
+    import httpx
+
+    app, _service, broker, admission, dispatched, wait_dispatched, complete = _make_async_stimulation_app(timeout_s=0.5)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        req1 = asyncio.create_task(
+            client.post("/api/v1/stimulation/trial/start", json={"n_trials": 1, "trial_params": [{"event_id": 1}]}),
+        )
+        await wait_dispatched(1)
+        assert broker.pending_count == 1
+
+        req1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await req1
+
+        # Broker must still track the dispatched trial and hold the command lock.
+        assert broker.pending_count == 1
+        req2 = asyncio.create_task(
+            client.post("/api/v1/stimulation/trial/start", json={"n_trials": 1, "trial_params": [{"event_id": 2}]}),
+        )
+        await asyncio.sleep(0.03)
+        assert len(dispatched) == 1
+        assert not req2.done()
+
+        # Delivering the first receipt releases the lock so the second trial can run.
+        complete(0, ok=True)
+        await wait_dispatched(2)
+        complete(1, ok=True)
+        resp2 = await asyncio.wait_for(req2, timeout=1.0)
+        assert resp2.status_code == 200
+        assert broker.pending_count == 0
+        assert not admission.recovery_required
+
+
+@pytest.mark.asyncio
+async def test_cancelled_trial_request_timeout_quarantines_and_blocks_subsequent_trial():
+    import asyncio
+    import httpx
+
+    app, _service, broker, admission, dispatched, wait_dispatched, _complete = _make_async_stimulation_app(timeout_s=0.1)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        req1 = asyncio.create_task(
+            client.post("/api/v1/stimulation/trial/start", json={"n_trials": 1, "trial_params": [{"event_id": 1}]}),
+        )
+        await wait_dispatched(1)
+
+        req1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await req1
+
+        # A second trial arriving before timeout must wait and then be rejected once quarantine activates.
+        req2 = asyncio.create_task(
+            client.post("/api/v1/stimulation/trial/start", json={"n_trials": 1, "trial_params": [{"event_id": 2}]}),
+        )
+        resp2 = await asyncio.wait_for(req2, timeout=1.0)
+        assert resp2.status_code == 409
+        assert len(dispatched) == 1
+        assert admission.requires_recovery("stimulation") is True
+        assert "stimulation" in admission.recovery_status
+        assert broker.pending_count == 0
+
+
+@pytest.mark.asyncio
+async def test_queued_trial_cancelled_before_dispatch_never_sends_command():
+    import asyncio
+    import httpx
+
+    app, _service, broker, admission, dispatched, wait_dispatched, complete = _make_async_stimulation_app(timeout_s=0.5)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        req1 = asyncio.create_task(
+            client.post("/api/v1/stimulation/trial/start", json={"n_trials": 1, "trial_params": [{"event_id": 1}]}),
+        )
+        await wait_dispatched(1)
+
+        req2 = asyncio.create_task(
+            client.post("/api/v1/stimulation/trial/start", json={"n_trials": 1, "trial_params": [{"event_id": 2}]}),
+        )
+        await asyncio.sleep(0.03)
+        assert len(dispatched) == 1
+
+        req2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await req2
+
+        complete(0, ok=True)
+        resp1 = await asyncio.wait_for(req1, timeout=1.0)
+        assert resp1.status_code == 200
+        await asyncio.sleep(0.03)
+        assert len(dispatched) == 1
+        assert broker.pending_count == 0
+        assert not admission.recovery_required
+
+
+@pytest.mark.asyncio
+async def test_cancelled_trial_timeout_quarantines_alone_and_stop_waits_for_settlement():
+    import asyncio
+    import httpx
+    from omnibci.shared.events import EventType
+
+    app, _service, broker, admission, dispatched, wait_dispatched, complete = _make_async_stimulation_app(timeout_s=0.12)
+    quarantine_events: list[dict] = []
+    admission.add_state_listener(lambda: quarantine_events.append(dict(admission.recovery_status)))
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        req1 = asyncio.create_task(
+            client.post("/api/v1/stimulation/trial/start", json={"n_trials": 1, "trial_params": [{"event_id": 1}]}),
+        )
+        await wait_dispatched(1)
+
+        req1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await req1
+
+        # Stop arrives while the cancelled StartStimTrial is still waiting for its receipt.
+        stop_req = asyncio.create_task(client.post("/api/v1/stimulation/stop"))
+        await asyncio.sleep(0.03)
+        # StopStimulation must wait until StartStimTrial settles or times out.
+        assert [event.type for event in dispatched] == [EventType.StartStimTrial]
+        assert not stop_req.done()
+
+        # Once StartStimTrial times out, stimulation quarantines and StopStimulation proceeds as recovery.
+        await wait_dispatched(2)
+        assert [event.type for event in dispatched] == [EventType.StartStimTrial, EventType.StopStimulation]
+        assert any("stimulation" in state and state["stimulation"] for state in quarantine_events)
+
+        complete(1, ok=True)
+        stop_resp = await asyncio.wait_for(stop_req, timeout=1.0)
+        assert stop_resp.status_code == 200
+        assert not admission.recovery_required
+        assert broker.pending_count == 0

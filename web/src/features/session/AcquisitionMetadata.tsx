@@ -1,10 +1,10 @@
 /** Source observations, dimension schema helpers, and experiment expectation comparison. */
-import { useI18n, type Translate } from "./i18n";
-import type { DataSourceMetadata } from "./api/client";
-import { SchemaForm, normalizedParameters, sameParameters, type ConfigurationSchema } from "./SchemaForm";
-import { selectionKey, type ModuleActivation } from "./api/plugin-config";
-import type { RuntimeConfiguration } from "./hooks/useRuntimeConfiguration";
-import type { AcquisitionController } from "./hooks/useAcquisition";
+import { useI18n, type Translate } from "../../i18n";
+import type { DataSourceMetadata } from "../../api/client";
+import { SchemaForm, normalizedParameters, sameParameters, type ConfigurationSchema } from "../../shared/ui/SchemaForm";
+import { selectionKey, type ModuleActivation } from "../../api/plugin-config";
+import type { RuntimeConfiguration } from "../../hooks/useRuntimeConfiguration";
+import type { AcquisitionController } from "../../hooks/useAcquisition";
 import "./AcquisitionMetadata.css";
 
 const displayValue = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value);

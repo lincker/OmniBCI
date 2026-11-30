@@ -129,6 +129,8 @@ export interface DerivedModuleLabels {
   engineLinked: boolean;
   waitingForEngine: boolean;
   restartNeeded: boolean;
+  recoveryReason: string | null;
+  faultNotice: string | null;
   startLabel: TranslationKey;
   stopLabel: TranslationKey;
   startReason: string | null;
@@ -140,6 +142,10 @@ export interface DerivedModuleLabels {
   readingLabel: string;
   progress: string | null;
   heading: string;
+}
+
+function formatActuationFault(fault: NonNullable<ActuationStatus["last_fault"]>): string {
+  return fault.message ? `${fault.code}: ${fault.message}` : fault.code;
 }
 
 export function validateModuleEntries(
@@ -322,7 +328,17 @@ export function deriveModuleState(input: ModuleDerivationInput): DerivedModuleLa
         ? deriveProcessingActions(roleCtx)
         : deriveIndependentOutputActions(roleCtx);
 
-  const status = !confirmed ? t("runtime.statusUnknown")
+  const lastActuationFault = name === "actuation" ? actuation.data?.last_fault ?? null : null;
+  const recoveryReason =
+    runtimeStatus?.recovery?.[name] ??
+    (lastActuationFault?.quarantined ? formatActuationFault(lastActuationFault) : null);
+  const faultNotice =
+    !recoveryReason && lastActuationFault && !lastActuationFault.quarantined
+      ? formatActuationFault(lastActuationFault)
+      : null;
+
+  const status = name === "actuation" && recoveryReason ? t("session.recoveryNeeded")
+    : !confirmed ? t("runtime.statusUnknown")
     : active ? t(name === "acquisition" ? "run.sourceConnected" : "run.running")
       : name === "acquisition" ? t("run.sourceNotConnected")
         : !isIndependentModule(name) && !running ? t("runtime.stopped")
@@ -348,6 +364,8 @@ export function deriveModuleState(input: ModuleDerivationInput): DerivedModuleLa
     engineLinked,
     waitingForEngine,
     restartNeeded,
+    recoveryReason,
+    faultNotice,
     ...actions,
     notice: !changed && (isIndependentModule(name) || running) && noticeKey ? t(noticeKey) : null,
     reading: running && !!acquisition.data?.streaming,

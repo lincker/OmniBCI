@@ -3,7 +3,7 @@ import { useState } from "react";
 import type { ConfigurationModule } from "../../api/plugin-config";
 import { useI18n } from "../../i18n";
 import { Popover, StatusRing } from "../../shared/ui";
-import { WorkbenchIcon as Icon } from "../../WorkbenchIcon";
+import { WorkbenchIcon as Icon } from "../../shared/ui/WorkbenchIcon";
 import { usePreflight, type PreflightView } from "./usePreflight";
 
 export function PreflightPopover({

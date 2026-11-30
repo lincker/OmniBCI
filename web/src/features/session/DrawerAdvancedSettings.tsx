@@ -1,6 +1,6 @@
 /** Collapsible module host settings and revision history inside ConfigDrawer. */
 import type { ConfigurationModule, PluginProfile } from "../../api/plugin-config";
-import { ConfigurationHistory } from "../../ConfigurationHistory";
+import { ConfigurationHistory } from "./ConfigurationHistory";
 import type { CurrentConfigurationController } from "../../hooks/useCurrentConfiguration";
 import type { RuntimeConfiguration } from "../../hooks/useRuntimeConfiguration";
 import { useI18n } from "../../i18n";

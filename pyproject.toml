@@ -190,3 +190,20 @@ name = "Independent output application services must not depend on the Engine se
 type = "forbidden"
 source_modules = ["omnibci.application.services.stimulation_service", "omnibci.application.services.actuation_service"]
 forbidden_modules = ["omnibci.application.services.engine_service"]
+
+[[tool.importlinter.contracts]]
+name = "Infrastructure must not depend on application services"
+type = "forbidden"
+source_modules = ["omnibci.infrastructure"]
+forbidden_modules = [
+    "omnibci.application.services",
+    "omnibci.application.plugin_management.market_service",
+    "omnibci.application.plugin_management.package_service",
+    "omnibci.application.configuration.service",
+]
+
+[[tool.importlinter.contracts]]
+name = "Presentation routers and dependencies must not depend on infrastructure"
+type = "forbidden"
+source_modules = ["omnibci.presentation.routers", "omnibci.presentation.dependencies"]
+forbidden_modules = ["omnibci.infrastructure"]

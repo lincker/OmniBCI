@@ -12,13 +12,17 @@ exceptions are not guaranteed to be pickleable.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
 import logging
 import math
+from multiprocessing import connection as mp_connection, parent_process, process as mp_process
+from pathlib import Path
+import signal
 import sys
-from threading import RLock
+from threading import Event, RLock, Thread, current_thread, main_thread
 import time
 from typing import Any, Callable
 
@@ -28,6 +32,7 @@ from omnibci.application.configuration.definitions import (
 )
 from omnibci.application.plugin_management.execution import PluginExecutionReceipt
 from omnibci.infrastructure.plugin_management.preparation import execution_receipt
+from omnibci.infrastructure.storage import worker_root_locks
 
 logger = logging.getLogger(__name__)
 
@@ -297,6 +302,62 @@ def wait_for_startup_report(
             )
 
 
+@contextmanager
+def ignore_console_interrupts():
+    """Defer console Ctrl+C and Ctrl+Break handling to the owning host process."""
+    if current_thread() is not main_thread():
+        yield
+        return
+    previous = {}
+    for name in ("SIGINT", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            previous[sig] = signal.signal(sig, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+@contextmanager
+def managed_worker_lifetime(module: str, roots: tuple[Path, ...], stop_event=None):
+    """Retain both roots through teardown and expose a process-local stop signal."""
+    with worker_root_locks(roots, module):
+        parent = parent_process()
+        if parent is None:
+            yield stop_event
+            return
+        # Recheck after taking both locks. A delayed spawn from a dead controller
+        # must never open a device after its replacement has probed these locks.
+        if not parent.is_alive():
+            raise RuntimeError("Controller exited before worker startup")
+        stopped = Event()
+
+        def watch_parent():
+            parent.join()
+            stopped.set()
+
+        def watch_stop():
+            # Registering a multiprocessing.Event waiter here would strand a
+            # dead waiter if the worker exited through another shutdown path.
+            while not stopped.is_set():
+                if stop_event.is_set():
+                    stopped.set()
+                    return
+                stopped.wait(_POLL_INTERVAL_S)
+
+        # Parent death must wake the worker even if the shared event's lock was
+        # held by the controller when it died.
+        Thread(target=watch_parent, name=f"{module}-parent-exit", daemon=True).start()
+        if stop_event is not None:
+            Thread(target=watch_stop, name=f"{module}-stop", daemon=True).start()
+        try:
+            yield stopped
+        finally:
+            stopped.set()
+
+
 def run_managed_child(
     app_factory: Callable[..., Any],
     *,
@@ -305,36 +366,39 @@ def run_managed_child(
     stop_event: Any = None,
     startup_connection: Any = None,
     settings_snapshot: dict,
+    controller_roots: tuple[Path, ...] = (),
 ) -> None:
     """Run a spawned output-host application with structured startup reporting."""
-    reporter = (
-        StartupReporter(
-            startup_connection,
-            component=component,
-            module_revisions={module: settings_snapshot.get("CONFIG.module_revisions", {}).get(module)},
-            engine_revision=settings_snapshot.get("CONFIG.engine_revision"),
-            generation=settings_snapshot.get("CONFIG.generation"),
+    with ignore_console_interrupts():
+        reporter = (
+            StartupReporter(
+                startup_connection,
+                component=component,
+                module_revisions={module: settings_snapshot.get("CONFIG.module_revisions", {}).get(module)},
+                engine_revision=settings_snapshot.get("CONFIG.engine_revision"),
+                generation=settings_snapshot.get("CONFIG.generation"),
+            )
+            if startup_connection is not None
+            else None
         )
-        if startup_connection is not None
-        else None
-    )
-    app = None
-    try:
-        kwargs = {"stop_event": stop_event, "settings_snapshot": settings_snapshot}
-        if reporter is not None:
-            kwargs["startup_reporter"] = reporter
-        app = app_factory(**kwargs)
-        app.run()
-    except BaseException as exc:
-        if reporter is not None:
-            reporter.failed("entrypoint", exc)
-        if getattr(app, "cleanup_confirmed", False) is True:
-            logger.exception("%s subprocess failed with confirmed cleanup", component)
-            raise SystemExit(CLEAN_FAILURE_EXITCODE) from exc
-        raise
-    finally:
-        if reporter is not None:
-            reporter.close()
+        app = None
+        try:
+            with managed_worker_lifetime(module, controller_roots, stop_event) as stopped:
+                kwargs = {"stop_event": stopped, "settings_snapshot": settings_snapshot}
+                if reporter is not None:
+                    kwargs["startup_reporter"] = reporter
+                app = app_factory(**kwargs)
+                app.run()
+        except BaseException as exc:
+            if reporter is not None:
+                reporter.failed("entrypoint", exc)
+            if getattr(app, "cleanup_confirmed", False) is True:
+                logger.exception("%s subprocess failed with confirmed cleanup", component)
+                raise SystemExit(CLEAN_FAILURE_EXITCODE) from exc
+            raise
+        finally:
+            if reporter is not None:
+                reporter.close()
 
 
 class ManagedOutputProcessManager:
@@ -363,11 +427,13 @@ class ManagedOutputProcessManager:
         startup_timeout_s: float | None = None,
         allow_process_termination: bool = True,
         record_execution=None,
+        controller_roots: tuple[Path, ...] = (),
     ) -> None:
         timeout = self._STARTUP_TIMEOUT_S if startup_timeout_s is None else startup_timeout_s
         if timeout <= 0:
             raise ValueError("startup_timeout_s must be greater than zero")
         self._record_execution = record_execution
+        self._controller_roots = controller_roots
         self._auto_spawn = True
         self._settings_snapshot: dict | None = None
         self.execution_receipt = None
@@ -379,10 +445,96 @@ class ManagedOutputProcessManager:
         self._selection: str | None = None
         self._state = ChildProcessState.STOPPED
         self._cleanup_error: str | None = None
+        self._exit_listener: Callable[[], None] | None = None
+        self._exit_watcher: Thread | None = None
+        self._exit_cancel: Event | None = None
+        self._exit_cancel_send: Any = None
+        self._exit_cancel_recv: Any = None
         # Synchronous API routes may run concurrently in a thread pool. The
         # re-entrant lock also permits start() to reuse the single stop path
         # when a plugin change requires a restart.
         self._lifecycle_lock = RLock()
+
+    def set_exit_listener(self, callback: Callable[[], None] | None) -> None:
+        """Register a non-blocking callback invoked when a READY child exits unexpectedly."""
+        with self._lifecycle_lock:
+            self._exit_listener = callback
+            if (callback is not None and self._state is ChildProcessState.READY
+                    and self._process is not None and self._exit_watcher is None):
+                self._start_exit_watcher_locked(self._process)
+
+    def _start_exit_watcher_locked(self, process: Any) -> None:
+        if self._exit_listener is None:
+            return
+        self._stop_exit_watcher()
+        cancel = Event()
+        if isinstance(process, mp_process.BaseProcess) and getattr(process, "sentinel", None) is not None:
+            cancel_recv, cancel_send = mp_connection.Pipe(duplex=False)
+            self._exit_cancel = cancel
+            self._exit_cancel_recv = cancel_recv
+            self._exit_cancel_send = cancel_send
+
+            def watch() -> None:
+                try:
+                    ready = mp_connection.wait([process.sentinel, cancel_recv])
+                except (OSError, ValueError):
+                    return
+                if cancel.is_set() or cancel_recv in ready:
+                    return
+                if process.sentinel in ready:
+                    listener = self._exit_listener
+                    if listener is not None and not cancel.is_set():
+                        try:
+                            listener()
+                        except Exception:
+                            logger.exception("%s exit listener failed", self._COMPONENT_NAME)
+        else:
+            self._exit_cancel = cancel
+            self._exit_cancel_recv = None
+            self._exit_cancel_send = None
+
+            def watch() -> None:
+                while not cancel.wait(0.05):
+                    if not process.is_alive():
+                        listener = self._exit_listener
+                        if listener is not None and not cancel.is_set():
+                            try:
+                                listener()
+                            except Exception:
+                                logger.exception("%s exit listener failed", self._COMPONENT_NAME)
+                        return
+
+        watcher = Thread(target=watch, name=f"{self._PROCESS_NAME}-watch", daemon=True)
+        self._exit_watcher = watcher
+        watcher.start()
+
+    def _stop_exit_watcher(self) -> None:
+        cancel = self._exit_cancel
+        send = self._exit_cancel_send
+        recv = self._exit_cancel_recv
+        watcher = self._exit_watcher
+        self._exit_cancel = None
+        self._exit_cancel_send = None
+        self._exit_cancel_recv = None
+        self._exit_watcher = None
+        if cancel is not None:
+            cancel.set()
+        if send is not None:
+            try:
+                send.send_bytes(b"1")
+            except OSError:
+                pass
+            try:
+                send.close()
+            except OSError:
+                pass
+        if watcher is not None and watcher is not current_thread():
+            watcher.join(timeout=1.0)
+        if recv is not None:
+            try:
+                recv.close()
+            except OSError:
+                pass
 
     def _configured_selection(self, snapshot: dict) -> str | None:
         raise NotImplementedError
@@ -467,7 +619,10 @@ class ManagedOutputProcessManager:
         process = mp_ctx.Process(
             target=self._process_target(),
             args=(stop_event, startup_sender),
-            kwargs={"settings_snapshot": module_runtime_settings(snapshot, self._MODULE_NAME)},
+            kwargs={
+                "settings_snapshot": module_runtime_settings(snapshot, self._MODULE_NAME),
+                "controller_roots": self._controller_roots,
+            },
             name=self._PROCESS_NAME,
             daemon=self._allow_process_termination,
         )
@@ -538,6 +693,7 @@ class ManagedOutputProcessManager:
 
         self.execution_receipt = report.execution
         self._state = ChildProcessState.READY
+        self._start_exit_watcher_locked(process)
         logger.info(
             "%s subprocess ready (pid=%s, %s=%s)",
             self._COMPONENT_NAME,
@@ -556,6 +712,7 @@ class ManagedOutputProcessManager:
         *,
         final_state: ChildProcessState = ChildProcessState.STOPPED,
     ) -> None:
+        self._stop_exit_watcher()
         process = self._process
         if process is None:
             self._close_startup_receiver()

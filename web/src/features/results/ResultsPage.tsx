@@ -1,11 +1,11 @@
 /** Consolidated Results page: decoded trials, paginated epochs, and stimulation acks. */
 import { useConsole } from "../../app/ConsoleProvider";
-import { EpochProcessing } from "../../EpochProcessing";
+import { EpochProcessing } from "./EpochProcessing";
 import { MAX_ACKS } from "../../hooks/useResultsFeed";
 import { useI18n } from "../../i18n";
 import { Disclosure } from "../../shared/ui";
-import { TrialResults } from "../../TrialResults";
-import { WorkbenchIcon as Icon } from "../../WorkbenchIcon";
+import { TrialResults } from "./TrialResults";
+import { WorkbenchIcon as Icon } from "../../shared/ui/WorkbenchIcon";
 
 export function ResultsPage({ onOpenSession }: { onOpenSession: () => void }) {
   const { t } = useI18n();

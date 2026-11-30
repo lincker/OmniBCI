@@ -1,48 +1,39 @@
 /**
  * WebSocket message types for /api/v1/ws/results.
  *
- * Hand-written mirror of omnibci/presentation/schemas/ws.py (WsMessage union).
- * Kept manually because WebSocket payloads are not part of the OpenAPI spec;
- * the shape is protected on the server by the contract-freeze tests.
- * If schemas/ws.py changes, update this file in the same commit.
- *
- * Server → client only. The top-level `event` field is the discriminator.
+ * Auto-generated from docs/openapi.json (omnibci/presentation/schemas/ws.py).
+ * Do not edit manually — run `npm --workspace web run codegen`.
  */
+import type { components } from "./rest-types";
+import type { RuntimeSnapshot } from "./client";
 
-/** Engine decoded one trial in the current engine generation. */
-interface TrialCompletedMessage {
-  event: "TrialCompleted";
-  generation: string;
-  trial_number: number;
-  processing_revision?: string | null;
-  acquisition_revision?: string | null;
-  target_id: number;
-  event_id: number;
-  confidence: number | null;
-  forced: boolean;
-  /** ISO 8601 UTC */
-  produced_at: string;
-}
+type S = components["schemas"];
 
-/** Stimulation process acknowledged a command (relayed engine → WS). */
-export interface StimulationAckMessage {
-  event: "StimulationAck";
-  command: string;
-  trial_params: Record<string, unknown> | null;
-  status: string;
-  message: string | null;
-}
+export type RuntimeStateChangedMessage = Omit<S["RuntimeStateChangedMessage"], "data"> & {
+  data: RuntimeSnapshot;
+};
+export type TrialCompletedMessage = S["TrialCompletedMessage"];
+export type StimulationAckMessage = S["StimulationAckMessage"];
+export type ActuationFaultMessage = S["ActuationFaultMessage"];
+export type ActuationStateMessage = S["ActuationStateMessage"];
+export type PingMessage = S["PingMessage"];
 
-/** Server heartbeat (~15 s). No payload — resets the client staleness timer. */
-interface PingMessage {
-  event: "Ping";
-}
-
-type WsMessage =
-  | { event: "StimulationStatus"; data: import("./rest-types").components["schemas"]["StimulationStatusResponse"] }
+export type WsMessage =
+  | RuntimeStateChangedMessage
   | TrialCompletedMessage
   | StimulationAckMessage
+  | ActuationFaultMessage
+  | ActuationStateMessage
   | PingMessage;
+
+const WS_EVENTS = new Set<string>([
+  "RuntimeStateChanged",
+  "TrialCompleted",
+  "StimulationAck",
+  "ActuationFault",
+  "ActuationState",
+  "Ping",
+]);
 
 /** Type guard for incoming raw JSON. */
 export function isWsMessage(value: unknown): value is WsMessage {
@@ -50,8 +41,7 @@ export function isWsMessage(value: unknown): value is WsMessage {
     typeof value === "object" &&
     value !== null &&
     "event" in value &&
-    ["TrialCompleted", "StimulationAck", "Ping", "StimulationStatus"].includes(
-      (value as { event: string }).event,
-    )
+    typeof (value as { event: unknown }).event === "string" &&
+    WS_EVENTS.has((value as { event: string }).event)
   );
 }

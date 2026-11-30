@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef, type ReactNode } from "react";
-import { api } from "./api/client";
+import { api, errorMessage } from "./api/client";
 import { configurationModules, type ConfigurationModule } from "./api/plugin-config";
 import { ConsoleProvider } from "./app/ConsoleProvider";
 import { formatHashRoute, parseHashRoute, type RouteState, type SettingsPageId, type WorkspaceSpace } from "./app/routes";
@@ -11,17 +11,17 @@ import {
   SettingsNavigation,
   type Appearance,
 } from "./app/WorkspaceChrome";
-import { usePoll } from "./hooks/usePoll";
+import { useProjectedStatus } from "./hooks/usePoll";
 import { useAcquisition } from "./hooks/useAcquisition";
 import { useResultsFeed } from "./hooks/useResultsFeed";
 import { useRuntimeConfiguration } from "./hooks/useRuntimeConfiguration";
 import { useRuntimeControls } from "./hooks/useRuntimeControls";
 import { useCurrentConfiguration } from "./hooks/useCurrentConfiguration";
-import { RuntimeConfigurationStatus, RuntimeConfigurationReview } from "./RuntimeConfiguration";
-import { ConfigCard } from "./ConfigCard";
-import { ServerLogs } from "./ServerLogs";
-import { PluginMarket } from "./PluginMarket";
-import { ConfigDialog } from "./ConfigDialog";
+import { RuntimeConfigurationStatus, RuntimeConfigurationReview } from "./features/session/RuntimeConfiguration";
+import { ConfigCard } from "./features/settings/ConfigCard";
+import { ServerLogs } from "./features/settings/ServerLogs";
+import { PluginMarket } from "./features/plugins/PluginMarket";
+import { ConfigDialog } from "./shared/ui/ConfigDialog";
 import { SessionPage } from "./features/session/SessionPage";
 import { useSessionRunner } from "./features/session/useSessionRunner";
 import { ResultsPage } from "./features/results/ResultsPage";
@@ -69,23 +69,74 @@ export default function App({
 
   const host = usePlatformHost();
   const feed = useResultsFeed(connected || host.kind === "desktop");
-  const engine = usePoll(api.engineStatus);
-  const runtime = useRuntimeConfiguration();
+  const snapshot = feed.runtimeSnapshot;
+  const snapshotRevision = snapshot?.revision ?? 0;
+  const snapshotError = feed.runtimeError;
+  const projectedEngine = {
+    data: snapshot?.engine ?? null,
+    error: snapshotError,
+    revision: snapshotRevision,
+    refresh: async () => (await feed.refreshRuntimeSnapshot())?.engine ?? null,
+  };
+  const projectedRuntime = {
+    status: snapshot?.runtime ?? null,
+    error: snapshotError ? errorMessage(snapshotError) : null,
+    refresh: async () => (await feed.refreshRuntimeSnapshot())?.runtime ?? null,
+  };
+  const projectedAcquisition = {
+    data: snapshot?.acquisition ?? null,
+    error: snapshotError,
+    revision: snapshotRevision,
+    refresh: async () => (await feed.refreshRuntimeSnapshot())?.acquisition ?? null,
+  };
+  const projectedOutputs = {
+    stimulation: {
+      data: snapshot?.stimulation ?? null,
+      error: snapshotError,
+      revision: snapshotRevision,
+      refresh: async () => (await feed.refreshRuntimeSnapshot())?.stimulation ?? null,
+    },
+    actuation: {
+      data: snapshot?.actuation ?? null,
+      error: snapshotError,
+      revision: snapshotRevision,
+      refresh: async () => (await feed.refreshRuntimeSnapshot())?.actuation ?? null,
+    },
+    signal: {
+      data: snapshot?.signal ?? null,
+      error: snapshotError,
+      revision: snapshotRevision,
+      refresh: async () => (await feed.refreshRuntimeSnapshot())?.signal ?? null,
+    },
+  };
+  const engine = useProjectedStatus(api.engineStatus, projectedEngine);
+  const runtime = useRuntimeConfiguration(projectedRuntime);
   const current = useCurrentConfiguration(runtime.status?.accepted, runtime.completedRestorations);
-  const acquisition = useAcquisition(runtime, engine.refresh, current);
-  const runtimeControls = useRuntimeControls(runtime, current, acquisition, engine, feed.stimulationStatus);
+  const acquisition = useAcquisition(runtime, engine.refresh, current, projectedAcquisition);
+  const runtimeControls = useRuntimeControls(runtime, current, acquisition, engine, {
+    stimulationStatus: feed.stimulationStatus,
+    actuationFault: feed.actuationFault,
+    actuationState: feed.actuationState,
+    refreshSnapshot: feed.refreshRuntimeSnapshot,
+    projected: projectedOutputs,
+  });
   const baseConsole = { connected, engine, runtime, current, acquisition, runtimeControls, feed };
   const runner = useSessionRunner(baseConsole);
   const consoleValue = { ...baseConsole, runner };
 
   useEffect(() => {
     if (connected && !wasConnected.current) {
-      void engine.refresh();
-      void runtime.refresh();
+      void feed.refreshRuntimeSnapshot();
       for (const mod of configurationModules) void current.reload(mod);
     }
     wasConnected.current = connected;
-  }, [connected, engine.refresh, runtime.refresh, current.reload]);
+  }, [connected, feed.refreshRuntimeSnapshot, current.reload]);
+
+  useEffect(() => {
+    if (feed.instanceVersion > 0) {
+      for (const mod of configurationModules) void current.reload(mod);
+    }
+  }, [feed.instanceVersion, current.reload]);
 
   const spaceLabel =
     route.space === "session" ? "app.session"

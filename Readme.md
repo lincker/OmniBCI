@@ -12,66 +12,59 @@
 
 OmniBCI is a cross-platform brain-computer interface (BCI) framework for EEG
 acquisition, real-time signal processing, visual stimulation, external-device
-control, and browser-based system management. Data sources, decoding algorithms,
-stimulation paradigms, and effectors can be extended through plugins. The system
-runs on Windows, macOS, and Linux.
+actuation, and unified Web and Electron desktop operation. Data sources, epoch
+detectors, preprocessing filters, decoders, stimulation paradigms, triggers, and
+effectors can be extended through Plugin API v1 packages. The system runs on
+Windows, macOS, and Linux.
 
 ## Features
 
 - File playback and multiple EEG acquisition devices.
 - Pluggable epoch boundary detection, preprocessing filters, and decoding algorithms.
-- Visual stimulation in an independent process.
-- External-device control through effector plugins.
-- A REST API, real-time WebSocket results, and a React web console.
-- Automatic subprocess management on one machine or distributed stimulation
-  and actuation across multiple machines.
+- Visual stimulation in an independent OpenGL process or remote display node.
+- External-device actuation through serialized effector plugins.
+- A FastAPI REST + WebSocket server shared by a React web console (`web/`) and an
+  Electron desktop app (`desktop/`).
+- Managed single-machine subprocesses or distributed stimulation and actuation
+  across multiple machines.
 
 ## System Architecture
 
 ### Subsystem View
 
 ```text
-+-------------------+       REST / WebSocket       +-------------------+
-| React Web Console | <--------------------------> | FastAPI           |
-+-------------------+                              +---------+---------+
-                                                            |
-                                                  control / status
-                                                            |
-                                                            v
-+---------------+  EEG  +---------------+  chunks  +----------------+
-| Data Provider | ----> | Acquisition   | -------> | NeuroEngine    |
-| device / file |       | connect/stream|          | epoch/filter/  |
-+---------------+       +---------------+          | decode         |
-                                                  +-------+--------+
-                                                          |
-                                  +-----------------------+-----------------------+
-                                  |                                               |
-                         trial control / feedback                    commands / state / acks
-                         (bidirectional TCP IPC)                      (bidirectional TCP IPC)
-                                  |                                               |
-                                  v                                               v
-                       +--------------------+                          +--------------------+
-                       | Stimulation        |                          | Actuation          |
-                       | paradigm/rendering |                          | validation/effector|
-                       +--------------------+                          +---------+----------+
-                                                                                |
-                                                                        actions / feedback
-                                                                                |
-                                                                                v
-                                                                      +--------------------+
-                                                                      | External Device    |
-                                                                      +--------------------+
++-------------------------------+   REST / WebSocket    +-------------------------------+
+| Web Console / Electron App    | <-------------------> | FastAPI Presentation Layer    |
++-------------------------------+                       +---------------+---------------+
+                                                                        |
+                                   +------------------------------------+--------------------+
+                                   |                                                         |
+                         data-plane orchestration                                  output sessions (IpcRuntime)
+                                   |                                                         |
+                                   v                                                         v
++---------------+  EEG  +--------------------+  chunks  +--------------------+    +--------------------+
+| Signal Source | ----> | AcquisitionWorker  | -------> | SignalProcessing   |    | Framed TCP Peers   |
+| device / file |       | connect / preview  |          | epoch/filter/decode|    +---------+----------+
++---------------+       +--------------------+          +---------+----------+              |
+                                                                  |             +-----------+-----------+
+                                                            TrialCompleted      |                       |
+                                                          (closed-loop link)    v                       v
+                                                                  +---> +---------------+       +---------------+
+                                                                        | Stimulation   |       | Actuation     |
+                                                                        | paradigm / GL |       | effector host |
+                                                                        +---------------+       +-------+-------+
+                                                                                                        |
+                                                                                                        v
+                                                                                                +---------------+
+                                                                                                | Target Device |
+                                                                                                +---------------+
 
-+------------------------------------------------------------------------------------------+
-| Plugin System: catalog -> descriptors -> loader                                         |
-| SignalSource: Data Provider        | Epoch / Filter / Decoder: NeuroEngine               |
-| Paradigm / Trigger: Stimulation      | Effector: Actuation                                 |
-+------------------------------------------------------------------------------------------+
++-------------------------------------------------------------------------------------------------------+
+| Plugin API v1 (`omnibci.sdk`): static manifest/schema catalog -> SHA-256 verified loader             |
+| SignalSource: Acquisition    | EpochDetector / Filter / Decoder: Processing                          |
+| Paradigm / Trigger: Stimulation | Effector: Actuation                                                 |
++-------------------------------------------------------------------------------------------------------+
 ```
-
-Compared with the original subsystem model, the control GUI is now split into
-a React frontend and a FastAPI boundary, while external-device control is
-represented explicitly by the Actuation subsystem.
 
 ### Code Layers
 
@@ -80,30 +73,32 @@ point inward:
 
 | Layer | Directory | Responsibility |
 | --- | --- | --- |
-| Presentation | `omnibci/presentation` | FastAPI routes, request/response schemas, WebSocket endpoints, and error mapping |
-| Application | `omnibci/application` | Use-case orchestration, commands, queries, application services, and ports |
-| Domain | `omnibci/domain` | Signal layout, channel mapping, classification results, and core plugin/port interfaces |
-| Infrastructure | `omnibci/infrastructure` | Acquisition, signal processing, IPC, process management, plugins, persistence, and external-device adapters |
-| Shared kernel | `omnibci/shared` | Cross-process event contracts and common utilities with no internal package dependencies |
-| Configuration | `omnibci/application/configuration` | Definitions, validation, Server/Engine/module settings and plugin Profiles |
-| Plugin management | `omnibci/application/plugin_management`, `omnibci/infrastructure/plugin_management` | Package catalog, manifest/schema validation, installation, and on-demand plugin loading |
-| Composition root | `omnibci/bootstrap.py` | Selects concrete implementations from configuration and assembles the object graph |
+| Presentation | `omnibci/presentation` | FastAPI routes, request/response schemas, authentication middleware, `--desktop` sidecar control, and WebSocket endpoints |
+| Application | `omnibci/application` | Use-case orchestration, commands, queries, runtime admission, configuration models, plugin package services, and outbound ports |
+| Domain | `omnibci/domain` | Signal layout, channel mapping, classification results, and core plugin/renderer ports |
+| Public SDK | `omnibci/sdk` | Canonical 18-symbol Plugin API v1 facade over domain contracts |
+| Infrastructure | `omnibci/infrastructure` | Acquisition, signal processing, `NeuroEngine`, `IpcRuntime`, process management, plugin loader/store, TOML persistence, and built-in plugins |
+| Shared kernel | `omnibci/shared` | Cross-process event contracts with zero internal package dependencies |
+| Composition root | `omnibci/bootstrap.py` | Wires concrete infrastructure implementations into application services |
+| Web console | `web/` | Shared React + TypeScript workbench (`@omnibci/web`: **Session**, **Results**, **Plugins**, **Settings**) |
+| Desktop app | `desktop/` | Electron main/preload shell (`omnibci-desktop`) and relocatable CPython 3.14 runtime packaging |
 
-The Application layer does not depend directly on Infrastructure.
-Infrastructure implements ports defined by Domain and Application, while
-concrete bindings are centralized in the composition root. The import-linter
-contracts in `pyproject.toml` continuously enforce these boundaries.
+The Application layer does not depend on Infrastructure. Infrastructure implements
+ports defined by Domain and Application, while concrete bindings are centralized in
+`omnibci/bootstrap.py`. Fifteen `import-linter` contracts in `pyproject.toml`
+continuously enforce these boundaries.
 
 ### Plugins
 
 Built-in plugins live in `omnibci/infrastructure/plugins`. The plugin catalog
-reads each plugin's `manifest.toml` without importing its Python code. Concrete
-implementations are loaded on demand at the relevant execution boundary.
+reads each plugin's `manifest.toml` and JSON Schemas without importing Python code.
+Concrete implementations are SHA-256 verified and loaded on demand inside the
+owning module process.
 
 To write a third-party Decoder, open **Plugins → Decoder developer guide**
 in the app, or read [the authoring guide](docs/decoder-plugin-development.md).
 The [executable starter](examples/decoder_plugin/) includes a commented manifest,
-Python implementation and Profile parameter schema.
+Python implementation and parameter schema.
 
 Use `omnibci-plugin validate`, `package` and `develop` for source projects; see
 [Develop an OmniBCI plugin](docs/plugin-development.md). Ordinary discovery uses
@@ -154,19 +149,21 @@ Install the visual-stimulation dependencies without development tools with:
 python -m pip install -e ".[stim]"
 ```
 
-### 2. Install the Web Console
+### 2. Install Workspace Dependencies
 
 ```bash
 npm ci
 ```
 
-### 3. Configure the Data Source
+### 3. Configure Modules and Settings
 
-After starting the server and console below, use **Setup → Acquisition** to
-choose an installed source plugin and edit its current values. Scan45, Curry8,
-and File Reader can each have multiple saved profiles. For File Reader, set
-`data_file_path` to an EEG file available on the acquisition machine. Start the
-Engine, then Connect to apply current values. Saving a reusable Profile is optional.
+After starting the server and console below, open the **Session** workspace and
+click any node on the pipeline board (**Acquisition**, **Signal Processing**,
+**Stimulation**, or **Actuation**) to open its slide-over configuration drawer.
+Scan45, Curry8, and File Reader can each have multiple saved Profiles. For File
+Reader, set `data_file_path` to an EEG file available on the server machine.
+Saving a reusable Profile is optional; module Connect/Start actions apply the
+current values directly.
 
 Shared controls are edited in **Settings → General** and use one server user
 `settings.toml`. Engine current values go directly to Review and Apply; successful
@@ -197,10 +194,8 @@ Useful endpoints:
 - OpenAPI schema: <http://127.0.0.1:8000/openapi.json>
 
 Append `--reload` during API development if automatic reloads are useful.
-Starting the API process initializes HTTP and WebSocket services without
-starting NeuroEngine or binding output ports. Start NeuroEngine explicitly
-through the web console or API to initialize shared runtime infrastructure,
-then connect Acquisition or start other modules independently.
+Starting the API process initializes HTTP, WebSocket, and `IpcRuntime` services
+without starting `NeuroEngine` or binding output ports.
 
 ### 5. Start the Web Console
 
@@ -210,106 +205,105 @@ Open another terminal:
 npm --workspace web run dev
 ```
 
-Open <http://localhost:5173> and perform these steps:
+Open <http://localhost:5173> and operate the **Session** workspace:
 
-1. Edit current source and processing parameters in Setup. Saving Profiles is optional.
-2. Start the engine. This starts shared infrastructure only.
-3. Connect the source and start Processing using their independent controls.
-4. Start reading. Triggered epochs are decoded and published directly to Run.
-5. Stop reading to drain queued samples, or let file playback reach its end.
+1. Open the **Acquisition** and **Signal Processing** drawers on the pipeline board
+   to review or edit current parameters and channel mapping. Saving Profiles is optional.
+2. Start the Session directly, or use individual controls: start the Engine
+   (initializes shared `NeuroEngine` infrastructure), connect Acquisition, and
+   start Processing.
+3. Start reading. Triggered epochs are decoded and published live to **Session**
+   and **Results** (`#results`).
+4. Stop reading to drain queued samples cleanly, or let file playback reach EOF.
 
-Stimulation and Actuation have independent start/stop controls and do not require
-Acquisition or Processing to run. Source-only reading works with Processing
-stopped. Stopping the engine stops all modules.
+Stimulation and Actuation have independent start/stop controls on `IpcRuntime` and
+do not require `NeuroEngine`, Acquisition, or Processing to run. Source-only reading
+and waveform preview work with Processing stopped. Stopping the Engine stops
+Acquisition and Processing while leaving independent Stimulation and Actuation
+sessions running.
 
-Run shows the latest 200 decoded trials for the current engine generation.
-Restarting the engine clears this view. There is no experiment Session,
-automatic raw recording, or result history export in this minimal runtime.
+**Session** and **Results** show the latest 200 decoded trials (plus full-run
+paginated closed-epoch summaries) in memory for the current Engine generation.
+Restarting the Engine clears that in-memory view. Persistent raw EEG recording and
+historical result export are not part of the minimal runtime.
 
-Open **Settings → Logs** to view recent application logs from the connected
-server. The page refreshes every five seconds while visible and also has a
-manual refresh button. It shows up to 200 lines from the last 64 KiB of the
+Open **Settings → Logs** (`#logs`) to view recent application logs from the
+connected server. The page refreshes every five seconds while visible, offers a
+manual refresh button, and reads up to 200 lines from the trailing 64 KiB of the
 current server process's log file.
 
-Vite proxies `/api` and WebSocket traffic to
-`http://127.0.0.1:8000` by default. To use a server on another machine:
+Vite proxies `/api` and WebSocket traffic to `http://127.0.0.1:8000` by default.
+To use a server on another machine:
 
 ```bash
 VITE_SERVER=http://192.168.1.10:8000 npm --workspace web run dev
 ```
 
-The desktop can use this same Server: choose **Connect to existing service** and
-enter its base address. Closing either client does not stop an independently
-started Server. When `OMNIBCI_API_TOKEN` is set, enter that token in either client;
-the Web console uses a browser session cookie for subsequent API and WebSocket
-requests. A local loopback Server without authentication needs no token.
-See [desktop and shared Server setup](docs/desktop.md#share-one-server-between-web-and-desktop).
+The desktop app can connect to this same Server: choose **Connect to existing
+service** and enter its base address. Closing either client does not stop an
+independently started Server. When `OMNIBCI_API_TOKEN` is set, enter that token in
+either client; the Web console exchanges it for a browser session cookie for
+subsequent API and WebSocket requests. A local loopback Server without
+authentication needs no token. See
+[desktop and shared Server setup](docs/desktop.md#share-one-server-between-web-and-desktop).
 
 ### Distributed Stimulation and Actuation
 
-Independent nodes use `OMNIBCI_PLUGIN_DIR` for a custom local plugin directory,
-or the platform default when unset. They receive runtime configuration from the
-Server and do not load local `settings.toml`.
+External output nodes use `OMNIBCI_PLUGIN_DIR` for a custom local plugin directory,
+or the platform default when unset. They receive role-scoped runtime configuration
+from the Server (`/api/v1/config/nodes/{role}`) and do not load local `settings.toml`,
+Activation, or Profile files.
 
-To run stimulation on another machine, choose external mode in the Stimulation
-current configuration and set `STIMULATION.server_ip` / `STIMULATION.server_port`
-to the server machine's reachable listener address (default port 8765).
-Install the pinned Paradigm and Trigger packages on the stimulation node.
-Start the engine and use **Prepare external stimulation** in Run, then run
-(replace the example address with your server):
+To run stimulation on another machine, open the **Stimulation** configuration drawer
+in **Session**, disable `STIMULATION.auto_spawn` (external mode), and set
+`STIMULATION.server_ip` / `STIMULATION.server_port` to the server machine's
+reachable listener address (default port 8765). Install and enable the pinned
+Paradigm and Trigger packages on the stimulation node. Start Stimulation in the
+console (which prepares the external TCP listener without requiring `NeuroEngine` to
+start), then run on the display machine:
 
 ```bash
 python scripts/run_stimulation.py --server http://192.168.1.10:8000
 ```
 
-For Actuation, choose external mode and set `ACTUATION.server_ip` /
-`ACTUATION.server_port` in its current configuration (default port 8001).
-Configure the current Effector values in Setup,
-start the engine, and use **Prepare external actuation** in Run. Install the pinned
-Effector package before running the following command on the device machine:
+For Actuation, open the **Actuation** configuration drawer, disable
+`ACTUATION.auto_spawn`, and set `ACTUATION.server_ip` / `ACTUATION.server_port`
+(default port 8001). Install and enable the pinned Effector package on the device
+machine, start Actuation in the console to prepare its listener, then run:
 
 ```bash
 python scripts/run_actuation.py --server http://192.168.1.10:8000
 ```
 
-`OMNIBCI_SERVER_URL` can supply the server URL instead; the default is
-`http://127.0.0.1:8000`. Nodes wait for the server engine to start, fetch their
-role-specific applied snapshot, and validate only their own plugins. No local
-Activation or Profile files are needed. The server retains the complete
-configuration catalog for authoring; output platform checks run on their node.
+`OMNIBCI_SERVER_URL` can supply the server URL instead (default
+`http://127.0.0.1:8000`); when authentication is enabled on the server, set
+`OMNIBCI_API_TOKEN` on the node as well. Nodes poll `/api/v1/config/nodes/{role}`
+until that output role is prepared, validate only their own local plugins and
+platform compatibility, initialize local display/device resources, and complete a
+`PeerHello` / `PeerAccepted` TCP handshake carrying their `PluginExecutionReceipt`
+(pinned session `generation`, `operation_id`, module revision, and verified artifact
+digests). Start Stimulation or Actuation again once connected to activate trial/command
+admission; `NeuroEngine` can be started, stopped, or reconfigured independently
+without disconnecting external output nodes.
 
-The HTTP address and both configured IPC addresses must be reachable from the
-respective nodes. Use the server's LAN IP for the IPC settings when running
-across machines: `127.0.0.1` is local-only, and `0.0.0.0` is a listener address,
-not a remote destination. Allow the configured HTTP and TCP ports.
-
-After plugin initialization, a socket handshake verifies the node's role,
-own-module revision, Engine configuration revision, and engine generation before
-accepting business events. After the node connects, enable Stimulation or start
-Actuation in Run. No Acquisition source or A/P worker is required.
-On disconnection the node tears down, fetches configuration again, and starts a
-fresh instance only after cleanup succeeds. Stimulation clears its trigger;
-Actuation requires the Effector to confirm that physical outputs have stopped.
-Hardware/setup, output-settlement, or cleanup errors stop the script for inspection.
-Saving a Profile does not change a running node. To change its configuration,
-stop/disconnect that external node, prepare the new current values, then restart
-and reconnect the node. Engine configuration changes also require disconnecting external
-nodes and restarting the engine.
-See [module configuration](docs/module-config.md) for the boundaries and the
-distinction between Server services and the Engine runtime foundation.
+The HTTP address and configured TCP listener ports must be reachable from the
+respective nodes. Use the server's LAN IP as the node destination (`127.0.0.1` is
+loopback-only; `0.0.0.0` is a bind address, not a client destination). On
+disconnection the node tears down, clears triggers or settles outputs, and polls for
+prepared configuration again only after cleanup succeeds; hardware, settlement, or
+cleanup errors stop the script for inspection. Saving a Profile does not alter a
+running node. See [system architecture](docs/architecture.md) for output-session
+lifecycles and recovery rules.
 
 ## Documentation
 
 | Document | Topic |
 | --- | --- |
-| [Module configuration](docs/module-config.md) | Independent module/Engine configuration, runtime identity, and lifecycle boundaries |
-| [Plugin profiles](docs/plugin-profiles.md) | Current configuration, saved Profiles, history/restore, and device-specific parameters |
-| [Plugin API v1](docs/plugin-api-v1.md) | Canonical 19-name `omnibci.sdk` contracts, role lifecycles, and display-timing boundaries |
+| [System architecture](docs/architecture.md) | End-to-end backend, IPC, configuration, plugin, Web, and Desktop architecture |
+| [Plugin API v1](docs/plugin-api-v1.md) | Canonical 18-name `omnibci.sdk` contracts, role lifecycles, and display-timing boundaries |
 | [Plugin manifest](docs/plugin-manifest.md) | `manifest.toml` format v1, parameter/payload schemas, and host/library compatibility |
 | [Develop a plugin](docs/plugin-development.md) | Authoring workflow with `omnibci-plugin validate`, `package`, and `develop` |
 | [Write a Decoder plugin](docs/decoder-plugin-development.md) | Decoder authoring guide and channel-mapping contract |
-| [Stimulation frame pack](docs/stimulation-frame-pack.md) | Classic40 `.ofp` v2 archive layout and rebuild tool |
 | [Web and server contracts](docs/frontend-separation.md) | REST `/api/v1` routes, authentication, and WebSocket result stream |
-| [Frontend UI and UX](docs/frontend-ui-ux-design.md) | Console layout, guided Run pipeline, design tokens, and interaction rules |
 | [Desktop app](docs/desktop.md) | Electron packaging, bundled CPython runtime, and local/remote server modes |
 | [Validation](docs/validation.md) | Automated checks, local test commands, and hardware/display validation gates |

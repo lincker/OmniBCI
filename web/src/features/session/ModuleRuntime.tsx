@@ -1,5 +1,5 @@
-import type { ConfigurationModule } from "./api/plugin-config";
-import type { RuntimeControls } from "./hooks/useRuntimeControls";
+import type { ConfigurationModule } from "../../api/plugin-config";
+import type { RuntimeControls } from "../../hooks/useRuntimeControls";
 import "./ModuleRuntime.css";
 
 /** Shared inline module lifecycle controls rendered inside ConfigDrawer. */

@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
-import { configurationSections, type ConfigurationSection, type RuntimeConfiguration } from "./hooks/useRuntimeConfiguration";
-import { isIndependentModule } from "./domain/module-state";
-import { useI18n, type TranslationKey } from "./i18n";
+import { configurationSections, type ConfigurationSection, type RuntimeConfiguration } from "../../hooks/useRuntimeConfiguration";
+import { isIndependentModule } from "../../domain/module-state";
+import { useI18n, type TranslationKey } from "../../i18n";
 import "./RuntimeConfiguration.css";
 
 const strategies: Record<string, TranslationKey> = {

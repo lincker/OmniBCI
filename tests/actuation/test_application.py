@@ -113,10 +113,15 @@ class TestCommandExecution:
         assert len(acks) == 1 and acks[0].data["target_id"] == 5
         assert acks[0].data["status"] == "ok"
 
-    def test_failed_command_faults_but_loop_survives(self):
-        # Sequential arrivals (not a backlog): 7 fails, the loop survives and
-        # the later 8 executes normally.
-        app = _app(fail_on={7})
+    def test_partial_device_write_blocks_followup_until_settled_and_resumed(self):
+        from omnibci.application.events import CommandRequest
+
+        app = _app()
+        def partial_write(command):
+            app.actuator.executed.append(dict(command))
+            if command["target_id"] == 7:
+                raise OSError("write acknowledgement lost")
+        app.actuator.execute = partial_write
         app._enqueue_command(Event(EventType.ActuationCommand, actuation_payload({'target_id': 7})))
         _run(app.execute_command())
         app._enqueue_command(Event(EventType.ActuationCommand, actuation_payload({'target_id': 8})))
@@ -124,9 +129,16 @@ class TestCommandExecution:
         faults = _typed(app.event_bus, EventType.ActuationFault)
         assert len(faults) == 1
         assert faults[0].data["code"] == "COMMAND_FAILED" and faults[0].data["target_id"] == 7
-        # the next command still executed and acked
-        assert app.actuator.executed == [{"target_id": 8}]
-        assert len(_typed(app.event_bus, EventType.ActuationAck)) == 1
+        assert app.actuator.executed == [{"target_id": 7}]
+        assert _typed(app.event_bus, EventType.ActuationAck)[0].data["status"] == "cancelled"
+        resume = Event(EventType.ResumeActuation, CommandRequest("resume"))
+        _run(app._resume_actuation(resume))
+        assert not _typed(app.event_bus, EventType.CommandResult)[-1].data.ok
+        _run(app._settle_actuation(Event(EventType.SettleActuation, CommandRequest("settle"))))
+        _run(app._resume_actuation(resume))
+        app._enqueue_command(Event(EventType.ActuationCommand, actuation_payload({"target_id": 8})))
+        _run(app.execute_command())
+        assert app.actuator.executed == [{"target_id": 7}, {"target_id": 8}]
 
     def test_queued_failing_command_is_superseded_not_executed(self):
         # Backlog semantics: a failing command that was already superseded in
@@ -237,6 +249,167 @@ class TestBacklogDrainsToLatest:
         assert app.actuator.executed == [
             {"target_id": 1, "device_option": "left"},
         ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "outbound_capacity,yield_on_send",
+        [
+            pytest.param(64, False, id="default-capacity-immediate-send"),
+            pytest.param(1, True, id="capacity-one-yielding-send"),
+        ],
+    )
+    async def test_burst_commands_deliver_all_superseded_acks_without_disconnecting(
+        self, outbound_capacity, yield_on_send,
+    ):
+        from queue import Queue
+        import threading
+        from omnibci.infrastructure.ipc.event_bus import EventBus
+        from omnibci.infrastructure.ipc.peer_channel import PeerChannel
+        from omnibci.infrastructure.ipc.routing import PeerConfig, RouteSpec
+
+        class _HealthyTransport:
+            def __init__(self):
+                self.is_connected = True
+                self.connection_token = object()
+                self.inbound_handler = None
+                self.liveness_handler = None
+                self.sent: list[Event] = []
+                self.superseded_acks: list[dict] = []
+                self.ok_acks: list[dict] = []
+                self.superseded_ready = asyncio.Event()
+                self.final_ok_ready = asyncio.Event()
+
+            def set_inbound_handler(self, handler):
+                self.inbound_handler = handler
+
+            def set_liveness_handler(self, handler):
+                self.liveness_handler = handler
+
+            async def start(self):
+                self.is_connected = True
+
+            async def stop(self):
+                self.is_connected = False
+
+            async def send(self, event, *, connection_token=None):
+                if yield_on_send:
+                    await asyncio.sleep(0)
+                self.sent.append(event)
+                if event.type is EventType.ActuationAck and isinstance(event.data, dict):
+                    if event.data.get("status") == "superseded":
+                        self.superseded_acks.append(event.data)
+                        if len(self.superseded_acks) >= 65:
+                            self.superseded_ready.set()
+                    elif event.data.get("status") == "ok":
+                        self.ok_acks.append(event.data)
+                        if event.data.get("command_id") == "cmd-66":
+                            self.final_ok_ready.set()
+                return True
+
+        lead_entered = threading.Event()
+        lead_release = threading.Event()
+        executed = []
+
+        class _BlockingLeadActuator:
+            def setup(self):
+                pass
+
+            def execute(self, command):
+                executed.append(dict(command))
+                if command.get("target_id") == 0:
+                    lead_entered.set()
+                    if not lead_release.wait(timeout=5.0):
+                        raise RuntimeError("lead command was not released")
+
+            def quiesce(self):
+                pass
+
+            def teardown(self):
+                pass
+
+        transport = _HealthyTransport()
+        bus = EventBus(Queue())
+        channel = PeerChannel(
+            PeerConfig(
+                name="engine",
+                transport=transport,
+                routes=RouteSpec(
+                    inbound=frozenset({EventType.ActuationCommand}),
+                    outbound=frozenset({EventType.ActuationAck, EventType.ActuationFault}),
+                ),
+            ),
+            bus,
+            outbound_capacity=outbound_capacity,
+        )
+
+        app = _app()
+        app.event_bus = bus
+        app.peer_channel = channel
+        app.actuator = _BlockingLeadActuator()
+        app._external_node = True
+        app._reconnect_requested = False
+
+        bus.register_event_listener(EventType.PeerDeliveryFault, app._on_delivery_fault)
+        bus.register_event_listener(EventType.ActuationCommand, app._enqueue_command)
+
+        async def command_loop():
+            while not app._stop_requested():
+                await app.execute_command()
+                if app._stop_requested():
+                    break
+                if app._paused or app.command_queue.empty():
+                    await app._wait_for_wakeup()
+
+        await channel.start()
+        await bus.start()
+        worker_task = asyncio.create_task(command_loop())
+        try:
+            # Park the device thread on a leading command so commands 1..66 pile up in the mailbox.
+            transport.inbound_handler(
+                Event(EventType.ActuationCommand, actuation_payload({"target_id": 0}, command_id="lead"))
+            )
+            assert await asyncio.to_thread(lead_entered.wait, 2.0)
+
+            # Deliver a burst of 66 valid commands in one go.
+            for index in range(1, 67):
+                transport.inbound_handler(
+                    Event(
+                        EventType.ActuationCommand,
+                        actuation_payload({"target_id": index}, command_id=f"cmd-{index}"),
+                    )
+                )
+
+            await asyncio.wait_for(transport.superseded_ready.wait(), timeout=2.0)
+            assert [ack["command_id"] for ack in transport.superseded_acks] == [
+                f"cmd-{index}" for index in range(1, 66)
+            ]
+            assert [ack["target_id"] for ack in transport.superseded_acks] == list(range(1, 66))
+            assert app.should_stop is False
+            assert app._reconnect_requested is False
+            assert channel.is_connected is True
+
+            # Release the leading command so only command 66 executes and receives ok.
+            lead_release.set()
+            await asyncio.wait_for(transport.final_ok_ready.wait(), timeout=2.0)
+
+            assert executed == [{"target_id": 0}, {"target_id": 66}]
+            assert [ack["command_id"] for ack in transport.ok_acks] == ["lead", "cmd-66"]
+            assert [ack["target_id"] for ack in transport.ok_acks] == [0, 66]
+            assert len(transport.superseded_acks) == 65
+            assert [ev for ev in transport.sent if ev.type is EventType.ActuationFault] == []
+            assert app.should_stop is False
+            assert app._reconnect_requested is False
+            assert channel.is_connected is True
+        finally:
+            lead_release.set()
+            app.should_stop = True
+            app._signal_wake()
+            await asyncio.wait_for(worker_task, timeout=2.0)
+            if app._device_executor is not None:
+                app._device_executor.shutdown(wait=True)
+                app._device_executor = None
+            await channel.stop()
+            await bus.stop()
 
 
 class TestCommandIdentityEcho:

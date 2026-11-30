@@ -51,6 +51,22 @@ class ConfigurationService:
         self._active_server = (server_startup_settings(active_server_settings)
                                if active_server_settings is not None else None)
         self._server_lock = RLock()
+        self._change_listeners = []
+
+    def add_change_listener(self, callback) -> None:
+        """Register a non-blocking callback invoked after configuration mutations."""
+        with self._server_lock:
+            if callback not in self._change_listeners:
+                self._change_listeners.append(callback)
+
+    def _notify_changed(self) -> None:
+        with self._server_lock:
+            listeners = tuple(self._change_listeners)
+        for listener in listeners:
+            try:
+                listener()
+            except Exception:
+                pass
 
     def list_plugin_configurations(self, kind: str) -> list[PluginConfiguration]:
         return self.catalog.list(kind)
@@ -116,6 +132,7 @@ class ConfigurationService:
                 self.read_server()
             revision = self.repository.save_server(clean, expected_revision=expected_revision)
             entries, _ = self.read_server()
+        self._notify_changed()
         return sorted(clean), any(entry["restart_required"] for entry in entries), revision
 
     def _parameters(self, kind, selection, parameters, configuration_version=None):
@@ -139,7 +156,9 @@ class ConfigurationService:
                 parameters=values, configuration_version=definition.configuration_version,
                 processing_input=processing_input,
             )
-            return self.repository.save_profile(profile, expected_revision=None)
+            saved = self.repository.save_profile(profile, expected_revision=None)
+        self._notify_changed()
+        return saved
 
     def update(self, profile_id: str, *, name: str, parameters: dict, expected_revision: int,
                processing_input=_UNSET):
@@ -150,10 +169,12 @@ class ConfigurationService:
             channel_input = previous.processing_input if processing_input is _UNSET else processing_input
             if previous.kind == "decoder" and processing_input is None:
                 channel_input = ProcessingInput()
-            return self.repository.save_profile(
+            saved = self.repository.save_profile(
                 replace(previous, name=name, parameters=values, processing_input=channel_input),
                 expected_revision=expected_revision,
             )
+        self._notify_changed()
+        return saved
 
     def propose_profile(self, source_profile_id: str, target_version: str, *,
                         name: str | None = None, parameters: dict | None = None) -> ProfileVersionProposal:
@@ -198,6 +219,7 @@ class ConfigurationService:
     def delete(self, profile_id: str, *, expected_revision: int):
         with self.change_guard():
             self.repository.delete_profile(profile_id, expected_revision=expected_revision)
+        self._notify_changed()
 
     def profile_history(self, profile_id: str):
         return self.repository.list_profile_history(profile_id)
@@ -208,7 +230,9 @@ class ConfigurationService:
             entry = self.repository.get_profile_revision(profile_id, revision)
             if entry is None:
                 raise PluginProfileNotFoundError(f"{profile_id} revision {revision}")
-            return self.repository.save_profile(entry.profile, expected_revision=expected_revision)
+            saved = self.repository.save_profile(entry.profile, expected_revision=expected_revision)
+        self._notify_changed()
+        return saved
 
     def default_module_settings(self, module: str) -> dict:
         """Initialize an absent module from its declared defaults without storage I/O."""

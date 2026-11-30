@@ -8,7 +8,7 @@ import { createServer } from "vite";
 
 const server = await createServer({ server: { middlewareMode: true, hmr: false, ws: false, watch: null } });
 after(() => server.close());
-const { RuntimeConfigurationReview, RuntimeConfigurationStatus, RuntimeConfigurationProgress, runtimeBlockReason } = await server.ssrLoadModule("/src/RuntimeConfiguration.tsx");
+const { RuntimeConfigurationReview, RuntimeConfigurationStatus, RuntimeConfigurationProgress, runtimeBlockReason } = await server.ssrLoadModule("/src/features/session/RuntimeConfiguration.tsx");
 const { ConsoleProvider } = await server.ssrLoadModule("/src/app/ConsoleProvider.tsx");
 const { PipelineBoard } = await server.ssrLoadModule("/src/features/session/PipelineBoard.tsx");
 const { useRuntimeControls } = await server.ssrLoadModule("/src/hooks/useRuntimeControls.ts");

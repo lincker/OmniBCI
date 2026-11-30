@@ -1,0 +1,453 @@
+# OmniBCI System Architecture
+
+Updated: 2026-11-30.
+
+This document describes the **current implemented architecture** of OmniBCI across its Python backend, multi-process real-time runtime, IPC protocols, plugin system, React web console, and Electron desktop application.
+
+---
+
+## 1. System Overview & Architectural Principles
+
+OmniBCI is a cross-platform (macOS, Windows, Linux) brain-computer interface (BCI) framework supporting EEG signal acquisition, real-time preprocessing and decoding, visual stimulation, external-device actuation, plugin management, and unified Web/Desktop operation.
+
+### Core Architectural Principles
+
+1. **Clean Architecture & Domain-Driven Design (DDD):** Business contracts and domain models sit at the center; outer layers (`presentation`, `infrastructure`) depend inward on `application` and `domain` ports. Static dependency direction is continuously enforced by **17 `import-linter` contracts** in [pyproject.toml](../pyproject.toml), while concrete bindings are assembled exclusively in the composition root ([omnibci/bootstrap.py](../omnibci/bootstrap.py)).
+2. **Strict Separation of Data Plane and Control Plane:** Continuous, high-rate EEG sample chunks flow exclusively through a dedicated inter-process data channel ([DataManager](../omnibci/infrastructure/ipc/data_manager.py)) inside `NeuroEngine`, isolated from TCP control events, stimulus commands, and device acknowledgements hosted on the server-resident [IpcRuntime](../omnibci/infrastructure/ipc/runtime.py).
+3. **Independent Subsystem Lifecycles & Explicit Ownership:** Starting the API server starts neither `NeuroEngine` nor any hardware/display host. `NeuroEngine` owns the signal data-plane workers (`Acquisition` and `Processing`), while `Stimulation` and `Actuation` run as independent output sessions ([OutputSession](../omnibci/application/services/output_session.py)) on `IpcRuntime`—capable of running standalone or linking into closed-loop `NeuroEngine` trials in any startup order. No process or channel is replaced until cleanup of the previous owner is confirmed.
+4. **Immutable Runtime Snapshots & Optimistic Concurrency:** Workers and output hosts never read user TOML files or mutate global settings. Each transition materializes an explicit `settings_snapshot` stamped with SHA-256 content revisions (`engine_revision`, `module_revisions`), a session UUID (`CONFIG.generation`), and an `operation_id`. Conflicting edits are rejected via `expected_revision` checks, and runtime scopes are guarded by [RuntimeAdmission](../omnibci/application/runtime_admission.py).
+5. **Zero-Import Plugin Discovery & Cryptographically Pinned Execution:** Plugin discovery ([catalog.py](../omnibci/infrastructure/plugin_management/catalog.py)) parses static `manifest.toml` and JSON Schema files without importing Python code. Execution prepares immutable package inventories, verifies per-file SHA-256 digests at import time ([loader.py](../omnibci/infrastructure/plugin_management/loader.py)), and records signed-off [PluginExecutionReceipt](../omnibci/application/plugin_management/execution.py) evidence.
+
+---
+
+## 2. Subsystem & Deployment Architecture
+
+### 2.1 High-Level Runtime Architecture
+
+```mermaid
+flowchart TB
+    subgraph Clients["Operator Clients"]
+        WebUI["React Web Console (Browser)"]
+        DeskUI["Electron Desktop App (Renderer + Main Proxy)"]
+    end
+
+    subgraph ServerProc["OmniBCI Server Process"]
+        subgraph Pres["Presentation Layer (FastAPI)"]
+            MW["ApiAccessMiddleware + RequestGate"]
+            Routers["13 REST Routers (/api/v1/*)"]
+            WS["ResultsBroadcaster (/api/v1/ws/results)"]
+        end
+
+        subgraph App["Application Layer"]
+            RuntimeCfg["RuntimeConfigurationService + RuntimeApplyCoordinator"]
+            CfgSvc["ConfigurationService + PluginPackageService"]
+            Admission["RuntimeAdmission (Scopes + Quarantine)"]
+            EngSvc["NeuroEngineService"]
+            StimSvc["StimulationAppService (OutputSession)"]
+            ActSvc["ActuationAppService (OutputSession)"]
+            ResSvc["ResultsService + SignalSetupService"]
+        end
+
+        subgraph Foundations["Server-Resident Runtime Foundations"]
+            NE["NeuroEngine Thread (Data-Plane Coordinator + Worker EventBus)"]
+            IPC["IpcRuntime Thread (Control EventBus + PeerGateway)"]
+        end
+    end
+
+    subgraph DataWorkers["EEG Signal Data Plane (Managed Subprocesses)"]
+        AcqW["AcquisitionWorker (SignalSource + PreviewCapture)"]
+        ProcW["SignalProcessingWorker (EpochDetector + Filters + Decoder)"]
+    end
+
+    subgraph OutputHosts["Independent Output Subsystems (Managed Local or Remote LAN Nodes)"]
+        StimP["Stimulation Host (OpenGL/GLFW RenderLoop + Paradigm + Trigger)"]
+        ActP["Actuation Host (Latest-Value Mailbox + Actuator + Effector)"]
+    end
+
+    WebUI <-->|"REST + Cookie/Bearer + WS"| MW
+    DeskUI <-->|"Main-Process Proxy + Stdin/Stdout JSONL"| MW
+    MW --> Routers
+    MW --> WS
+    Routers --> App
+    EngSvc --> NE
+    StimSvc --> IPC
+    ActSvc --> IPC
+    NE <-->|"mp.Queue Commands / Events"| AcqW
+    NE <-->|"mp.Queue Commands / Events"| ProcW
+    AcqW -->|"DataManager (mp.Queue SignalChunk + Barriers)"| ProcW
+    AcqW -.->|"PreviewChannel (Binary Frames)"| NE
+    NE -.->|"TrialCompleted / EpochProcessed"| ResSvc
+    NE -.->|"TrialCompleted"| WS
+    NE -.->|"Generation-Checked Closed-Loop Bridge"| StimSvc
+    NE -.->|"Generation-Checked Closed-Loop Bridge"| ActSvc
+    IPC <-->|"Framed TCP PeerChannel (Port 8765)"| StimP
+    IPC <-->|"Framed TCP PeerChannel + Watchdog (Port 8001)"| ActP
+    IPC -.->|"StimulationAck"| WS
+```
+
+### 2.2 Supported Deployment Topologies
+
+| Mode | Entrypoint(s) | Process & Network Topology |
+| --- | --- | --- |
+| **1. Standalone Web Server** | `uvicorn omnibci.presentation.main:app` or `python -m omnibci.presentation.server` + Browser | Single Server process on loopback or LAN; browser connects via same-origin proxy (Vite in dev, reverse proxy in prod). |
+| **2. Desktop — Owned Local Server** | Electron App (**Start local service**) -> [server.py](../omnibci/presentation/server.py) `--desktop` | Electron spawns bundled CPython 3.14 on `127.0.0.1:0` with a per-launch random token over a private `stdin`/`stdout` JSONL control pipe and OS process-tree containment. |
+| **3. Shared Multi-Client Server** | Independent Server + concurrent Web and Desktop (**Connect to existing service**) clients | Multiple clients share live Engine/output state and WebSocket results; optimistic `expected_revision` checks prevent silent overwrite; closing any client leaves the Server running. |
+| **4. Distributed Output Nodes** | Server (`auto_spawn = false`) + [run_stimulation.py](../scripts/run_stimulation.py) / [run_actuation.py](../scripts/run_actuation.py) | Remote display/device machines poll `/api/v1/config/nodes/{role}`, validate local plugins, complete a `PeerHello`/`PeerAccepted` TCP handshake with `IpcRuntime`, and operate with or without `NeuroEngine` running. |
+| **5. Isolated Plugin Development** | `omnibci-plugin develop` ([plugin_development.py](../omnibci/plugin_development.py)) | Packages a source plugin into a temporary directory with isolated `plugins/`, `configuration/`, and normal managed module hosts without touching user profiles or installed packages. |
+
+---
+
+## 3. Code Layering & Static Architecture Contracts
+
+### 3.1 Package Layout
+
+| Layer / Package | Directory / File | Responsibility |
+| --- | --- | --- |
+| **Domain** | [omnibci/domain/](../omnibci/domain/) | Pure domain value objects (`SignalChunk`, `SignalInfo`, `ChannelDescriptor`, `ChannelBinding`, `ProcessingInput`, `ResolvedSignalPlan`, `Classification`, `Rect`, `Color`, `TextureHandle`) and core plugin/renderer ports (`SignalSource`, `TriggerEmitter`, `EpochDetector`, `Filter`, `Decoder`, `Paradigm`, `RenderSurface`, `Effector`). Zero infrastructure or framework dependencies. |
+| **Public Plugin SDK** | [omnibci/sdk/__init__.py](../omnibci/sdk/__init__.py) | Re-exports the exact **18 canonical symbols** comprising Plugin API v1 for third-party plugin authors. |
+| **Shared Kernel** | [omnibci/shared/](../omnibci/shared/) | Cross-process `EventType` integer enum and lightweight slotted `Event` envelope with zero internal package dependencies. |
+| **Application** | [omnibci/application/](../omnibci/application/) | Use-case services (`services/`), command/query DTOs (`commands/`, `queries/`), command payload/receipt contracts (`command_contracts.py`), runtime admission (`runtime_admission.py`), configuration models & validation (`configuration/`), plugin catalog/package/market services (`plugin_management/`), and outbound ports (`ports/`). |
+| **Infrastructure** | [omnibci/infrastructure/](../omnibci/infrastructure/) | Concrete implementations: `acquisition/`, `signal_processing/`, `neuroengine/`, `ipc/`, `stimulation/`, `actuation/`, `plugin_management/`, `repositories/` (TOML storage), built-in `plugins/`, OS `process_lifecycle.py` & `process_tree.py`, and `server_logging.py`. |
+| **Presentation** | [omnibci/presentation/](../omnibci/presentation/) | FastAPI application factory ([main.py](../omnibci/presentation/main.py)), `--desktop` sidecar runner ([server.py](../omnibci/presentation/server.py)), authentication & write-draining middleware ([security.py](../omnibci/presentation/security.py)), 13 REST routers (`routers/`), Pydantic schemas (`schemas/`), error mapping (`errors.py`), and WebSocket fan-out (`websockets/results.py`). |
+| **Composition Root** | [omnibci/bootstrap.py](../omnibci/bootstrap.py) | Wires concrete infrastructure adapters into application services (`assemble()` for pure in-memory wiring; `build_container()` for full I/O assembly; `configured_market_service()`), binds output peers via `bind_output_peers()`, registers cross-bus event listeners, and owns `AppContainer.start()` / `start_async()` / `stop()` (dual-root controller locks and `IpcRuntime` lifecycle). |
+| **Web Console** | [web/](../web/) | Shared React + TypeScript workbench (`@omnibci/web`, sibling root npm workspace alongside `desktop/` via [package.json](../package.json) & [tsconfig.base.json](../tsconfig.base.json)): `BrowserApp.tsx` / `DesktopApp.tsx` shells, `PlatformHost` boundary ([web/src/platform/](../web/src/platform/)), 4-space workbench shell & routing ([web/src/app/](../web/src/app/)), zero-React/zero-CSS UI domain logic ([web/src/domain/](../web/src/domain/)), zero-dependency native primitives ([web/src/shared/ui/](../web/src/shared/ui/)), unified Session & Results features ([web/src/features/](../web/src/features/)), OpenAPI-typed REST/WS transports (`src/api/`), runtime hooks (`src/hooks/`), and complete bilingual `en`/`zh` locales (`src/locales/`). |
+| **Desktop Host** | [desktop/](../desktop/) | Electron main process ([main.ts](../desktop/src/main.ts)), restricted preload bridge ([preload.ts](../desktop/src/preload.ts)) typed via `@omnibci/web/platform/contracts`, authenticated server/WS proxy ([connection.ts](../desktop/src/connection.ts)), sidecar controller ([local-server.ts](../desktop/src/local-server.ts)), renderer bundler ([build.mjs](../desktop/scripts/build.mjs) copying `web/dist` into `desktop/dist/renderer`), and relocatable CPython runtime builder (`desktop/scripts/`, `desktop/runtime/`). |
+
+### 3.2 Enforced `import-linter` Architecture Contracts
+
+All 17 architecture contracts in [pyproject.toml](../pyproject.toml) are verified via `lint-imports`:
+
+```mermaid
+flowchart TD
+    Pres["omnibci.presentation"] --> App["omnibci.application"]
+    App --> Dom["omnibci.domain"]
+    Infra["omnibci.infrastructure"] --> App
+    Infra --> Dom
+    SDK["omnibci.sdk"] --> Dom
+    Boot["omnibci.bootstrap (Composition Root)"] --> Pres
+    Boot --> App
+    Boot --> Infra
+    Shared["omnibci.shared (Zero Internal Deps)"]
+```
+
+| Contract Group | Enforced Rule (`pyproject.toml`) |
+| --- | --- |
+| **Core Clean Architecture** | 1. Layered flow `presentation -> application -> domain`<br>2. `application` must never import `infrastructure`<br>3. `domain` must never import `infrastructure`<br>4. `infrastructure` must never import `presentation`<br>5. `infrastructure` must never import `application.{services,plugin_management.market_service,plugin_management.package_service,configuration.service}`<br>6. `presentation.{routers,dependencies}` must never import `infrastructure`<br>7. `presentation.websockets` must never import `infrastructure`<br>8. `shared` must have zero internal dependencies |
+| **Subsystem Isolation** | 9. `infrastructure.signal_processing` must not import `infrastructure.neuroengine`<br>10. `infrastructure.{ipc,stimulation,actuation}` must not import `infrastructure.neuroengine`<br>11. `stimulation_service` and `actuation_service` must not import `engine_service` |
+| **Configuration & Plugin Boundaries** | 12. `application.configuration` must not import `application.services` or `runtime_admission`<br>13. `application.plugin_management` must not import `application.services` or `runtime_admission`<br>14. `plugin_management.manifest` must remain static (no catalog/loader/runtime/installer imports)<br>15. `plugin_management.catalog` must remain read-only (no loader or plugin implementation imports)<br>16. `infrastructure.plugin_management` must not import built-in `infrastructure.plugins`<br>17. Built-in `infrastructure.plugins` must not import `infrastructure.plugin_management` |
+
+---
+
+## 4. Process, Thread, and Concurrency Architecture
+
+### 4.1 Multi-Process & Multi-Thread Map
+
+OmniBCI isolates GIL-heavy numerical processing, native OpenGL windowing, blocking hardware drivers, and async HTTP/WebSocket serving across dedicated OS processes and threads:
+
+| Process / Thread | Execution Model | Owned Components & Purpose |
+| --- | --- | --- |
+| **Server — Main Thread** | `uvicorn` `asyncio` event loop | HTTP request routing, `ApiAccessMiddleware`, `RequestGate`, async configuration/lifecycle coordinators, `ResultsBroadcaster` WebSocket fan-out, 15 s WS heartbeat, and 0.5 s stimulation status publisher. |
+| **Server — AnyIO Worker Pool** | Bounded thread pool (`to_thread` / sync `def` routes) | Synchronous REST handlers, file-locked TOML reads/writes, `CommandResultBroker.request()` synchronous waits, and `OutputSession` start/stop transitions. |
+| **Server — `OmniBCI-IPC` Thread** | Daemon thread + dedicated `asyncio` loop ([IpcRuntime](../omnibci/infrastructure/ipc/runtime.py)) | Always-on server control bus (`EventBus(Queue)`) and `PeerGateway` managing on-demand TCP `ListenTransport` channels for `stimulation` and `actuation`. |
+| **Server — `neuro-engine` Thread** | Daemon thread + single-use `asyncio` loop ([NeuroEngine](../omnibci/infrastructure/neuroengine/engine.py)) | Created per Engine generation on `POST /engine/start`: consumes cross-process `EventBus(mp.Queue)`, runs `PreviewCache` consumer, routes commands to worker queues, and monitors worker liveness every `1.0 s`. |
+| **Server — Auxiliary Threads** | Daemon threads | `omnibci-server-log-writer` ([server_logging.py](../omnibci/infrastructure/server_logging.py), bounded async rotating-file sink), `AcquisitionLogListener` (drains child acquisition logs into server logger), and `desktop-control` (reads Electron JSONL commands from `stdin` in `--desktop` mode). |
+| **Child — `AcquisitionWorker`** | `mp.Process` + `asyncio` loop ([worker.py](../omnibci/infrastructure/acquisition/worker.py)) | Instantiates `SignalSource` plugin inside child, reads hardware/file chunks, runs trigger-edge preprocessing, feeds `DataManager` and `PreviewCapture`. |
+| **Child — `SignalProcessingWorker`** | `mp.Process` + `asyncio` loop + executor ([worker.py](../omnibci/infrastructure/signal_processing/worker.py)) | Runs `SignalProcessor` epoch state machine, channel mapping, `PreTriggerBuffer`, `EpochDetector`, `Filter` pipeline, and `Decoder`. |
+| **Child / Node — `Stimulation`** | `mp.Process` or standalone script + main-thread `asyncio` ([stimulation/application.py](../omnibci/infrastructure/stimulation/application.py)) | Runs GLFW/OpenGL `RenderLoop` as a coroutine on the **main thread** (required for macOS Cocoa window/event polling) alongside `PeerChannel(ConnectTransport)`. |
+| **Child / Node — `Actuation`** | `mp.Process` or standalone script + `asyncio` + 1-worker `ThreadPoolExecutor` ([actuation/application.py](../omnibci/infrastructure/actuation/application.py)) | Runs `PeerChannel(ConnectTransport)`, `watchdog_timeout_s / 2` state heartbeat, 1-slot latest-value intent mailbox, and serializes all `Effector` `setup`/`execute`/`quiesce`/`teardown` calls on a single dedicated device thread. |
+
+### 4.2 Child Readiness Handshake & Process-Tree Containment
+
+- **Spawn-Safe Readiness Pipes, Console Signal Masking, Dual-Root Worker Locks & Teardown Confirmation ([process_lifecycle.py](../omnibci/infrastructure/process_lifecycle.py), [storage.py](../omnibci/infrastructure/storage.py)):** Every managed worker/output process masks console `SIGINT` and Windows `SIGBREAK` (`ignore_console_interrupts()`) so terminal `Ctrl+C` or `CTRL_BREAK_EVENT` broadcasts defer to host-orchestrated graceful shutdown, enters `managed_worker_lifetime()` to hold `locks/worker-<module>.lock` on both resolved `config_root` and `plugin_root` through teardown while watching parent process exit so surviving workers request local shutdown after an abrupt controller crash, and receives a unidirectional `mp.Pipe` wrapped in `StartupReporter`. `Process.start()` alone never counts as readiness; the parent waits boundedly in `wait_for_startup_report()` for an explicit `StartupReport(READY | FAILED)` verifying `module_revisions`, `engine_revision`, `generation`, and `PluginExecutionReceipt`. Only primitive strings (`error_type`, `message`, `stage`) cross the pipe so unpickleable third-party plugin exceptions cannot crash the parent. Managed output children also track `cleanup_confirmed` after `_shutdown()` and exit with `CLEAN_FAILURE_EXITCODE` (`65`) when a startup or runtime error follows confirmed teardown, allowing immediate retry while genuine teardown failure (`exitcode=1`), crashes, or forced kills retain in-memory quarantine.
+- **OS Process-Tree Cleanup:**
+  - **Windows ([process_tree.py](../omnibci/infrastructure/process_tree.py)):** In `--desktop` mode, the server creates a Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (`0x2000`) and assigns itself to the job, guaranteeing the OS kernel terminates all descendant workers if the server exits or is killed.
+  - **macOS / Linux ([local-server.ts](../desktop/src/local-server.ts)):** `LocalServer` spawns the Python server with `detached: true` (its own POSIX process group) and issues `process.kill(-child.pid, "SIGKILL")` upon exit/force-quit.
+  - **Desktop Hardware Safety Gate:** `create_app(desktop=True)` sets `allow_process_termination = False`, preventing automatic `SIGTERM`/`SIGKILL` escalation on unresponsive hardware workers during graceful stop; instead, Electron prompts the operator to **Continue waiting** or explicitly **Force exit**.
+
+### 4.3 Scoped Admission Control & Command Correlation
+
+- **[RuntimeAdmission](../omnibci/application/runtime_admission.py):** Uses an `RLock`/`Condition` for short non-awaiting reservations and a `ContextVar` to track nested ownership across async tasks:
+  - Scope `"engine"` expands only to `ENGINE_MODULES = ("acquisition", "processing")`, leaving `"stimulation"` and `"actuation"` completely unblocked during Engine startup, stop, or rebuild.
+  - Scope `"all"` reserves all four modules exclusively during `ServerShutdownService.prepare()`.
+  - `stop_transition` / `stop_transition_sync` closes new command admission for the target scope, waits for in-flight operations to settle, and then executes cleanup exclusively.
+  - Uncertain command outcomes or failed stops mark only the affected scope in `_quarantine` (`recovery_status`), blocking ordinary commands until explicit recovery or confirmed stop clears the quarantine.
+- **[CommandResultBroker](../omnibci/application/services/command_result_service.py):** Two independent brokers are wired in [bootstrap.py](../omnibci/bootstrap.py)—one bound to `NeuroEngineService` (for Acquisition/Processing commands) and one bound to `IpcRuntime` (`dispatcher_name="IPC"`, for Stimulation/Actuation commands). Each `request()` validates payloads via [command_contracts.py](../omnibci/application/command_contracts.py), assigns a correlation `command_id`, awaits a matching `EventType.CommandResult` via `threading.Event`, validates the returned receipt schema, and distinguishes:
+  - `CommandRejectedError` (state/validation rejection — safe, no quarantine),
+  - `CommandExecutionError` (internal worker failure),
+  - `CommandDeliveryError(execution_unknown=False)` (unsent queued frame), and
+  - `CommandDeliveryError(execution_unknown=True)` / `CommandTimeoutError` (triggers quarantine on output modules).
+
+---
+
+## 5. EEG Signal Data Plane (`NeuroEngine`)
+
+### 5.1 End-to-End Signal & Trial Pipeline
+
+```mermaid
+sequenceDiagram
+    participant Src as SignalSource Plugin
+    participant Acq as AcquisitionRuntime
+    participant DM as DataManager (mp.Queue)
+    participant Proc as SignalProcessor
+    participant EP as EpochProcessor
+    participant Bus as Engine EventBus
+    participant Out as Results / WS / Outputs
+
+    Acq->>Src: read_chunk()
+    Src-->>Acq: SignalChunk (rows = signal + trigger, seq_id, ts_ns)
+    Acq->>Acq: TriggerEdgePreprocessor (if trigger_mode == "level")
+    Acq--)Acq: PreviewCapture.offer() (bounded side-channel)
+    Acq->>DM: put_data(SignalChunk) (if processing_active is set)
+    DM-->>Proc: get_data() -> ResolvedSignalPlan.apply(chunk)
+    Proc->>Proc: EpochDetector.detect(chunk) + PreTriggerBuffer
+    alt Start Marker Detected
+        Proc->>EP: initialize_epoch(chunk, start_idx, event_id, pre_trigger)
+    end
+    EP->>EP: append samples -> Filters -> Decoder.decode_window()
+    alt Classification Produced (or End/Barrier Forced)
+        Proc->>Bus: TrialCompleted(TrialOutcome) + EpochProcessed
+        Bus-->>Out: ResultsService + WS Broadcaster + Stimulation/Actuation Bridge
+    else Non-Decoded Close (interrupted / no_result / error)
+        Proc->>Bus: EpochProcessed (inspection record only)
+    end
+```
+
+### 5.2 Key Data-Plane Mechanisms
+
+1. **Normalized `SignalChunk` & Trigger Modes ([signal.py](../omnibci/domain/signal.py), [preprocessing.py](../omnibci/infrastructure/acquisition/preprocessing.py)):**
+   - Every source outputs 2D arrays shaped `(N_signal_channels + 1, N_samples)` where the final row holds integer event triggers, paired with a monotonically increasing `sequence_id` and nanosecond timestamp.
+   - Sources declaring `trigger_mode = "level"` automatically pass through `TriggerEdgePreprocessor` to convert sustained TTL level high states into single-sample rising-edge pulses (`0 -> event_id`).
+2. **Ordered Stream Attachment & Lossless Drain Barriers ([data_manager.py](../omnibci/infrastructure/ipc/data_manager.py), [signal_setup_service.py](../omnibci/application/services/signal_setup_service.py)):**
+   - `Acquisition` can stream and serve waveform previews while `Processing` is stopped (`processing_active` event cleared -> `DataManager.put_data()` drops chunks in O(1) without blocking the device).
+   - Attaching `Processing` validates observed `SignalInfo` against `ProcessingInput` channel bindings ([channel_mapping.py](../omnibci/domain/channel_mapping.py)), prepares `SignalProcessor`, sets `processing_active`, and injects `ProcessingInputStart(receipt, last_sequence)` directly into the same FIFO `mp.Queue` before new chunks.
+   - Detaching `Processing` or calling `StopAndDrain` injects `StreamBarrier(last_sequence)` into the FIFO; `SignalProcessor` verifies exact sequence continuity, finalizes or marks any in-flight epoch as `interrupted`, clears `PreTriggerBuffer`, and returns a correlated `StreamDrainReceipt`. Samples from separate connections or configurations are never concatenated into one epoch.
+   - If `DataManager`'s bounded `mp.Queue(queue_size)` fills up, `Acquisition` emits `ProcessingInputFault` and detaches delivery while continuing source reading and previewing without dropping the hardware connection.
+3. **Epoch State Machine, Pre-Trigger Capture & Read-Only Safety ([signal_processor.py](../omnibci/infrastructure/signal_processing/signal_processor.py), [epoch_processor.py](../omnibci/infrastructure/signal_processing/epoch/epoch_processor.py)):**
+   - `SignalProcessor` alternates between `AwaitingEpochState` and `AssemblingEpochState`, maintaining a rolling `PreTriggerBuffer` sized to `round(ALGORITHM.baseline_duration * sample_rate)`.
+   - Each start marker creates a fresh `EpochProcessor` with geometric buffer growth (`_append_samples`) so incremental `decode_window()` calls run without quadratic reallocation.
+   - Post-trigger and pre-trigger `numpy.ndarray` views passed to plugins are marked `writeable = False` (`arrays.readonly`), preventing buggy filters or decoders from mutating shared history in place.
+4. **Monotonic Generation Counters & Bounded Results ([builder.py](../omnibci/infrastructure/neuroengine/builder.py), [results_service.py](../omnibci/application/services/results_service.py)):**
+   - `NeuroEngineBuilder` allocates `mp.Array("q", (0, 0, -1))` shared between workers so `trial_number`, `epoch_number`, and `last_sequence` stay strictly monotonic across individual worker restarts within the same Engine `generation`.
+   - `ResultsService` retains the latest 200 decoded `TrialOutcome` records plus full-run `EpochProcessed` summaries (`decoded`, `no_result`, `interrupted`, `error`) scoped to the active Engine `generation`.
+5. **Bounded Binary Preview Side-Channel ([preview_capture.py](../omnibci/infrastructure/acquisition/preview_capture.py), [preview_codec.py](../omnibci/infrastructure/acquisition/preview_codec.py), [preview_channel.py](../omnibci/infrastructure/acquisition/preview_channel.py), [preview_cache.py](../omnibci/infrastructure/acquisition/preview_cache.py)):**
+   - `PreviewCapture` slices selected rows/samples into versioned binary frames (`OBP\x01` magic + 4-byte length prefix + strict UTF-8 JSON header + raw C-contiguous `ndarray` bytes; zero `pickle`) over a shared-memory `RawArray` ring buffer (`PreviewChannel`) and records `last_enqueued_sequence` after each successful enqueue.
+   - `PreviewCache` validates frame header/dtype/byte bounds once on `accept()` and decodes numeric sample arrays lazily on `read()`, retaining up to 32 chunks without affecting the main signal stream.
+
+---
+
+## 6. Independent Output Subsystems & Peer IPC Protocol (`IpcRuntime`)
+
+### 6.1 `IpcRuntime` & `OutputSession` Lifecycle
+
+Both `Stimulation` and `Actuation` inherit from [OutputSession](../omnibci/application/services/output_session.py) and communicate over [IpcRuntime](../omnibci/infrastructure/ipc/runtime.py):
+
+```mermaid
+stateDiagram-v2
+    [*] --> Stopped
+    Stopped --> Prepared: "prepare_external() or start(auto_spawn=false, disconnected)"
+    Stopped --> Active: "start(auto_spawn=true) or start(auto_spawn=false, connected)"
+    Prepared --> Active: "External node connects + start()"
+    Prepared --> Stopped: "stop() (unaccepted listener cancelled locally)"
+    Active --> Stopped: "stop() (managed child joined / external stop or settlement confirmed)"
+    Prepared --> Quarantined: "PeerDeliveryFault / unconfirmed stop"
+    Active --> Quarantined: "Subprocess crash / PeerDeliveryFault / ActuationFault (LINK_LOST, COMMAND_FAILED) / timeout / unconfirmed settlement"
+    Quarantined --> Prepared: "prepare_external() (republish retained external listener)"
+    Quarantined --> Stopped: "Confirmed stop() / release()"
+```
+
+| Aspect | Stimulation ([stimulation_service.py](../omnibci/application/services/stimulation_service.py)) | Actuation ([actuation_service.py](../omnibci/application/services/actuation_service.py)) |
+| --- | --- | --- |
+| **Default TCP Listener** | `127.0.0.1:8765` (bound on demand; `max_clients=1` when external) | `127.0.0.1:8001` (bound on demand; always `max_clients=1`) |
+| **Session Identity** | Independent session UUID (`CONFIG.generation`), `engine_revision = None` | Independent session UUID (`CONFIG.generation`), `engine_revision = None` |
+| **Closed-Loop Link** | `engine_linked` when Engine ready + Stimulation active & connected; forwards `TrialCompleted` for visual feedback | `engine_linked` when Engine ready + Actuation active & connected; translates `TrialCompleted` -> `ActuationCommand(ActuationIntent)` |
+| **Command Queuing** | FIFO `_QueuedStimTrial` queue correlated back to caller upon trial presentation; emits `StimulationAck` | **1-slot latest-value mailbox** (supersedes older pending intents with `status="superseded"`) + optional `max_command_age_s` staleness gate (`status="stale"`) |
+| **Liveness & Safety** | Nominal display refresh rate check (`validate_display_refresh_rate`), monotonic elapsed-seconds `RenderLoop`, `TriggerEmitter.clear()` on teardown | Periodic `ActuationState` heartbeat (`watchdog_timeout_s / 2`), channel-tagged `PeerChannel` watchdog (`LINK_LOST` failsafe) and classified `ActuationFault` handling (`INVALID_COMMAND` recorded without quarantine; `LINK_LOST` during unsettled execution and `COMMAND_FAILED` / `COMMAND_INTERRUPTED` pause the actuation node, cancel pending intents, and quarantine `"actuation"` while ignoring stale `channel_id` alarms), plus mandatory `SettleActuation` receipt (`paused`, `execution_complete`, `outputs_settled`) before resume, stop, or replacement |
+
+### 6.2 Wire Protocol & External-Node Handshake
+
+All `IpcRuntime <-> Output Host` links use [protocol.py](../omnibci/infrastructure/ipc/protocol.py), [contracts.py](../omnibci/infrastructure/ipc/contracts.py), [network.py](../omnibci/infrastructure/ipc/network.py), and [peer_channel.py](../omnibci/infrastructure/ipc/peer_channel.py):
+
+```text
++---------------------------+---------------------------+-------------------------------+
+| version: uint32 BE (4 B)  | body_size: uint32 BE (4 B)| UTF-8 JSON Body (0 .. 1 MiB)  |
+| PROTOCOL_VERSION = 1      | 0 = keep-alive frame      | {"type": <EventType>, "data"} |
++---------------------------+---------------------------+-------------------------------+
+```
+
+1. **Pre-Allocation Header Validation:** Readers validate the 8-byte header (`version == 1`, `body_size <= 1,048,576`) before reading the body, preventing peer-controlled memory exhaustion.
+2. **Pinned Execution Handshake (External Nodes):**
+   - External nodes ([node_client.py](../omnibci/infrastructure/node_client.py)) poll `GET /api/v1/config/nodes/{role}` until the role is prepared (`state == "running"`), receiving a role-scoped `NodeConfiguration` with `generation`, `module_revisions`, and `operation_id`.
+   - After initializing local plugins and hardware/display, the node dials TCP and sends `EventType.PeerHello` carrying its local `PluginExecutionReceipt` (artifact, bindings, content, and environment SHA-256 digests).
+   - `NetworkServer` verifies `PeerIdentity.accepts(receipt)`, pins the receipt for single-connection exclusivity (`_one_connection`), records it in `PluginExecutionHistory`, and replies `EventType.PeerAccepted` before admitting business events.
+3. **Bounded Non-Blocking Sender & Anti-Replay:**
+   - Each `PeerChannel` owns a 64-item `asyncio.Queue` tagged with the active socket's `connection_token`. EventBus callbacks enqueue without awaiting socket I/O; queue overflow or write timeout closes the socket, publishes `PeerDeliveryFault` (listing `unsent_command_ids`), and never replays queued messages onto a subsequent reconnection.
+
+---
+
+## 7. Configuration, Runtime Identity & Transactional Apply Engine
+
+### 7.1 User Configuration & State Directory Layout
+
+Located at `OMNIBCI_CONFIG_DIR` or platform default (`~/Library/Application Support/OmniBCI` on macOS, `~/.config/OmniBCI` on Linux, `%LOCALAPPDATA%/OmniBCI` on Windows; see [config_paths.py](../omnibci/infrastructure/config_paths.py)):
+
+```text
+<config_root>/
+├── settings.toml                       # Shared file: [engine] runtime settings + Server startup settings
+├── activation/
+│   ├── acquisition.toml                # Accepted Acquisition settings + pinned plugin bindings
+│   ├── processing.toml                 # Accepted Processing settings + decoder/detector/filter bindings
+│   ├── stimulation.toml                # Accepted Stimulation settings + paradigm/trigger bindings
+│   ├── actuation.toml                  # Accepted Actuation settings + effector binding
+│   └── history/<module>/<entry_id>.toml # Accepted module activation history (A -> B -> A supported)
+├── plugin-profiles/
+│   └── <profile_id>/
+│       ├── current.toml                # Reusable named parameter profile (integer revision)
+│       └── history/<rev>.toml          # Immutable profile history
+├── execution-history/
+│   └── <sha256>.json                   # Recorded PluginExecutionReceipts from workers and external nodes
+└── locks/
+    ├── controller.lock                 # Server lifespan exclusive OS lock (paired with <plugin_root>/locks/controller.lock)
+    ├── worker-{acquisition,processing,stimulation,actuation}.lock # Managed child OS locks (held in both roots through teardown)
+    └── {settings,profiles,acquisition,processing,stimulation,actuation}.lock
+```
+
+At lifespan startup, `AppContainer.start()` / `start_async()` acquires `locks/controller.lock` immediately on both resolved `config_root` and `plugin_root` in sorted path order via [storage.py](../omnibci/infrastructure/storage.py) (creating no lock files when merely constructing the FastAPI app), then probes all four `locks/worker-<module>.lock` files under one shared `3 s` grace deadline so workers exiting after an abrupt prior controller crash can finish cleanup before takeover; contention or timeout rolls back both controller locks without mutating state.
+
+### 7.2 Three-Tier Configuration & Apply Strategies
+
+1. **Saved Profiles (`PluginProfile`):** Optional reusable parameter presets per plugin contribution; editing or saving a Profile never mutates a running module.
+2. **Accepted Configuration (`ModuleActivation` / `EngineSettings`):** Persisted in `activation/*.toml` and `settings.toml` (`[engine]`), versioned by deterministic SHA-256 content hashes. Note that `[engine]` and Server startup settings (`LOGGING.*`, `NEUROENGINE.command_timeout_s`, `PLUGINS.user_dir`) share `settings.toml` under `locks/settings.lock` while hashing and validating independently so invalid values in one never block repairing the other.
+3. **Applied Runtime Configuration:** Held in memory by the owning runtime (`NeuroEngineService` for `engine`/`acquisition`/`processing`; `StimulationAppService` for `stimulation`; `ActuationAppService` for `actuation`).
+
+**[RuntimeConfigurationService](../omnibci/application/services/runtime_configuration_service.py) & [RuntimeApplyCoordinator](../omnibci/application/services/runtime_apply_service.py) Transition Matrix:**
+
+| Change Scope | Selected Strategy | Execution Behavior |
+| --- | --- | --- |
+| Identical revision | `no_change` | No runtime restart or history entry. |
+| Stopped owner / stopped worker | `select_on_start` | Validates and persists accepted configuration; acknowledges on inactive Engine graph if applicable. |
+| Decoder/Filter parameters marked `x-apply: "trial"` | `trial_boundary` | Stages candidate pipeline in `SignalProcessor` via `StageProcessingConfiguration`; swaps atomically at the next epoch open (`CancelProcessingConfiguration` reconciles timeouts). |
+| Other Decoder/Filter changes (same detector/mapping/baseline) | `module` (processing) | Detaches and drains Processing input, replaces pipeline inside the live worker, persists TOML, re-prepares and re-attaches input (rolls back pipeline and TOML on failure). |
+| Stimulation or Actuation changes | `module` (output) | Settles/stops only that output session via `OutputSession`, starts/prepares replacement, persists TOML, and restores previous session on failure without touching `NeuroEngine`. |
+| Processing detector, `baseline_duration`, or channel mapping | `rebuild` (processing) | Detaches input, stops and respawns `SignalProcessingWorker`, persists TOML, re-attaches input. |
+| Acquisition source or parameters | `rebuild` (acquisition) | Drains stream, captures `SourceCheckpoint` (if supported), restarts `AcquisitionWorker`, reconnects, restores checkpoint or verifies `live-current` support (`restart-only` sources pause safely rather than rewinding), persists TOML, and resumes streaming. |
+| Engine foundation (`queue_size`, `startup_timeout_s`, `debug`) | `rebuild` (engine) | Quiesces Acquisition/Processing, rebuilds `NeuroEngine` with a new `generation`, restores previously active A/P workers and source state, while leaving independent `Stimulation` and `Actuation` sessions uninterrupted. |
+
+---
+
+## 8. Plugin Architecture (Plugin API v1)
+
+### 8.1 Contribution Kinds & Canonical SDK (`omnibci.sdk`)
+
+| Subsystem | Contribution Kind | Base Contract in `omnibci.sdk` | Execution Process |
+| --- | --- | --- | --- |
+| **Acquisition** | `acquisition` | `SignalSource` (+ `SignalInfo`, `ChannelDescriptor`, `SourceObservation`, `SourceCheckpoint`) | `AcquisitionWorker` |
+| **Processing** | `epoch_detector`<br>`filter`<br>`decoder` | `EpochDetector` (`EpochBoundary`)<br>`Filter`<br>`Decoder` (`Prediction`) | `SignalProcessingWorker` |
+| **Stimulation** | `paradigm`<br>`trigger` | `Paradigm` (borrows `RenderSurface`, `Rect`, `Color`, `TextureHandle`, `TriggerOutput`)<br>`TriggerEmitter` | `Stimulation` process / external node |
+| **Actuation** | `effector` | `Effector` | `Actuation` process / external node |
+
+Constructors follow one strict signature rule across API v1: keyword-only `parameters` (validated and defaulted against the contribution's JSON Schema) and `resource_root: Path`, plus `input_signal: SignalInfo` for the three Processing kinds.
+
+### 8.2 Four-Stage Plugin Pipeline
+
+```mermaid
+flowchart LR
+    M["manifest.toml + *.schema.json"] -->|"1. Static Parse (No Import)"| Cat["PluginCatalog"]
+    Cat -->|"2. Store & In-Memory RLock"| Store["ManagedPluginPackageStore + RLock"]
+    Store -->|"3. Pin & Hash Inventory"| Prep["PluginArtifactPreparer -> PluginExecutionReceipt"]
+    Prep -->|"4. SHA-256 Verified Import"| Load["PluginLoader (_ArtifactFinder / _ArtifactSourceLoader)"]
+```
+
+1. **Built-in & Managed Package Discovery ([catalog.py](../omnibci/infrastructure/plugin_management/catalog.py), [manifest.py](../omnibci/infrastructure/plugin_management/manifest.py)):** Scans built-in plugins (`omnibci/infrastructure/plugins/`) and enabled user packages (`OMNIBCI_PLUGIN_DIR` or `<user_data>/plugins/`), validating `manifest.toml` v1, platform/Python/OmniBCI compatibility, channel requirements, and JSON Schemas without executing plugin code.
+2. **Package Store, Marketplace & Reference Protection ([store.py](../omnibci/infrastructure/plugin_management/store.py), [execution_history.py](../omnibci/infrastructure/plugin_management/execution_history.py), [package_service.py](../omnibci/application/plugin_management/package_service.py)):** Manages `.zip` archive installation, enable/disable state, marketplace downloads ([market.py](../omnibci/infrastructure/plugin_management/market.py)), and execution-receipt audit history with zero persistent runtime state files. A shared in-memory `threading.RLock` wired in [bootstrap.py](../omnibci/bootstrap.py) serializes configuration writes, artifact preparation, and package mutations: additive operations (`install`, `enable`) stay non-blocking while modules run, and `PluginPackageService` inspects saved profiles, accepted configurations, pending operations, and live runtime snapshots across `Engine`, `Stimulation`, and `Actuation` to block disabling or uninstalling in-use packages.
+3. **Artifact Preparation & Execution Receipts ([preparation.py](../omnibci/infrastructure/plugin_management/preparation.py)):** Before spawning a local host, `PluginArtifactPreparer` inventories every file in each selected plugin directory, embedding verified file maps (`PLUGINS.artifacts`) into the child's snapshot and generating a `PluginExecutionReceipt` recorded on startup confirmation.
+4. **Verified On-Demand Loading ([loader.py](../omnibci/infrastructure/plugin_management/loader.py)):** Installs a custom `sys.meta_path` finder (`_ArtifactFinder`) that loads each plugin under an isolated synthetic package root `_omnibci_plugin_<sha256>`, forbids bytecode-only `.pyc` imports, refuses symlink/path escapes, and re-verifies every `.py` and native extension file's SHA-256 against the prepared inventory at load time.
+
+---
+
+## 9. Presentation, Security, Web Console & Desktop Architecture
+
+### 9.1 REST API, WebSocket Stream & Security Middleware
+
+- **REST Contract (`/api/v1`):** 13 modular FastAPI routers (`server`, `engine`, `acquisition`, `processing`, `stimulation`, `actuation`, `results`, `config`, `signal_setup`, `plugin_config`, `runtime_config`, `plugin_packages`, `plugin_market`) return `{success: true, message, data}` or `{success: false, code, message, detail}` ([errors.py](../omnibci/presentation/errors.py)). [scripts/export_openapi.py](../scripts/export_openapi.py) exports [docs/openapi.json](openapi.json), which generates [web/src/api/rest-types.ts](../web/src/api/rest-types.ts) (`npm --workspace web run codegen`).
+- **WebSocket Stream (`/api/v1/ws/results`):** [ResultsBroadcaster](../omnibci/presentation/websockets/results.py) bridges background threads onto FastAPI's event loop, pushing discriminated JSON messages (`TrialCompleted`, `StimulationAck`, `StimulationStatus`, and 15 s `Ping` heartbeats). On the client, [useResultsFeed.ts](../web/src/hooks/useResultsFeed.ts) opens the socket prior to fetching `GET /api/v1/results`, reconciles live increments and snapshots by `(generation, trial_number)`, and feeds live `StimulationStatus` updates into `useRuntimeControls`.
+- **Authentication & CSRF/Origin Protection ([security.py](../omnibci/presentation/security.py)):**
+  - When `OMNIBCI_API_TOKEN` is set, CLI/node/Desktop clients authenticate via `Authorization: Bearer <token>`.
+  - Browser clients exchange the token once at `POST /api/v1/server/session` for an `HttpOnly`, `SameSite=Strict` session cookie (`omnibci_session`; never stored in `localStorage` or URLs). All cookie-authenticated writes and WebSocket handshakes enforce strict `Origin` matching (`same_origin()`).
+- **Graceful Write Draining & Reversible Shutdown ([security.py](../omnibci/presentation/security.py), [shutdown_service.py](../omnibci/application/services/shutdown_service.py)):**
+  - `RequestGate.prepare()` rejects new mutating HTTP requests (`409 CONFLICT`) and awaits in-flight writes while keeping `GET` status/log endpoints responsive.
+  - `ServerShutdownService.prepare()` waits for active configuration tasks, then stops `Stimulation`, `Actuation`, and `NeuroEngine` under `"all"` admission while keeping `IpcRuntime` alive so Desktop users can `resume` if a hardware stop fails. Final lifespan exit calls `AppContainer.stop()`, which always stops `IpcRuntime` and releases both controller root locks once IPC cleanup succeeds and the `neuro-engine` thread finishes (including deferred release via `on_shutdown_complete` / `after_thread_exit` after a shutdown timeout).
+
+### 9.2 React Web Console (`web/`)
+
+```mermaid
+flowchart TD
+    Shell["Shells & App Chrome (BrowserApp, DesktopApp, App, TopBar, StatusBar, routes)"]
+    Features["Feature Workspaces (features/session/*, features/results/*, PluginMarket, ConfigCard, ServerLogs)"]
+    Hooks["Runtime & Config Hooks (useCurrentConfiguration, useRuntimeConfiguration, useRuntimeControls, useAcquisition, useAcquisitionPreview, useResultsFeed)"]
+    Domain["Pure Domain Layer (web/src/domain/* — Zero React / Zero CSS)"]
+    UI["Zero-Dep Native UI Primitives & Tokens (web/src/shared/ui/*)"]
+    API["REST & WS Clients (web/src/api/*, generated rest-types.ts)"]
+    Platform["PlatformHost Port (web/src/platform/* — BrowserHost / DesktopHost)"]
+
+    Shell --> Features
+    Shell --> Hooks
+    Features --> Hooks
+    Features --> Domain
+    Features --> UI
+    Hooks --> Domain
+    Hooks --> API
+    API --> Platform
+    Shell --> Platform
+```
+
+- **Four-Workspace Workbench Shell & Legacy Hash Compatibility ([App.tsx](../web/src/App.tsx), [routes.ts](../web/src/app/routes.ts), [TopBar.tsx](../web/src/app/TopBar.tsx), [StatusBar.tsx](../web/src/app/StatusBar.tsx), [WorkspaceChrome.tsx](../web/src/app/WorkspaceChrome.tsx), [ConsoleProvider.tsx](../web/src/app/ConsoleProvider.tsx)):** Consolidates navigation into four top-level spaces—**Session** (`#session`), **Results** (`#results`), **Plugins** (`#plugins`), and **Settings** (`#general`, `#logs`). Legacy routes (`#acquisition`, `#processing`, `#stimulation`, `#actuation`, `#run`) automatically redirect into the Session workspace and matching configuration drawer.
+- **Unified Session Workspace ([web/src/features/session/](../web/src/features/session/)):**
+  - **v2 Pipeline Board ([SessionPage.tsx](../web/src/features/session/SessionPage.tsx), [PipelineBoard.tsx](../web/src/features/session/PipelineBoard.tsx), [PipelineNodeCard.tsx](../web/src/features/session/PipelineNodeCard.tsx)):** Mirrors backend process topology directly—an `Engine` container enclosing `Acquisition -> Signal Processing` (with live channel-mapping summary) bridged via trial-sync and command lines to parallel independent `Stimulation` and optional `Actuation` nodes (`Waiting for Engine` when active before Engine start).
+  - **Slide-Over Configuration Drawer ([ConfigDrawer.tsx](../web/src/features/session/ConfigDrawer.tsx), [useDrawerCatalog.ts](../web/src/features/session/useDrawerCatalog.ts), [PresetBar.tsx](../web/src/features/session/PresetBar.tsx), [DrawerFilterChain.tsx](../web/src/features/session/DrawerFilterChain.tsx), [DrawerAdvancedSettings.tsx](../web/src/features/session/DrawerAdvancedSettings.tsx)):** Unifies plugin selection, saved profile CRUD, schema-driven forms ([SchemaForm.tsx](../web/src/SchemaForm.tsx)), ordered filter-chain authoring (new draft, add, reorder, remove), decoder channel mapping ([ProcessingInput.tsx](../web/src/ProcessingInput.tsx), auto-refreshed on Acquisition/Processing revisions and polled `source_revision`), host/timing settings (preserving empty numeric inputs for validation), multi-client conflict recovery (`loadAccepted`), and inline module controls ([ModuleRuntime.tsx](../web/src/ModuleRuntime.tsx)).
+  - **One-Click Session Orchestration, Preflight & Signal Inspection ([useSessionRunner.ts](../web/src/features/session/useSessionRunner.ts), [PreflightPopover.tsx](../web/src/features/session/PreflightPopover.tsx), [TrialPanel.tsx](../web/src/features/session/TrialPanel.tsx), [SignalPreviewCard.tsx](../web/src/features/session/SignalPreviewCard.tsx), [useAcquisitionPreview.ts](../web/src/hooks/useAcquisitionPreview.ts)):** Starts the sequential Engine chain (`Engine -> Connect -> Read -> Processing`) in parallel with independent outputs, enforces multi-client conflict checks consistently across Preflight, Start, and Retry, and on `Stop session` drains in-flight starts before rechecking and stopping any subsystem that became active during cancellation. Collapsible panels house the discrete single-chunk waveform preview alongside the exact matrix inspector ([AcquisitionPreview.tsx](../web/src/AcquisitionPreview.tsx), collapsed by default so `usePreviewPoll` runs one active status loop—`1.5 s` in the card or `250 ms` in the inspector—stopping when idle or once `last_enqueued_sequence` and its waveform arrive, while `usePreviewWaveform` shares in-flight chunk reads across the sparkline, matrix detail, and retained-window search), epoch log, and stimulation acknowledgements.
+- **Consolidated Results, Plugins & Settings Views:** [ResultsPage.tsx](../web/src/features/results/ResultsPage.tsx) combines [TrialResults.tsx](../web/src/TrialResults.tsx), paginated [EpochProcessing.tsx](../web/src/EpochProcessing.tsx), and acknowledgements; **Plugins** hosts [PluginMarket.tsx](../web/src/PluginMarket.tsx) and [DecoderDeveloperGuide.tsx](../web/src/DecoderDeveloperGuide.tsx); **Settings** hosts [ConfigCard.tsx](../web/src/ConfigCard.tsx) and [ServerLogs.tsx](../web/src/ServerLogs.tsx).
+- **Pure Domain Layer & Zero-Dependency Native UI ([web/src/domain/](../web/src/domain/), [web/src/shared/ui/](../web/src/shared/ui/)):**
+  - Pure TypeScript modules—[module-state.ts](../web/src/domain/module-state.ts), [pipeline.ts](../web/src/domain/pipeline.ts), [preflight.ts](../web/src/domain/preflight.ts), [session-runner.ts](../web/src/domain/session-runner.ts), [trial-plan.ts](../web/src/domain/trial-plan.ts), [schema-validation.ts](../web/src/domain/schema-validation.ts), and [processing-input.ts](../web/src/domain/processing-input.ts)—own state derivation, session orchestration, and schema/channel-mapping validation with explicit translator injection and verified zero React or CSS imports.
+  - [tokens.css](../web/src/shared/ui/tokens.css), [primitives.css](../web/src/shared/ui/primitives.css), and [index.tsx](../web/src/shared/ui/index.tsx) implement semantic design tokens (`light-dark()`, `prefers-reduced-motion`, `prefers-contrast: more`) and accessible native primitives (`StatusRing`, `Popover`, `Drawer`, `Disclosure`) with zero third-party UI runtime dependencies beyond `react` and `react-dom`.
+- **Dual-Host Platform Boundary ([web/src/platform/](../web/src/platform/), [transport.ts](../web/src/api/transport.ts), [results-socket.ts](../web/src/api/results-socket.ts)):** Isolates REST, WebSocket, request-cancellation guards ([request-guard.ts](../web/src/platform/request-guard.ts)), dirty-state, language, and file-picker capabilities behind a single typed `PlatformHost` contract ([contracts.ts](../web/src/platform/contracts.ts)), routing over browser `fetch`/`WebSocket` in web mode ([BrowserApp.tsx](../web/src/BrowserApp.tsx), [browser-host.ts](../web/src/platform/browser-host.ts)) or through Electron's `app://omnibci` scheme and IPC subscription bridge in desktop mode ([DesktopApp.tsx](../web/src/DesktopApp.tsx), [desktop-host.ts](../web/src/platform/desktop-host.ts)). Both shells inject their server-connection pill into the shared `TopBar` and share 100% of UI components, domain logic, hooks, and full `en`/`zh` locales.
+
+### 9.3 Electron Desktop & Relocatable Python Runtime (`desktop/`)
+
+```mermaid
+sequenceDiagram
+    participant R as Renderer (React UI, app://omnibci)
+    participant M as Electron Main (ServerConnection + LocalServer)
+    participant P as Bundled CPython (server.py --desktop)
+
+    R->>M: IPC connection:connect({kind: "owned"})
+    M->>P: spawn python -I -B -u -m omnibci.presentation.server --desktop
+    M->>P: stdin JSONL {"op": "bootstrap", "token": "<random>", "launch_id": "..."}
+    P->>P: dup stdout -> redirect fd 1 to stderr -> bind 127.0.0.1:0 + Win32 Job
+    P-->>M: stdout JSONL {"event": "ready", "url": "http://127.0.0.1:<port>", "instance_id": "..."}
+    M->>P: GET /api/v1/server/info (Bearer token, verify instance_id & desktop_api_version == 1)
+    M-->>R: connection:changed (status = "ready")
+    R->>M: fetch("app://omnibci/api/v1/...") + IPC results:subscribe
+    M->>P: Forward HTTP + WS with Bearer token (credentials never enter renderer)
+    Note over R,P: On Window Close / Disconnect
+    M->>P: stdin JSONL {"op": "prepare_shutdown", "id": "..."}
+    P-->>M: {"event": "shutdown_progress", "phase": "..."} -> {"event": "result", "ok": true}
+    M->>P: stdin JSONL {"op": "shutdown", "id": "..."}
+```
+
+- **Renderer Isolation ([main.ts](../desktop/src/main.ts), [preload.ts](../desktop/src/preload.ts)):** Runs with `contextIsolation: true`, `sandbox: true`, `nodeIntegration: false`, all browser permissions denied, navigation/popups blocked, and a strict `Content-Security-Policy` served via the custom `app://omnibci` protocol handler. Bearer tokens live solely inside `ServerConnection` in the Electron main process.
+- **FD-Isolated Sidecar Protocol ([server.py](../omnibci/presentation/server.py)):** Immediately on `--desktop` startup, Python duplicates the inherited `stdout` descriptor for JSONL control messages and redirects file descriptor `1` (`stdout`) to `stderr` via `os.dup2`, ensuring stray `print()` calls or C-library output from native EEG/OpenGL drivers can never corrupt the control stream.
+- **Reproducible Bundled Runtime ([desktop.md](desktop.md)):** Packages a real, relocatable `python-build-standalone` CPython 3.14.8 interpreter outside `app.asar` (preserving `sys.executable` and `multiprocessing` `spawn` semantics across `win32-x64`, `darwin-arm64`, `darwin-x64`, and `linux-x64`), verified against hash-locked wheels (`desktop/runtime/locks/`), Mach-O/GLIBC baseline audits, post-build [verify-runtime.py](../desktop/scripts/verify-runtime.py), and end-to-end Electron [smoke.mjs](../desktop/scripts/smoke.mjs).
+
+---
+
+## 10. Documentation Map
+
+| Topic | Document |
+| --- | --- |
+| Plugin API v1 (`omnibci.sdk`) contracts & lifecycles | [plugin-api-v1.md](plugin-api-v1.md) |
+| `manifest.toml` v1 & parameter/payload JSON schemas | [plugin-manifest.md](plugin-manifest.md) |
+| Plugin CLI workflow (`validate`, `package`, `develop`) | [plugin-development.md](plugin-development.md) |
+| Authoring a third-party Decoder plugin | [decoder-plugin-development.md](decoder-plugin-development.md) |
+| Web/Server REST, auth & WebSocket contracts | [frontend-separation.md](frontend-separation.md), [openapi.json](openapi.json) |
+| Electron desktop packaging & runtime verification | [desktop.md](desktop.md) |
+| Test suites & hardware/display validation gates | [validation.md](validation.md) |

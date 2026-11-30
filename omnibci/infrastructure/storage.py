@@ -1,13 +1,57 @@
 """Shared filesystem locking, atomic writes, and strict JSON parsing."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import errno
 import json
 import os
 from pathlib import Path
 import tempfile
 import time
+from typing import Iterable
+
+from omnibci.application.configuration.definitions import MODULES
+
+
+_WORKER_EXIT_GRACE_S = 3.0
+
+
+class ControllerOwnershipError(RuntimeError):
+    """A controller or managed worker still owns a requested root."""
+
+
+@contextmanager
+def _root_locks(roots: Iterable[Path], name: str, conflict: str, *, deadline: float | None = None):
+    ordered_roots = sorted({Path(root).resolve() for root in roots if root is not None}, key=str)
+    if deadline is None:
+        deadline = time.monotonic()  # A new owner must acquire its own locks immediately.
+    with ExitStack() as stack:
+        for root in ordered_roots:
+            path = root / "locks" / f"{name}.lock"
+            try:
+                stack.enter_context(file_lock(path, deadline=deadline, timeout_message=f"{conflict} {root}"))
+            except TimeoutError as exc:
+                raise ControllerOwnershipError(str(exc)) from exc
+        yield
+
+
+def worker_root_locks(roots: Iterable[Path], module: str, *, deadline: float | None = None):
+    """Hold this module's locks until its device and plugin cleanup has returned."""
+    if module not in MODULES:
+        raise ValueError(f"Unknown worker module: {module}")
+    return _root_locks(roots, f"worker-{module}", f"A managed {module} worker still owns", deadline=deadline)
+
+
+def acquire_controller_locks(roots: Iterable[Path]) -> ExitStack:
+    """Exclude other controllers and check for surviving workers before takeover."""
+    roots = tuple(roots)
+    with ExitStack() as owned:
+        owned.enter_context(_root_locks(roots, "controller", "Another OmniBCI server already owns"))
+        deadline = time.monotonic() + _WORKER_EXIT_GRACE_S
+        for module in MODULES:
+            with worker_root_locks(roots, module, deadline=deadline):
+                pass
+        return owned.pop_all()
 
 
 @contextmanager
@@ -15,9 +59,10 @@ def file_lock(
     path: Path,
     *,
     timeout_s: float | None = 5.0,
+    deadline: float | None = None,
     timeout_message: str = "Timed out waiting for the file lock",
 ):
-    """Serialize cooperating writers across processes and platforms."""
+    """Serialize cooperating writers. A shared monotonic deadline takes precedence over timeout_s."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.parent.is_symlink() or path.is_symlink():
         raise OSError("Lock path must not contain symlinks")
@@ -48,10 +93,11 @@ def file_lock(
             def release() -> None:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
-        if timeout_s is None:
+        if deadline is None and timeout_s is not None:
+            deadline = time.monotonic() + timeout_s
+        if deadline is None:
             acquire(blocking=True)
         else:
-            deadline = time.monotonic() + timeout_s
             while True:
                 try:
                     acquire(blocking=False)
@@ -59,9 +105,10 @@ def file_lock(
                 except OSError as exc:
                     if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                         raise
-                    if time.monotonic() >= deadline:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
                         raise TimeoutError(timeout_message) from exc
-                    time.sleep(0.01)
+                    time.sleep(min(0.01, remaining))
         try:
             yield
         finally:

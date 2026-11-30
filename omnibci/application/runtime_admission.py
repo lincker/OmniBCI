@@ -1,13 +1,89 @@
 """Exclude overlapping module transitions from complete user operations."""
 import asyncio
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from functools import wraps
 from inspect import iscoroutinefunction
-from threading import Condition, RLock
+from threading import Condition, RLock, get_ident
 
 from omnibci.application.configuration.definitions import ENGINE_MODULES, MODULES
 from omnibci.application.configuration.errors import ProfileRevisionConflict
+
+
+class AsyncSyncRLock:
+    """Re-entrant lock shared across sync threads and async coroutines without holding a thread lock across await."""
+
+    def __init__(self) -> None:
+        self._lock = RLock()
+        self._condition = Condition(self._lock)
+        self._owner: tuple[str, object] | None = None
+        self._depth = 0
+        self._waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+
+    @staticmethod
+    def _current_owner() -> tuple[str, object]:
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
+        return ("task", task) if task is not None else ("thread", get_ident())
+
+    def _wake_waiters_locked(self) -> None:
+        self._condition.notify_all()
+        for loop, event in tuple(self._waiters):
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(event.set)
+
+    def acquire(self, *, owner=None) -> None:
+        owner = self._current_owner() if owner is None else owner
+        with self._condition:
+            while self._owner is not None and self._owner != owner:
+                self._condition.wait()
+            self._owner = owner
+            self._depth += 1
+
+    def release(self, *, owner=None) -> None:
+        owner = self._current_owner() if owner is None else owner
+        with self._condition:
+            if self._owner != owner or self._depth <= 0:
+                raise RuntimeError("Cannot release un-acquired lock")
+            self._depth -= 1
+            if self._depth == 0:
+                self._owner = None
+                self._wake_waiters_locked()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
+
+    async def acquire_async(self, *, owner=None):
+        owner = self._current_owner() if owner is None else owner
+        waiter: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
+        try:
+            while True:
+                with self._lock:
+                    if self._owner is None or self._owner == owner:
+                        self._owner = owner
+                        self._depth += 1
+                        return self
+                    if waiter is None:
+                        waiter = (asyncio.get_running_loop(), asyncio.Event())
+                        self._waiters.add(waiter)
+                    waiter[1].clear()
+                await waiter[1].wait()
+        finally:
+            if waiter is not None:
+                with self._lock:
+                    self._waiters.discard(waiter)
+
+    async def __aenter__(self):
+        return await self.acquire_async()
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        self.release()
 
 
 class RuntimeAdmission:
@@ -20,7 +96,23 @@ class RuntimeAdmission:
         self._stopping = {}
         self._quarantine = {}
         self._waiters = set()
+        self._state_listeners = []
         self._owner = ContextVar(f"runtime_owner_{id(self)}", default=None)
+
+    def add_state_listener(self, callback) -> None:
+        """Register a non-blocking callback invoked when quarantine/recovery state changes."""
+        with self._lock:
+            if callback not in self._state_listeners:
+                self._state_listeners.append(callback)
+
+    def _notify_state_changed(self) -> None:
+        with self._lock:
+            listeners = tuple(self._state_listeners)
+        for listener in listeners:
+            try:
+                listener()
+            except Exception:
+                pass
 
     def _scopes(self, scopes):
         if scopes is None:
@@ -52,24 +144,38 @@ class RuntimeAdmission:
         if not recovery and self.requires_recovery(scopes):
             raise ProfileRevisionConflict("Runtime module requires recovery; stop it before resuming commands")
 
-    @contextmanager
-    def command(self, scopes=None, *, recovery=False):
+    def reserve_command(self, scopes=None, *, recovery=False):
+        """Reserve a command scope before launching a service-owned task."""
         with self._lock:
             scopes = self._scopes(scopes)
-            nested = self._nested(scopes)
+            if self._nested(scopes):
+                return None
+            self._check(scopes, transition=False, recovery=recovery)
+            owner = object()
+            self._owners[owner] = scopes, "command"
+            return owner
+
+    @contextmanager
+    def command(self, scopes=None, *, reservation=None, recovery=False):
+        with self._lock:
+            scopes = self._scopes(scopes)
+            nested = reservation is None and self._nested(scopes)
             if not nested:
-                self._check(scopes, transition=False, recovery=recovery)
-                owner = object()
-                self._owners[owner] = scopes, "command"
+                if reservation is None:
+                    self._check(scopes, transition=False, recovery=recovery)
+                    reservation = object()
+                    self._owners[reservation] = scopes, "command"
+                elif self._owners.get(reservation) != (scopes, "command"):
+                    raise RuntimeError("Runtime reservation does not own the requested modules")
         if nested:
             yield
             return
-        context = self._owner.set(owner)
+        context = self._owner.set(reservation)
         try:
             yield
         finally:
             self._owner.reset(context)
-            self.release_reservation(owner)
+            self.release_reservation(reservation)
 
     def reserve_transition(self, scopes=None, *, recovery=False):
         """Reserve before publishing queued work so Stop cannot pass it."""
@@ -206,21 +312,28 @@ class RuntimeAdmission:
 
     def quarantine(self, reason: str, scopes=None):
         with self._lock:
+            previous = dict(self._quarantine)
             if scopes == "engine" or scopes is None or self._scopes(scopes) == frozenset(ENGINE_MODULES):
                 self._quarantine["engine"] = reason
             else:
                 self._quarantine.update({module: reason for module in self._scopes(scopes)})
+            changed = self._quarantine != previous
+        if changed:
+            self._notify_state_changed()
 
     def clear_quarantine(self, scopes=None):
         with self._lock:
+            previous = dict(self._quarantine)
             if scopes == "engine":
                 self._quarantine.pop("engine", None)
-                return
-            if scopes is None or scopes == "all":
+            elif scopes is None or scopes == "all":
                 self._quarantine.clear()
-                return
-            for module in self._scopes(scopes):
-                self._quarantine.pop(module, None)
+            else:
+                for module in self._scopes(scopes):
+                    self._quarantine.pop(module, None)
+            changed = self._quarantine != previous
+        if changed:
+            self._notify_state_changed()
 
 
 def admitted(method=None, *, scopes=None, recovery=False):

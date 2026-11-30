@@ -3,7 +3,6 @@ import asyncio
 import multiprocessing as mp
 import os
 from pathlib import Path
-import pickle
 from queue import Empty, Full
 import subprocess
 import sys
@@ -16,12 +15,13 @@ import pytest
 from omnibci.application.acquisition_preview import MAX_FRAME_BYTES, PREVIEW_QUEUE_SIZE
 from omnibci.infrastructure.acquisition.preview_cache import PreviewCache
 from omnibci.infrastructure.acquisition.preview_channel import PreviewChannel
+from omnibci.infrastructure.acquisition.preview_codec import encode_preview_frame
 from omnibci.infrastructure.neuroengine.builder import NeuroEngineBuilder
 from tests.neuroengine.test_neuro_engine import _make_engine
 
 
 def _frame(sequence=0):
-    return pickle.dumps({
+    return encode_preview_frame({
         "capture_id": "capture", "generation": "generation", "sequence_id": sequence,
         "timestamp_ns": "1800000000000000001", "original_shape": [2, 2],
         "dtype": "int64", "row_indices": [0, 1], "sample_start": 0, "sample_count": 2,

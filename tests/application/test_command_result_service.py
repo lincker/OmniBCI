@@ -349,3 +349,553 @@ def test_queries_and_cross_module_attachment_have_explicit_owners():
         command_contract(EventType.CommandResult)
     with pytest.raises(ValueError):
         command_contract(199)
+
+
+@pytest.mark.asyncio
+async def test_request_async_wakes_immediately_on_result(monkeypatch):
+    import asyncio
+    from omnibci.application.services import command_result_service
+
+    monkeypatch.setattr(command_result_service, "_STATE_POLL_S", 1.0)
+    engine = _Engine()
+    broker = CommandResultBroker(engine, timeout_s=2.0)
+
+    def complete_from_thread(event: Event) -> None:
+        def deliver() -> None:
+            time.sleep(0.01)
+            broker.on_result(_result(event, ok=True))
+        threading.Thread(target=deliver, daemon=True).start()
+
+    engine.on_dispatch = complete_from_thread
+    started = time.monotonic()
+    result = await broker.request_async(EventType.ConnectDataProvider)
+    elapsed = time.monotonic() - started
+
+    assert result.ok is True
+    assert result.command == "ConnectDataProvider"
+    assert elapsed < 0.4
+    assert broker.pending_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unsent", [False, True])
+async def test_request_async_wakes_immediately_on_delivery_fault(monkeypatch, unsent):
+    from omnibci.application.services import command_result_service
+    from omnibci.application.services.command_result_service import CommandDeliveryError
+
+    monkeypatch.setattr(command_result_service, "_STATE_POLL_S", 1.0)
+    engine = _Engine()
+    broker = CommandResultBroker(engine, timeout_s=2.0)
+
+    def fail_from_thread(event: Event) -> None:
+        def deliver() -> None:
+            time.sleep(0.01)
+            broker.on_peer_delivery_fault(Event(EventType.PeerDeliveryFault, {
+                "peer": "stimulation",
+                "reason": "outbound queue full",
+                "unsent_command_ids": [event.data.command_id] if unsent else [],
+            }))
+        threading.Thread(target=deliver, daemon=True).start()
+
+    engine.on_dispatch = fail_from_thread
+    started = time.monotonic()
+    with pytest.raises(CommandDeliveryError) as raised:
+        await broker.request_async(EventType.StopStimulation)
+    elapsed = time.monotonic() - started
+
+    assert raised.value.execution_unknown is not unsent
+    assert raised.value.command_id == engine.dispatched[0].data.command_id
+    assert elapsed < 0.4
+    assert broker.pending_count == 0
+
+
+@pytest.mark.asyncio
+async def test_request_async_wakes_immediately_on_dispatcher_stop(monkeypatch):
+    from omnibci.application.services import command_result_service
+
+    monkeypatch.setattr(command_result_service, "_STATE_POLL_S", 1.0)
+    engine = _Engine()
+    broker = CommandResultBroker(engine, timeout_s=2.0)
+
+    def stop_from_thread(event: Event) -> None:
+        def stop() -> None:
+            time.sleep(0.01)
+            engine.is_engine_ready = False
+            broker.notify_state_changed()
+        threading.Thread(target=stop, daemon=True).start()
+
+    engine.on_dispatch = stop_from_thread
+    started = time.monotonic()
+    with pytest.raises(CommandExecutionError) as raised:
+        await broker.request_async(EventType.StartStream)
+    elapsed = time.monotonic() - started
+
+    assert raised.value.result.error_code == "ENGINE_STOPPED"
+    assert elapsed < 0.4
+    assert broker.pending_count == 0
+
+
+@pytest.mark.asyncio
+async def test_request_async_wakes_immediately_on_module_stop(monkeypatch):
+    from omnibci.application.services import command_result_service
+
+    monkeypatch.setattr(command_result_service, "_STATE_POLL_S", 1.0)
+
+    class _ModuleStopEngine(_Engine):
+        module_ready = True
+
+        def is_command_ready(self, event_type):
+            return self.is_engine_ready and self.module_ready
+
+    engine = _ModuleStopEngine()
+    broker = CommandResultBroker(engine, timeout_s=2.0)
+
+    def stop_module_from_thread(event: Event) -> None:
+        def stop() -> None:
+            time.sleep(0.01)
+            engine.module_ready = False
+            broker.notify_state_changed("acquisition")
+        threading.Thread(target=stop, daemon=True).start()
+
+    engine.on_dispatch = stop_module_from_thread
+    started = time.monotonic()
+    with pytest.raises(CommandExecutionError) as raised:
+        await broker.request_async(EventType.StartStream)
+    elapsed = time.monotonic() - started
+
+    assert raised.value.result.error_code == "MODULE_STOPPED"
+    assert elapsed < 0.4
+    assert broker.pending_count == 0
+
+
+@pytest.mark.asyncio
+async def test_request_async_timeout_cancellation_and_result_races():
+    import asyncio
+
+    engine = _Engine()
+    broker = CommandResultBroker(engine, timeout_s=0.02)
+    with pytest.raises(CommandTimeoutError):
+        await broker.request_async(EventType.StartStream)
+    assert broker.pending_count == 0
+
+    dispatched = asyncio.Event()
+    engine.on_dispatch = lambda _event: dispatched.set()
+    task = asyncio.create_task(broker.request_async(EventType.StartStream, timeout_s=2.0))
+    await asyncio.wait_for(dispatched.wait(), timeout=0.5)
+    assert broker.pending_count == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert broker.pending_count == 0
+
+    # Result arriving simultaneously with dispatcher stop wins.
+    def respond_and_stop(event: Event) -> None:
+        broker.on_result(_result(event, ok=True))
+        engine.is_engine_ready = False
+        broker.notify_state_changed()
+
+    engine.on_dispatch = respond_and_stop
+    assert (await broker.request_async(EventType.StartStream, timeout_s=0.5)).ok is True
+    assert broker.pending_count == 0
+
+
+@pytest.mark.asyncio
+async def test_request_async_preserves_rejection_and_validation_errors():
+    engine = _Engine()
+    broker = CommandResultBroker(engine, timeout_s=0.5)
+    engine.on_dispatch = lambda event: broker.on_result(_result(
+        event, ok=False, message="not connected", error_code="DATA_SOURCE_NOT_CONNECTED",
+    ))
+    with pytest.raises(CommandRejectedError) as rejected:
+        await broker.request_async(EventType.StartStream)
+    assert rejected.value.result.error_code == "DATA_SOURCE_NOT_CONNECTED"
+
+    engine.on_dispatch = lambda event: broker.on_result(Event(
+        EventType.CommandResult,
+        CommandResult(event.data.command_id, EventType.StopAndDrain.name, True, data={"outputs_settled": True}),
+    ))
+    with pytest.raises(CommandExecutionError) as malformed:
+        await broker.request_async(EventType.StopAndDrain)
+    assert malformed.value.result.error_code == "INVALID_COMMAND_RESULT"
+    assert broker.pending_count == 0
+
+
+@pytest.mark.asyncio
+async def test_async_sync_rlock_coordinates_tasks_and_threads():
+    import asyncio
+    from omnibci.application.runtime_admission import AsyncSyncRLock
+
+    lock = AsyncSyncRLock()
+    order: list[str] = []
+    thread_entered = threading.Event()
+    thread_release = threading.Event()
+
+    def thread_holder() -> None:
+        with lock:
+            with lock:  # re-entrant on same thread
+                order.append("thread:in")
+                thread_entered.set()
+                assert thread_release.wait(1.0)
+                order.append("thread:out")
+
+    worker = threading.Thread(target=thread_holder, daemon=True)
+    worker.start()
+    assert thread_entered.wait(1.0)
+
+    async def task_holder() -> None:
+        async with lock:
+            async with lock:  # re-entrant on same task
+                order.append("task:in")
+                await asyncio.sleep(0.01)
+                order.append("task:out")
+
+    task = asyncio.create_task(task_holder())
+    await asyncio.sleep(0.02)
+    assert order == ["thread:in"]
+    thread_release.set()
+    await asyncio.wait_for(task, timeout=1.0)
+    worker.join(timeout=1.0)
+    assert order == ["thread:in", "thread:out", "task:in", "task:out"]
+
+
+def test_centralized_snapshot_helpers():
+    from omnibci.application.configuration.definitions import (
+        snapshot_bindings,
+        snapshot_engine_revision,
+        snapshot_generation,
+        snapshot_identity,
+        snapshot_is_auto_spawn,
+        snapshot_matches_receipt,
+        snapshot_module_revision,
+        snapshot_module_revisions,
+        snapshot_operation_id,
+    )
+
+    snapshot = {
+        "CONFIG.generation": "gen-1",
+        "CONFIG.engine_revision": "eng-1",
+        "CONFIG.operation_id": "op-1",
+        "CONFIG.module_revisions": {"acquisition": "acq-1", "actuation": "act-1"},
+        "PLUGINS.bindings": [{"slot": "acquisition.data_provider"}],
+        "ACTUATION.auto_spawn": False,
+    }
+    assert snapshot_generation(snapshot) == "gen-1"
+    assert snapshot_engine_revision(snapshot) == "eng-1"
+    assert snapshot_operation_id(snapshot) == "op-1"
+    assert snapshot_module_revisions(snapshot) == {"acquisition": "acq-1", "actuation": "act-1"}
+    assert snapshot_module_revision(snapshot, "actuation") == "act-1"
+    assert snapshot_bindings(snapshot) == ({"slot": "acquisition.data_provider"},)
+    assert snapshot_is_auto_spawn(snapshot, "actuation") is False
+    assert snapshot_is_auto_spawn(snapshot, "stimulation") is True
+    assert snapshot_identity(snapshot, "acquisition") == {
+        "generation": "gen-1",
+        "engine_revision": "eng-1",
+        "expected_revision": "acq-1",
+    }
+    receipt = {
+        "generation": "gen-1",
+        "engine_revision": "eng-1",
+        "module_revision": "act-1",
+        "paused": True,
+        "outputs_settled": True,
+    }
+    assert snapshot_matches_receipt(receipt, snapshot, "paused", "outputs_settled", module="actuation") is True
+    assert snapshot_matches_receipt({**receipt, "outputs_settled": False}, snapshot, "paused", "outputs_settled", module="actuation") is False
+    assert snapshot_matches_receipt(receipt, None, "paused") is False
+    assert snapshot_generation(None) is None
+    assert snapshot_module_revisions(None) == {}
+    assert snapshot_is_auto_spawn(None, "actuation") is True
+
+
+@pytest.mark.asyncio
+async def test_asyncio_to_thread_executor_saturation_does_not_block_async_control_path():
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from omnibci.application.commands.acquisition_commands import ConnectDataProviderCommand, StopStreamCommand
+    from omnibci.application.commands.stimulation_commands import StartStimTrialCommand
+    from omnibci.application.services.acquisition_service import AcquisitionAppService
+    from omnibci.application.services.actuation_service import ActuationAppService
+    from omnibci.application.services.stimulation_service import StimulationAppService
+
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(max_workers=2)
+    loop.set_default_executor(pool)
+
+    entered = threading.Barrier(3)
+    release = threading.Event()
+
+    def occupy_worker() -> None:
+        entered.wait(timeout=2.0)
+        release.wait(timeout=5.0)
+
+    blockers = [asyncio.create_task(asyncio.to_thread(occupy_worker)) for _ in range(2)]
+    try:
+        # Wait until all 2 default executor worker threads are occupied.
+        await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(None, lambda: None) if False else asyncio.sleep(0),
+            timeout=1.0,
+        )
+        entered.wait(timeout=2.0)
+
+        # Verify a genuine asyncio.to_thread call cannot run while the pool is saturated.
+        probe = asyncio.create_task(asyncio.to_thread(lambda: "blocked"))
+        await asyncio.sleep(0.03)
+        assert not probe.done()
+
+        # 1. CommandResultBroker.request_async completes without using the threadpool.
+        engine = _Engine()
+        broker = CommandResultBroker(engine, timeout_s=1.0)
+        engine.on_dispatch = lambda event: threading.Thread(
+            target=lambda: broker.on_result(_result(event, ok=True)), daemon=True,
+        ).start()
+        res = await asyncio.wait_for(broker.request_async(EventType.StartStream), timeout=0.5)
+        assert res.ok is True
+
+        # 2. AcquisitionAppService async connect & stop_stream complete without the threadpool.
+        from omnibci.application.events import StreamDrainReceipt
+
+        acq_engine = _Engine()
+        acq_broker = CommandResultBroker(acq_engine, timeout_s=1.0)
+
+        def acq_respond_pool(event: Event) -> None:
+            data = None
+            if event.type == EventType.StopAndDrain:
+                data = StreamDrainReceipt("g1", "a1", 0, 0, False, processing_revision="p1", engine_revision="e1").to_dict()
+            elif event.type == EventType.GetSourceMetadata:
+                data = {
+                    "source_id": "src-1",
+                    "connection_id": "conn-1",
+                    "metadata": "ok",
+                    "descriptor": None,
+                    "descriptor_error": None,
+                }
+            threading.Thread(
+                target=lambda: acq_broker.on_result(Event(
+                    EventType.CommandResult,
+                    CommandResult(event.data.command_id, event.type.name, True, data=data),
+                )),
+                daemon=True,
+            ).start()
+
+        acq_engine.on_dispatch = acq_respond_pool
+        acq = AcquisitionAppService(acq_broker)
+        await asyncio.wait_for(acq.handle_connect_async(ConnectDataProviderCommand()), timeout=0.5)
+        await asyncio.wait_for(acq.handle_stop_stream_async(StopStreamCommand()), timeout=0.5)
+
+        # 3. StimulationAppService async trial start completes without the threadpool.
+        stim_host = MagicMock()
+        stim_host.is_peer_connected.return_value = True
+        stim_host.is_peer_ready.return_value = True
+        stim_host.ensure_peer_ready = AsyncMock()
+        stim_host.close_peer = AsyncMock()
+        stim_host.cancel_unaccepted_peer_async = AsyncMock(return_value=False)
+        stim_engine = _Engine()
+        stim_broker = CommandResultBroker(stim_engine, timeout_s=1.0)
+        stim_engine.on_dispatch = lambda event: threading.Thread(
+            target=lambda: stim_broker.on_result(_result(event, ok=True)), daemon=True,
+        ).start()
+        stim = StimulationAppService(stim_host, command_results=stim_broker)
+        stim._snapshot = {"CONFIG.module_revisions": {"stimulation": "rev-1"}, "STIMULATION.auto_spawn": False}
+        stim._enabled = True
+        await asyncio.wait_for(
+            stim.handle_start_trial_async(StartStimTrialCommand(n_trials=1, trial_params=[{"target": 1}])),
+            timeout=0.5,
+        )
+
+        # 4. ActuationAppService external start/stop complete without the threadpool.
+        act_host = MagicMock()
+        act_host.is_peer_connected.return_value = True
+        act_host.is_peer_ready.return_value = True
+        act_host.peer_connection_token.return_value = "conn-1"
+        act_host.ensure_peer_ready = AsyncMock()
+        act_host.close_peer = AsyncMock()
+        act_host.cancel_unaccepted_peer_async = AsyncMock(return_value=False)
+        act_host.close_settled_peer_async = AsyncMock(return_value=False)
+        act_engine = _Engine()
+        act_broker = CommandResultBroker(act_engine, timeout_s=1.0)
+        act = ActuationAppService(act_host, command_results=act_broker)
+
+        def act_respond(event: Event) -> None:
+            snap = act.applied_snapshot
+            base = {
+                "generation": snap["CONFIG.generation"],
+                "engine_revision": snap["CONFIG.engine_revision"],
+                "module_revision": snap["CONFIG.module_revisions"]["actuation"],
+            }
+            if event.type == EventType.ResumeActuation:
+                receipt = {**base, "resumed": True, "paused": False}
+            else:
+                receipt = {
+                    **base,
+                    "paused": True,
+                    "execution_complete": True,
+                    "outputs_settled": True,
+                    "pending_cancelled": 0,
+                }
+            threading.Thread(
+                target=lambda: act_broker.on_result(Event(
+                    EventType.CommandResult,
+                    CommandResult(event.data.command_id, event.type.name, True, data=receipt),
+                )),
+                daemon=True,
+            ).start()
+
+        act_engine.on_dispatch = act_respond
+        selected = {
+            "CONFIG.module_revisions": {"actuation": "act-1"},
+            "ACTUATION.auto_spawn": False,
+            "PLUGINS.bindings": [],
+        }
+        assert await asyncio.wait_for(act.start(selected), timeout=0.5) == "started"
+        await asyncio.wait_for(act.stop(), timeout=0.5)
+
+        release.set()
+        assert await asyncio.wait_for(probe, timeout=1.0) == "blocked"
+    finally:
+        release.set()
+        await asyncio.gather(*blockers, return_exceptions=True)
+        pool.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_anyio_sync_route_limiter_saturation_does_not_block_async_control_routes():
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    import anyio
+    import httpx
+    from fastapi import FastAPI
+
+    from omnibci.application.services.acquisition_service import AcquisitionAppService
+    from omnibci.application.services.actuation_service import ActuationAppService
+    from omnibci.application.services.stimulation_service import StimulationAppService
+    from omnibci.presentation.routers import acquisition as acq_router
+    from omnibci.presentation.routers import actuation as act_router
+    from omnibci.presentation.routers import stimulation as stim_router
+
+    app = FastAPI()
+    app.include_router(acq_router.router, prefix="/api/v1")
+    app.include_router(stim_router.router, prefix="/api/v1")
+    app.include_router(act_router.router, prefix="/api/v1")
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    @app.get("/_block_sync")
+    def block_sync():
+        entered.set()
+        release.wait(timeout=5.0)
+        return {"blocked": False}
+
+    from omnibci.application.events import StreamDrainReceipt
+
+    acq_engine = _Engine()
+    acq_broker = CommandResultBroker(acq_engine, timeout_s=1.0)
+
+    def acq_respond(event: Event) -> None:
+        data = None
+        if event.type == EventType.StopAndDrain:
+            data = StreamDrainReceipt("g1", "a1", 0, 0, False, processing_revision="p1", engine_revision="e1").to_dict()
+        elif event.type == EventType.GetSourceMetadata:
+            data = {
+                "source_id": "src-1",
+                "connection_id": "conn-1",
+                "metadata": "ok",
+                "descriptor": None,
+                "descriptor_error": None,
+            }
+        threading.Thread(
+            target=lambda: acq_broker.on_result(Event(
+                EventType.CommandResult,
+                CommandResult(event.data.command_id, event.type.name, True, data=data),
+            )),
+            daemon=True,
+        ).start()
+
+    acq_engine.on_dispatch = acq_respond
+    acq = AcquisitionAppService(acq_broker)
+
+    stim_host = MagicMock()
+    stim_host.is_peer_connected.return_value = True
+    stim_host.is_peer_ready.return_value = True
+    stim_host.ensure_peer_ready = AsyncMock()
+    stim_host.close_peer = AsyncMock()
+    stim_host.cancel_unaccepted_peer_async = AsyncMock(return_value=False)
+    stim_engine = _Engine()
+    stim_broker = CommandResultBroker(stim_engine, timeout_s=1.0)
+    stim_engine.on_dispatch = lambda event: threading.Thread(
+        target=lambda: stim_broker.on_result(_result(event, ok=True)), daemon=True,
+    ).start()
+    stim = StimulationAppService(stim_host, command_results=stim_broker)
+    stim._snapshot = {"CONFIG.module_revisions": {"stimulation": "rev-1"}, "STIMULATION.auto_spawn": False}
+    stim._enabled = True
+
+    act_host = MagicMock()
+    act_host.is_peer_connected.return_value = False
+    act_host.is_peer_ready.return_value = True
+    act_host.close_peer = AsyncMock()
+    act_host.cancel_unaccepted_peer_async = AsyncMock(return_value=True)
+    act = ActuationAppService(act_host, command_results=stim_broker)
+    act._snapshot = {"CONFIG.module_revisions": {"actuation": "act-1"}, "ACTUATION.auto_spawn": False}
+
+    # Wire via app.state so FastAPI exercises the real presentation/dependencies.py providers.
+    app.state.acquisition_service = acq
+    app.state.stimulation_service = stim
+    app.state.actuation_service = act
+
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    original_tokens = limiter.total_tokens
+    limiter.total_tokens = 1
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            blocker_task = asyncio.create_task(client.get("/_block_sync"))
+            # Wait until the sync route holds the only AnyIO worker limiter token.
+            deadline = time.monotonic() + 2.0
+            while not entered.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.005)
+            assert entered.is_set()
+            assert limiter.available_tokens == 0
+
+            # Async control routes must complete promptly despite 0 available AnyIO sync-route tokens.
+            stop_resp = await asyncio.wait_for(client.post("/api/v1/acquisition/stream/stop"), timeout=0.5)
+            assert stop_resp.status_code == 200
+
+            meta_resp = await asyncio.wait_for(client.get("/api/v1/acquisition/metadata"), timeout=0.5)
+            assert meta_resp.status_code == 200
+
+            trial_resp = await asyncio.wait_for(
+                client.post("/api/v1/stimulation/trial/start", json={"n_trials": 1, "trial_params": [{"target": 1}]}),
+                timeout=0.5,
+            )
+            assert trial_resp.status_code == 200
+
+            act_stop_resp = await asyncio.wait_for(client.post("/api/v1/actuation/stop"), timeout=0.5)
+            assert act_stop_resp.status_code == 200
+
+            release.set()
+            blocked_resp = await asyncio.wait_for(blocker_task, timeout=1.0)
+            assert blocked_resp.status_code == 200
+    finally:
+        release.set()
+        limiter.total_tokens = original_tokens
+
+
+@pytest.mark.asyncio
+async def test_request_async_supports_legacy_is_engine_ready_dispatcher():
+    from types import SimpleNamespace
+
+    dispatcher = SimpleNamespace(
+        is_engine_ready=True,
+        is_command_ready=lambda _etype: True,
+        dispatch=lambda event: broker.on_result(_result(event, ok=True)),
+    )
+    broker = CommandResultBroker(dispatcher, timeout_s=0.5)
+    assert (await broker.request_async(EventType.StartStream)).ok is True
+    assert broker.request(EventType.StartStream).ok is True
+
+    dispatcher.is_engine_ready = False
+    dispatcher.dispatch = lambda _event: None
+    with pytest.raises(CommandExecutionError) as stopped:
+        await broker.request_async(EventType.StartStream, timeout_s=0.5)
+    assert stopped.value.result.error_code == "ENGINE_STOPPED"

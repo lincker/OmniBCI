@@ -6,7 +6,7 @@ import React from "react";
 import { createServer } from "vite";
 const server = await createServer({ server: { middlewareMode: true, hmr: false, ws: false, watch: null } });
 after(() => server.close());
-const { ConfigurationHistory } = await server.ssrLoadModule("/src/ConfigurationHistory.tsx");
+const { ConfigurationHistory } = await server.ssrLoadModule("/src/features/session/ConfigurationHistory.tsx");
 const { pluginConfigApi } = await server.ssrLoadModule("/src/api/plugin-config.ts");
 const { translate } = await server.ssrLoadModule("/src/i18n.tsx");
 const english = { t: (key, params) => translate("en", key, params) };

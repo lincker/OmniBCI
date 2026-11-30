@@ -1,6 +1,6 @@
 /** Drawer catalog, preset CRUD, and editor hydration state hook. */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { stripObservedSourceDefaults } from "../../AcquisitionMetadata";
+import { stripObservedSourceDefaults } from "./AcquisitionMetadata";
 import { errorMessage } from "../../api/client";
 import {
   pluginConfigApi as api,
@@ -10,15 +10,15 @@ import {
   type PluginKind,
   type PluginProfile,
 } from "../../api/plugin-config";
-import type { ConfigDialogProps } from "../../ConfigDialog";
+import type { ConfigDialogProps } from "../../shared/ui/ConfigDialog";
 import {
   emptyCurrentConfiguration,
   type CurrentConfigurationController,
   type CurrentPluginConfiguration,
 } from "../../hooks/useCurrentConfiguration";
 import { useI18n, type TranslationKey } from "../../i18n";
-import { emptyProcessingInput } from "../../ProcessingInput";
-import { initialSchemaValue } from "../../SchemaForm";
+import { emptyProcessingInput } from "./ProcessingInput";
+import { initialSchemaValue } from "../../shared/ui/SchemaForm";
 
 export type SlotSpec = { slot: string; kind: PluginKind; label: TranslationKey };
 
