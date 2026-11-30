@@ -90,12 +90,16 @@ The automated suites verify the following contracts:
   managed children to host shutdown, remove clean run directories, and retain artifacts
   only when shutdown is unconfirmed.
 - **Engine, IPC, and module lifecycles**: independent Acquisition, Processing,
-  Stimulation, and Actuation start/stop transitions; strict versioned peer framing,
-  handshake receipts, and accepted-message liveness; bounded signal and output queues
-  with explicit FIFO drain recovery when Processing detaches or overflows; concurrent
-  read-only Acquisition preview polling; and end-to-end File Reader → Decoder → Logger
-  pipelines preserving generation, revision, and trial identities through clean
-  teardown.
+  Stimulation, and Actuation start/stop transitions; lifespan dual-root OS
+  controller/worker locks (`config_root` and `plugin_root`) with post-crash
+  (`SIGKILL`) worker-exit grace probing and deferred lock release on slow teardown;
+  strict versioned peer framing, handshake receipts, accepted-message liveness, and
+  classified `ActuationFault` fail-closed quarantine/settlement recovery; bounded
+  signal and output queues with explicit FIFO drain recovery when Processing detaches
+  or overflows; versioned binary Acquisition preview frames (`preview_codec.py`, zero
+  `pickle`) with `last_enqueued_sequence` tracking and deduplicated single-owner
+  frontend preview polling; and end-to-end File Reader → Decoder → Logger pipelines
+  preserving generation, revision, and trial identities through clean teardown.
 - **Web, desktop, and server boundaries**: unified error envelopes and rejection of
   retired routes or unsupported protocol versions; Bearer token and `SameSite=Strict`
   browser-cookie authentication with same-origin enforcement; bounded asynchronous

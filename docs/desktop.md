@@ -52,7 +52,11 @@ Both clients see the same Server instance, module state and results. Configurati
 revision checks reject conflicting edits; unsubmitted drafts remain local to each
 client. Use one Server process for a runtime/configuration directory. Multiple
 Server processes or ASGI workers have separate Engines and cannot coordinate
-hardware merely by sharing configuration files.
+hardware merely by sharing configuration files; server startup acquires exclusive
+OS locks (`locks/controller.lock` and probes `locks/worker-<module>.lock` across a
+shared 3 s grace window for workers exiting after a prior crash) on both the
+configuration and plugin roots so a second Server sharing either directory is
+rejected before mutating state.
 
 ## Authenticate an existing Server
 
