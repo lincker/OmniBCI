@@ -419,3 +419,38 @@ def test_real_cnt_lifecycle_and_first_chunk():
         assert reader.reader_adapter is None
 
     asyncio.run(scenario())
+
+
+def test_file_reader_resolves_relative_paths_against_config_root_not_cwd(tmp_path, monkeypatch):
+    config_dir = tmp_path / "config"
+    expected_file = config_dir / "recordings" / "subject.cnt"
+    expected_file.parent.mkdir(parents=True)
+    expected_file.write_bytes(b"expected-config-recording")
+
+    cwd_a = tmp_path / "launch-a"
+    cwd_b = tmp_path / "launch-b"
+    for launch_dir, content in ((cwd_a, b"decoy-a"), (cwd_b, b"decoy-b")):
+        decoy = launch_dir / "recordings" / "subject.cnt"
+        decoy.parent.mkdir(parents=True)
+        decoy.write_bytes(content)
+
+    monkeypatch.setenv("OMNIBCI_CONFIG_DIR", str(config_dir))
+    for launch_dir in (cwd_a, cwd_b):
+        monkeypatch.chdir(launch_dir)
+        reader = FileReader(
+            parameters={"data_file_path": "recordings/subject.cnt"},
+            resource_root=Path(__file__).parent,
+        )
+        assert Path(reader.file_path) == expected_file.resolve()
+        assert Path(reader.file_path).read_bytes() == b"expected-config-recording"
+
+    # Absolute paths remain independent of both config_root and cwd.
+    absolute_file = tmp_path / "external" / "direct.cnt"
+    absolute_file.parent.mkdir(parents=True)
+    absolute_file.write_bytes(b"direct-absolute")
+    monkeypatch.chdir(cwd_a)
+    absolute_reader = FileReader(
+        parameters={"data_file_path": str(absolute_file)},
+        resource_root=Path(__file__).parent,
+    )
+    assert Path(absolute_reader.file_path) == absolute_file.resolve()

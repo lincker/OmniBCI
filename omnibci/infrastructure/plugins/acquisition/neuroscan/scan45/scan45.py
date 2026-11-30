@@ -6,14 +6,14 @@ from pathlib import Path
 from collections.abc import Mapping
 import asyncio
 import logging
+from math import isfinite
 import sys
 import time
 from enum import IntEnum
 
 import numpy as np
 
-from omnibci.sdk import SignalSource, SourceObservation, TriggerEmitter
-from omnibci.infrastructure.acquisition.metadata import signal_info
+from omnibci.sdk import ChannelDescriptor, SignalInfo, SignalSource, SourceObservation, TriggerEmitter
 
 logger = logging.getLogger(__name__)
 
@@ -161,7 +161,28 @@ class Scan45DataReader(SignalSource):
             raise RuntimeError("Observe Scan45 only while connected and stopped")
         text = "Device metadata retrieval is not implemented for Scan45."
         try:
-            info = signal_info(signal_channel_count=self.channel_count - 1, sample_rate=self._sample_rate)
+            signal_count = self.channel_count - 1
+            if type(signal_count) is not int or signal_count < 1:
+                raise ValueError("Source metadata requires a positive integer signal channel count")
+            sample_rate = self._sample_rate
+            if (
+                isinstance(sample_rate, bool)
+                or not isinstance(sample_rate, (int, float))
+                or not isfinite(sample_rate)
+                or sample_rate <= 0
+                or int(sample_rate) != sample_rate
+            ):
+                raise ValueError("Source metadata requires a positive integer sample rate")
+            channels = tuple(
+                ChannelDescriptor(
+                    index=idx,
+                    name=f"CH{idx + 1}",
+                    channel_id=f"channel-{idx}",
+                    name_provenance="generated",
+                )
+                for idx in range(signal_count)
+            )
+            info = SignalInfo(sample_rate=int(sample_rate), channels=channels)
         except ValueError as exc:
             return SourceObservation(native_text=text, signal_info=None, native_event="final-row",
                                      provenance="user-declared", layout_error=str(exc)[:4096])

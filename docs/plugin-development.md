@@ -92,7 +92,7 @@ This complete example uses the tested Decoder starter with built-in File Reader 
 }
 ```
 
-An empty output list keeps all source signal channels. Use an explicit verified mapping when the model needs selected, renamed or reordered channels; see the [Decoder guide](decoder-plugin-development.md#manifest-and-channel-requirements). The file path is a plugin parameter, not a host-supplied source directory. Relative recording paths resolve against the isolated configuration directory; use absolute paths for external recordings.
+An empty output list keeps all source signal channels. Use an explicit verified mapping when the model needs selected, renamed or reordered channels; see the [Decoder guide](decoder-plugin-development.md#manifest-and-channel-requirements). The file path is a plugin parameter, not a host-supplied source directory. Relative file-path parameters in `--configuration` resolve against the configuration file's directory, while relative recording paths supplied at runtime resolve against the active configuration directory (`OMNIBCI_CONFIG_DIR` or platform user configuration directory); use absolute paths for external recordings.
 
 ```sh
 omnibci-plugin develop examples/decoder_plugin --contribution oz-polarity --configuration /absolute/path/development.json --command-timeout 60

@@ -9,9 +9,6 @@ from platformdirs import user_config_path
 from omnibci.application.configuration.errors import ConfigProfileValidationError
 
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-
-
 def config_root() -> Path:
     """Resolve the common user configuration directory without creating it."""
     override = os.environ.get("OMNIBCI_CONFIG_DIR")
@@ -31,6 +28,6 @@ def resolve_config_path(
     if expanded.is_absolute():
         return expanded.resolve()
 
-    base = Path(base_dir).expanduser() if base_dir is not None else _PROJECT_ROOT
+    base = Path(base_dir).expanduser() if base_dir is not None else config_root()
     native_relative = Path(*PurePosixPath(str(value)).parts)
     return (base / native_relative).resolve()

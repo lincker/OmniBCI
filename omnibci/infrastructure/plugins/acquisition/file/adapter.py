@@ -3,12 +3,12 @@
 # @Author   : lincker
 # @Date     : 2025-04-13 02:04
 import logging
+from math import isfinite
 
 import mne
 import numpy as np
 
-from omnibci.sdk import SignalInfo
-from omnibci.infrastructure.acquisition.metadata import signal_info
+from omnibci.sdk import ChannelDescriptor, SignalInfo
 
 logger = logging.getLogger(__name__)
 
@@ -40,14 +40,32 @@ class CNTReaderAdapter:
         return self._metadata
 
     def describe_output(self) -> SignalInfo:
-        return signal_info(
-            signal_channel_count=len(self.file.ch_names),
-            sample_rate=self.file.info["sfreq"],
-            channel_labels=self.file.ch_names,
-            channel_types=self.file.get_channel_types(),
-            channel_units=["V" if channel["unit"] == 107 else None
-                           for channel in self.file.info["chs"]],
+        sample_rate = self.file.info["sfreq"]
+        if (
+            isinstance(sample_rate, bool)
+            or not isinstance(sample_rate, (int, float))
+            or not isfinite(sample_rate)
+            or sample_rate <= 0
+            or int(sample_rate) != sample_rate
+        ):
+            raise ValueError("Source metadata requires a positive integer sample rate")
+        labels = self.file.ch_names
+        types = self.file.get_channel_types()
+        chs = self.file.info["chs"]
+        if not labels:
+            raise ValueError("Source metadata requires a positive integer signal channel count")
+        channels = tuple(
+            ChannelDescriptor(
+                index=idx,
+                name=f"CH{idx + 1}" if not isinstance(label, str) or not label.strip() else label,
+                channel_id=f"channel-{idx}",
+                name_provenance="generated" if not isinstance(label, str) or not label.strip() else None,
+                signal_type=ch_type,
+                unit="V" if ch_info["unit"] == 107 else None,
+            )
+            for idx, (label, ch_type, ch_info) in enumerate(zip(labels, types, chs, strict=True))
         )
+        return SignalInfo(sample_rate=int(sample_rate), channels=channels)
 
     async def read_chunk(self, start: int, end: int):
         # FileReader recognizes None as EOF; NumPy would return an empty slice.

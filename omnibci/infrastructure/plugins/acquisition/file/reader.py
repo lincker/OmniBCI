@@ -6,10 +6,23 @@
 from collections.abc import Mapping
 import asyncio
 from copy import deepcopy
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
 
-from omnibci.infrastructure.config_paths import resolve_config_path
+from platformdirs import user_config_path
+
 from omnibci.sdk import SignalSource, SourceCheckpoint, SourceObservation
+
+
+def _recording_base_dir() -> Path:
+    """Resolve the active configuration directory without importing host internals."""
+    override = os.environ.get("OMNIBCI_CONFIG_DIR")
+    if override:
+        path = Path(override).expanduser()
+        if not path.is_absolute():
+            raise ValueError("OMNIBCI_CONFIG_DIR must be an absolute path")
+        return path.resolve()
+    return Path(user_config_path("OmniBCI", appauthor=False, roaming=False)).resolve()
 
 
 class FileReader(SignalSource):
@@ -30,7 +43,13 @@ class FileReader(SignalSource):
         file_path = parameters.get('data_file_path', '')
         if not isinstance(file_path, (str, Path)) or not str(file_path).strip():
             raise ValueError("Select a recording file before starting acquisition")
-        self.file_path = str(resolve_config_path(file_path))
+        expanded = Path(file_path).expanduser()
+        if expanded.is_absolute():
+            resolved = expanded.resolve()
+        else:
+            native_relative = Path(*PurePosixPath(str(file_path)).parts)
+            resolved = (_recording_base_dir() / native_relative).resolve()
+        self.file_path = str(resolved)
 
     async def connect(self) -> None:
         """Open the signal file."""

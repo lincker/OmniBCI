@@ -68,3 +68,15 @@ def test_resolve_config_path_preserves_absolute_path(tmp_path: Path):
     absolute = tmp_path / "train.cnt"
 
     assert config_paths.resolve_config_path(absolute) == absolute.resolve()
+
+
+def test_resolve_config_path_defaults_relative_paths_to_config_root(tmp_path: Path, monkeypatch):
+    config_dir = tmp_path / "config"
+    other_cwd = tmp_path / "other-cwd"
+    other_cwd.mkdir()
+    monkeypatch.setenv("OMNIBCI_CONFIG_DIR", str(config_dir))
+    monkeypatch.chdir(other_cwd)
+
+    assert config_paths.resolve_config_path("recordings/train.cnt") == (
+        config_dir / "recordings" / "train.cnt"
+    ).resolve()
