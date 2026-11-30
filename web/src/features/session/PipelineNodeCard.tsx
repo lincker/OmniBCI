@@ -75,10 +75,12 @@ export function PipelineNodeCard({
             : step.phase === "partial" || step.waitingForEngine ? "partial" : "idle";
 
   const needsEngineShortcut = step.inEngine && !engineRunning;
+  const recovering = Boolean(step.recoveryReason);
   const primaryAction =
     step.id === "acquisition" && state.connected && !state.reading ? state.read
       : step.id === "acquisition" && state.reading ? state.stopRead
-        : state.active ? state.stop : state.start;
+        : recovering && (state.connected || !!state.start.reason) ? state.stop
+          : state.active ? state.stop : state.start;
 
   const restartBusy =
     Boolean(state.restart?.pending) ||
@@ -131,6 +133,19 @@ export function PipelineNodeCard({
           </span>
         )}
       </button>
+
+      {step.recoveryReason && (
+        <div className="node-recovery-banner" role="alert">
+          <strong>{t("session.recoveryBannerTitle")}</strong>
+          <span>{step.recoveryReason}</span>
+        </div>
+      )}
+
+      {!step.recoveryReason && step.faultNotice && (
+        <p className="node-fault-notice meta" role="status">
+          {t("session.actuationFaultNotice", { detail: step.faultNotice })}
+        </p>
+      )}
 
       {step.restartNeeded && (
         <div className="node-restart-banner" role="status">

@@ -54,6 +54,8 @@ export function PipelineBoard({
         progress: state.progress,
         waitingForEngine: state.waitingForEngine,
         restartNeeded: state.restartNeeded,
+        recoveryReason: state.recoveryReason,
+        faultNotice: state.faultNotice,
         startPending: state.start.pending,
         stopPending: state.stop.pending,
         readPending: step.id === "acquisition" ? state.read.pending : false,

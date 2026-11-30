@@ -1,10 +1,11 @@
 /** Own command continuations and feedback independently of the visible page. */
 import { useEffect, useRef, useState } from "react";
 import { api, ApiError, type AcquisitionStatus, type ActuationStatus, type EngineStatus, type StimulationStatus } from "../api/client";
+import type { ActuationFaultMessage, ActuationStateMessage } from "../api/ws-types";
 import type { RuntimeStatus, StartReadingRequest } from "../api/runtime-config";
-import { signalConfigApi } from "../api/signal-config";
+import { signalConfigApi, type SignalConfiguration } from "../api/signal-config";
 import { useI18n, type TranslationKey } from "../i18n";
-import { usePoll } from "./usePoll";
+import { useProjectedStatus, type ProjectedStatus, type usePoll } from "./usePoll";
 import type { AcquisitionController } from "./useAcquisition";
 import { currentBindings, type CurrentConfigurationController } from "./useCurrentConfiguration";
 import { sharesRuntimeScope, type ConfigurationSection, type RuntimeConfiguration } from "./useRuntimeConfiguration";
@@ -36,16 +37,61 @@ const actionModules: Record<ActionName, ConfigurationSection> = {
   readCurrent: "acquisition", stopRead: "acquisition", startProcessing: "processing", stopProcessing: "processing", startActuation: "actuation", stopActuation: "actuation",
 };
 
+export interface LiveOutputTelemetry {
+  stimulationStatus?: StimulationStatus | null;
+  actuationFault?: ActuationFaultMessage | null;
+  actuationState?: ActuationStateMessage | null;
+  refreshSnapshot?: () => Promise<import("../api/client").RuntimeSnapshot | null>;
+  projected?: {
+    stimulation?: ProjectedStatus<StimulationStatus>;
+    actuation?: ProjectedStatus<ActuationStatus>;
+    signal?: ProjectedStatus<SignalConfiguration>;
+  };
+}
+
 export function useRuntimeControls(runtime: RuntimeConfiguration, current: CurrentConfigurationController,
   acquisition: AcquisitionController, engine: ReturnType<typeof usePoll<EngineStatus>>,
-  liveStimulationStatus?: StimulationStatus | null) {
+  liveTelemetry?: StimulationStatus | LiveOutputTelemetry | null) {
   const { t } = useI18n();
-  const stimulation = usePoll(api.stimulationStatus);
-  const actuation = usePoll(api.actuationStatus);
-  const signal = usePoll(signalConfigApi.get);
+  const telemetry: LiveOutputTelemetry = liveTelemetry && "active" in liveTelemetry
+    ? { stimulationStatus: liveTelemetry }
+    : (liveTelemetry ?? {});
+  const stimulation = useProjectedStatus(api.stimulationStatus, telemetry.projected?.stimulation);
+  const actuation = useProjectedStatus(api.actuationStatus, telemetry.projected?.actuation);
+  const signal = useProjectedStatus(signalConfigApi.get, telemetry.projected?.signal);
+  const liveStimulationStatus = telemetry.stimulationStatus ?? null;
+  const liveActuationFault = telemetry.actuationFault ?? null;
+  const liveActuationState = telemetry.actuationState ?? null;
+  const hasProjectedStimulation = Boolean(telemetry.projected?.stimulation);
   useEffect(() => {
-    if (liveStimulationStatus) stimulation.seed?.(liveStimulationStatus);
-  }, [liveStimulationStatus]);
+    if (liveStimulationStatus && !hasProjectedStimulation) stimulation.seed?.(liveStimulationStatus);
+  }, [liveStimulationStatus, hasProjectedStimulation]);
+  useEffect(() => {
+    if (!liveActuationFault) return;
+    actuation.seed?.((previous) => {
+      const fault = {
+        code: liveActuationFault.code,
+        source: liveActuationFault.source,
+        command_id: liveActuationFault.command_id,
+        target_id: liveActuationFault.target_id,
+        message: liveActuationFault.message,
+        quarantined: liveActuationFault.quarantined,
+        session: liveActuationFault.session,
+        received_at: liveActuationFault.received_at,
+      };
+      if (!previous) return previous;
+      return {
+        ...previous,
+        ...(liveActuationFault.quarantined ? { active: false, engine_linked: false } : {}),
+        last_fault: fault,
+      };
+    });
+    if (liveActuationFault.quarantined) void runtime.refresh();
+  }, [liveActuationFault]);
+  useEffect(() => {
+    if (!liveActuationState) return;
+    actuation.seed?.((previous) => (previous ? { ...previous, last_state: liveActuationState.state } : previous));
+  }, [liveActuationState]);
   const [actions, setActions] = useState<Partial<Record<ActionName, ActionState>>>({});
   const values = useRef(actions);
   const [restarting, setRestarting] = useState<Partial<Record<ConfigurationModule, boolean>>>({});
@@ -72,7 +118,18 @@ export function useRuntimeControls(runtime: RuntimeConfiguration, current: Curre
       update(name, { pending: true, error: message });
       outcome = { ok: false, error: message };
     } finally {
-      if (module === "engine") {
+      if (telemetry.refreshSnapshot) {
+        const snap = await telemetry.refreshSnapshot();
+        if (snap) {
+          Object.assign(refreshed, {
+            engine: snap.engine,
+            runtime: snap.runtime,
+            acquisition: snap.acquisition,
+            stimulation: snap.stimulation,
+            actuation: snap.actuation,
+          });
+        }
+      } else if (module === "engine") {
         const [eng, rt, acq, stim, act] = await Promise.all([engine.refresh(), runtime.refresh(), acquisition.refresh(), stimulation.refresh(), actuation.refresh(), signal.refresh()]);
         Object.assign(refreshed, { engine: eng, runtime: rt, acquisition: acq, stimulation: stim, actuation: act });
       } else if (module === "acquisition") {
@@ -274,6 +331,8 @@ export function useRuntimeControls(runtime: RuntimeConfiguration, current: Curre
       engineLinked: derived.engineLinked,
       waitingForEngine: derived.waitingForEngine,
       restartNeeded: derived.restartNeeded,
+      recoveryReason: derived.recoveryReason,
+      faultNotice: derived.faultNotice,
       start: { ...startAction, label: t(derived.startLabel), reason: derived.startReason },
       stop: { ...stopAction, label: t(derived.stopLabel), reason: derived.stopReason },
       read: { ...controls.readCurrent, error: controls.readCurrent.error ?? acquisition.read.error, label: t("run.startReading"), reason: derived.readReason },

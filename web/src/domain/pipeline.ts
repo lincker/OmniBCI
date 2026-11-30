@@ -13,6 +13,8 @@ export interface ModuleSnapshotForPipeline {
   progress: string | null;
   waitingForEngine?: boolean;
   restartNeeded?: boolean;
+  recoveryReason?: string | null;
+  faultNotice?: string | null;
   startPending: boolean;
   stopPending: boolean;
   readPending?: boolean;
@@ -32,6 +34,8 @@ export interface PipelineStepView {
   status: string;
   waitingForEngine: boolean;
   restartNeeded: boolean;
+  recoveryReason: string | null;
+  faultNotice: string | null;
 }
 
 export const PIPELINE_STEPS: readonly {
@@ -66,7 +70,7 @@ export function derivePipelineOverview(params: {
       state.stopPending ||
       !!state.readPending ||
       !!state.stopReadPending;
-    const failed = state.hasError;
+    const failed = state.hasError || Boolean(state.recoveryReason);
     const phase: StepPhase = failed
       ? "failed"
       : working
@@ -96,6 +100,8 @@ export function derivePipelineOverview(params: {
       status,
       waitingForEngine: !!state.waitingForEngine,
       restartNeeded: !!state.restartNeeded,
+      recoveryReason: state.recoveryReason ?? null,
+      faultNotice: state.faultNotice ?? null,
     };
   });
 

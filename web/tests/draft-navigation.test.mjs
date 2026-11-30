@@ -89,9 +89,10 @@ const navigation = (h, label) => {
   return elements(h.tree).find((item) => item.type === "button" && item.props["aria-label"] === label);
 };
 
-async function withApp(action, { desktopMode = false, applying = false, connected = true } = {}) {
+async function withApp(action, { desktopMode = false, applying = false, connected = true, keepRuntimeSnapshot = false } = {}) {
   const original = Object.fromEntries(["window", "document", "location", "localStorage", "WebSocket", "fetch"].map((key) => [key, globalThis[key]]));
   const originalStatus = runtimeConfigApi.status;
+  const originalSnapshot = api.runtimeSnapshot;
   const originalModule = pluginConfigApi.module;
   pluginConfigApi.module = async (module) => moduleConfiguration().modules[module];
   const listeners = new Map(), editorStates = [], resultSubscriptions = [];
@@ -99,6 +100,7 @@ async function withApp(action, { desktopMode = false, applying = false, connecte
   const localStorage = { getItem: () => null, setItem: () => {} };
   const state = { running: false, accepted: revisionMap(null), applied: null, generation: null, recovery: {},
     operations: applying ? { acquisition: { module: "acquisition", affected_modules: ["acquisition"], operation_id: "operation-1", status: "applying", stage: "rebuilding" } } : {} };
+  let snapshotRevision = 0;
   globalThis.window = { location, localStorage, history: { replaceState: (_state, _title, hash) => { location.hash = hash; } },
     addEventListener: (event, listener) => listeners.set(event, listener),
     removeEventListener: (event, listener) => { if (listeners.get(event) === listener) listeners.delete(event); } };
@@ -107,6 +109,18 @@ async function withApp(action, { desktopMode = false, applying = false, connecte
   globalThis.WebSocket = class { close() {} };
   globalThis.fetch = () => new Promise(() => {});
   runtimeConfigApi.status = async () => structuredClone(state);
+  if (!keepRuntimeSnapshot) {
+    api.runtimeSnapshot = async () => ({
+      instance_id: "test-inst",
+      revision: ++snapshotRevision,
+      engine: { running: state.running, acquisition_alive: false, processor_alive: false, stimulation_connected: false, actuation_connected: false },
+      acquisition: { connected: false, streaming: false, source: null, sample_rate: null, channel_count: null, metadata_available: false, metadata_provenance: null, connection_id: null },
+      stimulation: { active: false, process_alive: false, connected: false, engine_linked: false, engine_connected: false, paradigm: null },
+      actuation: { active: false, process_alive: false, connected: false, engine_linked: false, engine_connected: false, effector: null, last_fault: null, last_state: null },
+      runtime: structuredClone(state),
+      signal: null,
+    });
+  }
   if (desktopMode) {
     desktop.setDesktopConnection({ id: "server", kind: "owned", status: "ready" });
     window.omnibciDesktop = { subscribeResults: (id) => { resultSubscriptions.push(id); return () => {}; }, setEditorState: (value) => editorStates.push(value) };
@@ -116,7 +130,7 @@ async function withApp(action, { desktopMode = false, applying = false, connecte
   const content = { querySelector: () => heading, focus: () => focusEvents.push("main") };
   const h = harness(App, { connected }, (tree) => { elements(tree).find((item) => item.type === "main").ref.current = content; });
   try { await h.settle(); await action({ h, listeners, editorStates, state, focusEvents, heading, resultSubscriptions }); }
-  finally { h.dispose(); runtimeConfigApi.status = originalStatus; pluginConfigApi.module = originalModule; Object.assign(globalThis, original); }
+  finally { h.dispose(); runtimeConfigApi.status = originalStatus; api.runtimeSnapshot = originalSnapshot; pluginConfigApi.module = originalModule; Object.assign(globalThis, original); }
 }
 
 const currentSource = {
@@ -285,8 +299,23 @@ async function withSharedAcquisition(action) {
   const source = { connected: false, streaming: false, connection_id: null }, calls = [];
   const server = { status: async () => ({ ...source }) };
   let engineState;
+  let snapshotRevision = 0;
   api.engineStatus = async () => ({ running: engineState?.running ?? false });
   api.acquisitionStatus = () => server.status();
+  api.runtimeSnapshot = async () => {
+    const rev = ++snapshotRevision;
+    const acq = await server.status();
+    return {
+      instance_id: "test-inst",
+      revision: rev,
+      engine: { running: engineState?.running ?? false, acquisition_alive: false, processor_alive: false, stimulation_connected: false, actuation_connected: false },
+      acquisition: acq,
+      stimulation: { active: false, process_alive: false, connected: false, engine_linked: false, engine_connected: false, paradigm: null },
+      actuation: { active: false, process_alive: false, connected: false, engine_linked: false, engine_connected: false, effector: null, last_fault: null, last_state: null },
+      runtime: engineState ? structuredClone(engineState) : null,
+      signal: null,
+    };
+  };
   try {
     await withApp(async ({ h, state, listeners }) => {
       engineState = state;
@@ -310,7 +339,7 @@ async function withSharedAcquisition(action) {
       const controller = () => consoleCtx(h).acquisition;
       await controller().refresh(); await h.settle();
       await action({ h, source, calls, controller, server, state, listeners });
-    });
+    }, { keepRuntimeSnapshot: true });
   } finally { Object.assign(api, original); Object.assign(runtimeConfigApi, originalRuntime); }
 }
 

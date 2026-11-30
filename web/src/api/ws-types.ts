@@ -38,10 +38,41 @@ interface PingMessage {
   event: "Ping";
 }
 
+/** Session-scoped fault reported by the Actuation subsystem or link watchdog. */
+export interface ActuationFaultMessage {
+  event: "ActuationFault";
+  code: string;
+  source: string | null;
+  command_id: string | null;
+  target_id: number | null;
+  message: string | null;
+  quarantined: boolean;
+  session: string | null;
+  /** ISO 8601 UTC */
+  received_at: string;
+}
+
+/** Latest non-duplicate device state published by the Actuation subsystem. */
+export interface ActuationStateMessage {
+  event: "ActuationState";
+  state: Record<string, unknown>;
+  session: string | null;
+  /** ISO 8601 UTC */
+  received_at: string;
+}
+
+/** Event-driven runtime state projection push ordered by (instance_id, revision). */
+export interface RuntimeStateChangedMessage {
+  event: "RuntimeStateChanged";
+  data: import("./client").RuntimeSnapshot;
+}
+
 type WsMessage =
-  | { event: "StimulationStatus"; data: import("./rest-types").components["schemas"]["StimulationStatusResponse"] }
+  | RuntimeStateChangedMessage
   | TrialCompletedMessage
   | StimulationAckMessage
+  | ActuationFaultMessage
+  | ActuationStateMessage
   | PingMessage;
 
 /** Type guard for incoming raw JSON. */
@@ -50,7 +81,7 @@ export function isWsMessage(value: unknown): value is WsMessage {
     typeof value === "object" &&
     value !== null &&
     "event" in value &&
-    ["TrialCompleted", "StimulationAck", "Ping", "StimulationStatus"].includes(
+    ["TrialCompleted", "StimulationAck", "ActuationFault", "ActuationState", "RuntimeStateChanged", "Ping"].includes(
       (value as { event: string }).event,
     )
   );
