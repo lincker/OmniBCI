@@ -8,7 +8,7 @@ const server = await createServer({ server: { middlewareMode: true, hmr: false, 
 after(() => server.close());
 const { translate } = await server.ssrLoadModule("/src/i18n.tsx");
 const english = { language: "en", t: (key, params) => translate("en", key, params) };
-const { ProcessingInput, processingInputErrors, emptyProcessingInput } = await server.ssrLoadModule("/src/ProcessingInput.tsx");
+const { ProcessingInput, processingInputErrors, emptyProcessingInput } = await server.ssrLoadModule("/src/features/session/ProcessingInput.tsx");
 const { signalConfigApi: api } = await server.ssrLoadModule("/src/api/signal-config.ts");
 const { pluginConfigApi } = await server.ssrLoadModule("/src/api/plugin-config.ts");
 const { ApiError } = await server.ssrLoadModule("/src/api/client.ts");

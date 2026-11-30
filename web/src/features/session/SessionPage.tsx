@@ -2,10 +2,10 @@
 import type { ConfigurationModule } from "../../api/plugin-config";
 import { useConsole } from "../../app/ConsoleProvider";
 import { SessionFailureBanner } from "../../app/WorkspaceChrome";
-import { EpochProcessing } from "../../EpochProcessing";
+import { EpochProcessing } from "../results/EpochProcessing";
 import { MAX_ACKS } from "../../hooks/useResultsFeed";
 import { useI18n } from "../../i18n";
-import { LiveResults } from "../../LiveResults";
+import { LiveResults } from "../results/LiveResults";
 import { Disclosure } from "../../shared/ui";
 import { ConfigDrawer } from "./ConfigDrawer";
 import { PipelineBoard } from "./PipelineBoard";

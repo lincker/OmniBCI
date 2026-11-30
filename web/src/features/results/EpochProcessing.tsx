@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { api, errorMessage, type EpochList } from "./api/client";
-import { useI18n } from "./i18n";
-import { resultTime } from "./result-format";
+import { api, errorMessage, type EpochList } from "../../api/client";
+import { useI18n } from "../../i18n";
+import { resultTime } from "../../result-format";
 import "./EpochProcessing.css";
 
 const PAGE_SIZE = 25;

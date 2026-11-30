@@ -1,7 +1,7 @@
 /** Bounded discrete chunk preview with lightweight single-chunk Canvas sparklines. */
 import { useEffect, useRef, useState } from "react";
 import type { AcquisitionPreviewChunk } from "../../api/client";
-import { AcquisitionPreview } from "../../AcquisitionPreview";
+import { AcquisitionPreview } from "./AcquisitionPreview";
 import { useConsole } from "../../app/ConsoleProvider";
 import { CARD_POLL_MS, usePreviewPoll, usePreviewWaveform } from "../../hooks/useAcquisitionPreview";
 import { useI18n } from "../../i18n";

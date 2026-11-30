@@ -1,7 +1,7 @@
 /** Plugin configuration endpoints use the generated OpenAPI contract. */
 import type { components } from "./rest-types";
 import { requestEnvelope } from "./transport";
-import type { ConfigurationSchema } from "../SchemaForm";
+import type { ConfigurationSchema } from "../shared/ui/SchemaForm";
 import type { ProcessingInput } from "./signal-config";
 
 type S = components["schemas"];

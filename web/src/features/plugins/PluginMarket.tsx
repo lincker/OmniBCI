@@ -1,13 +1,13 @@
 /** Managed package lifecycle, signed repository browsing, and checked profile copies. */
-import { useI18n, type TranslationKey, type TranslationParams } from "./i18n";
+import { useI18n, type TranslationKey, type TranslationParams } from "../../i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, errorMessage } from "./api/client";
-import { pluginConfigApi, configurationModules, type ConfigurationModule, type PluginProfile } from "./api/plugin-config";
+import { ApiError, errorMessage } from "../../api/client";
+import { pluginConfigApi, configurationModules, type ConfigurationModule, type PluginProfile } from "../../api/plugin-config";
 import { pluginMarketApi as api, type InstalledPackage, type MarketPackage,
-  type ProfileVersionProposal, type ProfileVersionRequest } from "./api/plugin-market";
-import { ConfigDialog } from "./ConfigDialog";
+  type ProfileVersionProposal, type ProfileVersionRequest } from "../../api/plugin-market";
+import { ConfigDialog } from "../../shared/ui/ConfigDialog";
 import { DecoderDeveloperGuide } from "./DecoderDeveloperGuide";
-import { WorkbenchIcon as Icon } from "./WorkbenchIcon";
+import { WorkbenchIcon as Icon } from "../../shared/ui/WorkbenchIcon";
 import "./PluginMarket.css";
 
 type VersionDraft = { target: InstalledPackage; sourceId: string; name: string; custom: boolean;

@@ -1,9 +1,9 @@
 import { useState } from "react";
-import type { Trial } from "./api/client";
-import { MAX_TRIALS } from "./hooks/useResultsFeed";
-import { WorkbenchIcon as Icon } from "./WorkbenchIcon";
-import { useI18n } from "./i18n";
-import { resultTime } from "./result-format";
+import type { Trial } from "../../api/client";
+import { MAX_TRIALS } from "../../hooks/useResultsFeed";
+import { WorkbenchIcon as Icon } from "../../shared/ui/WorkbenchIcon";
+import { useI18n } from "../../i18n";
+import { resultTime } from "../../result-format";
 import "./TrialResults.css";
 
 export function TrialResults({ trials, generation, stale = false }: {

@@ -1,15 +1,15 @@
 /** Decoder profiles own channel mapping and declarations for unreported channel types. */
-import { useI18n, translate, type Translate } from "./i18n";
+import { useI18n, translate, type Translate } from "../../i18n";
 import { useEffect, useRef, useState } from "react";
-import { errorMessage } from "./api/client";
+import { errorMessage } from "../../api/client";
 import { signalConfigApi as api, type ChannelBinding, type ChannelDescriptor, type ProcessingInput as Input,
-  type SignalConfiguration, type SignalPreview } from "./api/signal-config";
-import { selectionKey, type PluginDefinition, type PluginSelection } from "./api/plugin-config";
+  type SignalConfiguration, type SignalPreview } from "../../api/signal-config";
+import { selectionKey, type PluginDefinition, type PluginSelection } from "../../api/plugin-config";
 import {
   DECLARED_SIGNAL_TYPES as declaredTypes,
   emptyProcessingInput,
   processingInputErrors as validateProcessingInput,
-} from "./domain/processing-input";
+} from "../../domain/processing-input";
 import "./ProcessingInput.css";
 
 const reportedType = (channel?: ChannelDescriptor) => channel?.signal_type && channel.signal_type !== "unknown" ? channel.signal_type : null;

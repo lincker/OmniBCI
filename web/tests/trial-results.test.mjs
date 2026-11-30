@@ -6,7 +6,7 @@ import { createServer } from "vite";
 
 const server = await createServer({ server: { middlewareMode: true, hmr: false, ws: false, watch: null } });
 after(() => server.close());
-const { TrialResults } = await server.ssrLoadModule("/src/TrialResults.tsx");
+const { TrialResults } = await server.ssrLoadModule("/src/features/results/TrialResults.tsx");
 const { translate } = await server.ssrLoadModule("/src/i18n.tsx");
 const { useResultsFeed, reconcileRuntimeSnapshot } = await server.ssrLoadModule("/src/hooks/useResultsFeed.ts");
 const { useProjectedStatus } = await server.ssrLoadModule("/src/hooks/usePoll.ts");

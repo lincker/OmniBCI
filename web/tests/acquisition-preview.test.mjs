@@ -7,7 +7,7 @@ import { createServer } from "vite";
 
 const server = await createServer({ server: { middlewareMode: true, hmr: false, ws: false, watch: null } });
 after(() => server.close());
-const { AcquisitionPreview, PreviewChunkTable, PreviewChunkDetail, PreviewChunks, parsePreviewSelection, previewValueKey } = await server.ssrLoadModule("/src/AcquisitionPreview.tsx");
+const { AcquisitionPreview, PreviewChunkTable, PreviewChunkDetail, PreviewChunks, parsePreviewSelection, previewValueKey } = await server.ssrLoadModule("/src/features/session/AcquisitionPreview.tsx");
 const { SignalPreviewCard } = await server.ssrLoadModule("/src/features/session/SignalPreviewCard.tsx");
 const { api } = await server.ssrLoadModule("/src/api/client.ts");
 const { translate } = await server.ssrLoadModule("/src/i18n.tsx");

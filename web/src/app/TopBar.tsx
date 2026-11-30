@@ -5,7 +5,7 @@ import { useConsole } from "./ConsoleProvider";
 import { PreflightPopover } from "../features/session/PreflightPopover";
 import { usePreflight } from "../features/session/usePreflight";
 import { useI18n } from "../i18n";
-import { WorkbenchIcon as Icon } from "../WorkbenchIcon";
+import { WorkbenchIcon as Icon } from "../shared/ui/WorkbenchIcon";
 
 export function TopBar({
   onConfigureModule,

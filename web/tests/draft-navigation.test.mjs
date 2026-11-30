@@ -8,7 +8,7 @@ import { createServer } from "vite";
 const server = await createServer({ server: { middlewareMode: true, hmr: false, ws: false, watch: null } });
 after(() => server.close());
 const { default: App } = await server.ssrLoadModule("/src/App.tsx");
-const { ConfigDialog } = await server.ssrLoadModule("/src/ConfigDialog.tsx");
+const { ConfigDialog } = await server.ssrLoadModule("/src/shared/ui/ConfigDialog.tsx");
 const { translate } = await server.ssrLoadModule("/src/i18n.tsx");
 const { api } = await server.ssrLoadModule("/src/api/client.ts");
 const { pluginConfigApi } = await server.ssrLoadModule("/src/api/plugin-config.ts");

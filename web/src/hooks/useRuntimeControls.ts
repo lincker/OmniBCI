@@ -10,7 +10,7 @@ import type { AcquisitionController } from "./useAcquisition";
 import { currentBindings, type CurrentConfigurationController } from "./useCurrentConfiguration";
 import { sharesRuntimeScope, type ConfigurationSection, type RuntimeConfiguration } from "./useRuntimeConfiguration";
 import type { ConfigurationModule } from "../api/plugin-config";
-import { runtimeBlockReason } from "../RuntimeConfiguration";
+import { runtimeBlockReason } from "../features/session/RuntimeConfiguration";
 import { deriveModuleState, isIndependentModule, recordingPathMissing } from "../domain/module-state";
 
 export { recordingPathMissing };

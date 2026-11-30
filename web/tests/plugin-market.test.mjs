@@ -10,8 +10,8 @@ const server = await createServer({ server: { middlewareMode: true, hmr: false, 
 after(() => server.close());
 const { default: App } = await server.ssrLoadModule("/src/App.tsx");
 const { I18nProvider } = await server.ssrLoadModule("/src/i18n.tsx");
-const { PluginMarket } = await server.ssrLoadModule("/src/PluginMarket.tsx");
-const { DecoderDeveloperGuide } = await server.ssrLoadModule("/src/DecoderDeveloperGuide.tsx");
+const { PluginMarket } = await server.ssrLoadModule("/src/features/plugins/PluginMarket.tsx");
+const { DecoderDeveloperGuide } = await server.ssrLoadModule("/src/features/plugins/DecoderDeveloperGuide.tsx");
 const { pluginMarketApi } = await server.ssrLoadModule("/src/api/plugin-market.ts");
 globalThis.window = { location: { hash: "#plugins" }, localStorage: { getItem: () => "en" }, navigator: { language: "en" } };
 Object.defineProperty(globalThis, "localStorage", { configurable: true, value: window.localStorage });

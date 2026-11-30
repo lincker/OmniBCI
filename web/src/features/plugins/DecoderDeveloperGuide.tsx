@@ -1,10 +1,10 @@
 /** Offline authoring reference backed by the executable repository starter. */
-import { useI18n } from "./i18n";
-import manifest from "../../examples/decoder_plugin/manifest.toml?raw";
-import decoder from "../../examples/decoder_plugin/decoder.py?raw";
-import schema from "../../examples/decoder_plugin/default.schema.json?raw";
-import readme from "../../examples/decoder_plugin/README.md?raw";
-import guide from "../../docs/decoder-plugin-development.md?raw";
+import { useI18n } from "../../i18n";
+import manifest from "../../../../examples/decoder_plugin/manifest.toml?raw";
+import decoder from "../../../../examples/decoder_plugin/decoder.py?raw";
+import schema from "../../../../examples/decoder_plugin/default.schema.json?raw";
+import readme from "../../../../examples/decoder_plugin/README.md?raw";
+import guide from "../../../../docs/decoder-plugin-development.md?raw";
 
 const files = [
   { name: "manifest.toml", content: manifest, purpose: "guide.file.manifest" },

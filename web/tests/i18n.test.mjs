@@ -132,7 +132,7 @@ test("known plugin metadata is translated while unknown and user-defined names a
 });
 
 test("schema labels and invalid input guidance use the selected language", async () => {
-  const { schemaErrors, SchemaForm } = await server.ssrLoadModule("/src/SchemaForm.tsx");
+  const { schemaErrors, SchemaForm } = await server.ssrLoadModule("/src/shared/ui/SchemaForm.tsx");
   const schema = { type: "object", required: ["sample_rate"], properties: {
     sample_rate: { type: "integer", minimum: 1, title: "Sample rate (Hz)" },
   } };

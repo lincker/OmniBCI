@@ -1,7 +1,7 @@
 /** Compact, always-visible decoding output beside the Run pipeline. */
-import type { ResultsFeed } from "./hooks/useResultsFeed";
-import { useI18n } from "./i18n";
-import { WorkbenchIcon as Icon } from "./WorkbenchIcon";
+import type { ResultsFeed } from "../../hooks/useResultsFeed";
+import { useI18n } from "../../i18n";
+import { WorkbenchIcon as Icon } from "../../shared/ui/WorkbenchIcon";
 import "./LiveResults.css";
 
 const RECENT = 10;

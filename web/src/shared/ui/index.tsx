@@ -1,6 +1,6 @@
 /** Zero-dependency accessible UI primitives for the OmniBCI workbench. */
 import { useEffect, useId, useRef, type ReactNode } from "react";
-import { WorkbenchIcon as Icon } from "../../WorkbenchIcon";
+import { WorkbenchIcon as Icon } from "./WorkbenchIcon";
 
 export function StatusRing({ tone }: { tone: "ok" | "partial" | "busy" | "err" | "warn" | "empty" | "idle" }) {
   return <span aria-hidden="true" className={`ui-ring ${tone === "idle" ? "" : `ui-ring-${tone}`}`.trim()} />;

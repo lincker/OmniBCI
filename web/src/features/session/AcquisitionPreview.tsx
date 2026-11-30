@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type AcquisitionPreview as Preview, type AcquisitionPreviewChunk,
-  type PreviewLimits, type PreviewSelection } from "./api/client";
-import { usePreviewPoll, type PreviewReaders } from "./hooks/useAcquisitionPreview";
+  type PreviewLimits, type PreviewSelection } from "../../api/client";
+import { usePreviewPoll, type PreviewReaders } from "../../hooks/useAcquisitionPreview";
 import "./AcquisitionPreview.css";
 
 type PreviewForm = { rows: string; sampleStart: string; sampleCount: string; chunkCount: string; includeTrigger: boolean };

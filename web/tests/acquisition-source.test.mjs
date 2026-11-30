@@ -12,7 +12,7 @@ const { api, ApiError } = await server.ssrLoadModule("/src/api/client.ts");
 const { useAcquisition } = await server.ssrLoadModule("/src/hooks/useAcquisition.ts");
 const { translate } = await server.ssrLoadModule("/src/i18n.tsx");
 const english = { language: "en", t: (key, params) => translate("en", key, params) };
-const { AcquisitionMetadata } = await server.ssrLoadModule("/src/AcquisitionMetadata.tsx");
+const { AcquisitionMetadata } = await server.ssrLoadModule("/src/features/session/AcquisitionMetadata.tsx");
 const originalFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = originalFetch; });
 const failure = (error_code) => ({ success: false, code: "COMMAND_EXECUTION_FAILED", message: "Command execution failed",

@@ -2,7 +2,7 @@
 import { useConsole } from "./ConsoleProvider";
 import type { SessionRunnerController } from "../features/session/useSessionRunner";
 import { useI18n, type Language } from "../i18n";
-import { WorkbenchIcon as Icon } from "../WorkbenchIcon";
+import { WorkbenchIcon as Icon } from "../shared/ui/WorkbenchIcon";
 import type { SettingsPageId, WorkspaceSpace } from "./routes";
 
 export type Appearance = "system" | "light" | "dark";
