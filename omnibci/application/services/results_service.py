@@ -1,18 +1,25 @@
-"""Decoded results and all processed epoch summaries for one engine generation."""
+"""Decoded results and bounded processed epoch summaries for one engine generation."""
 from collections import deque
 from copy import deepcopy
+from itertools import islice
 from threading import RLock
 from typing import Callable
 
 from omnibci.application.events import EpochProcessed, TrialOutcome
 
+MAX_TRIALS = 200
+MAX_EPOCHS = 2000
+
 
 class ResultsService:
-    def __init__(self, generation: Callable[[], str | None]):
+    def __init__(self, generation: Callable[[], str | None], *, max_epochs: int = MAX_EPOCHS):
+        if type(max_epochs) is not int or not 1 <= max_epochs <= MAX_EPOCHS:
+            raise ValueError(f"max_epochs must be an integer between 1 and {MAX_EPOCHS}")
         self._generation_provider = generation
         self._generation = None
-        self._trials = deque(maxlen=200)
-        self._epochs = {}
+        self._trials = deque(maxlen=MAX_TRIALS)
+        self._epochs = deque(maxlen=max_epochs)
+        self._last_epoch_number = 0
         self._lock = RLock()
 
     def on_trial_completed(self, event):
@@ -33,10 +40,15 @@ class ResultsService:
             return
         with self._lock:
             self._refresh()
-            if record.generation != self._generation or record.epoch_number in self._epochs:
+            if (
+                record.generation != self._generation
+                or type(record.epoch_number) is not int
+                or record.epoch_number <= self._last_epoch_number
+            ):
                 return
+            self._last_epoch_number = record.epoch_number
             classification = record.classification
-            self._epochs[record.epoch_number] = {
+            self._epochs.append({
                 "generation": record.generation,
                 "epoch_number": record.epoch_number,
                 "event_id": record.event_id,
@@ -57,7 +69,7 @@ class ResultsService:
                     "forced": classification.forced,
                 },
                 "error": record.error,
-            }
+            })
 
     def _refresh(self):
         generation = self._generation_provider()
@@ -65,16 +77,26 @@ class ResultsService:
             self._generation = generation
             self._trials.clear()
             self._epochs.clear()
+            self._last_epoch_number = 0
 
     def epochs(self, *, offset=0, limit=25):
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("Invalid epoch page")
         with self._lock:
             self._refresh()
-            numbers = sorted(self._epochs, reverse=True)[offset:offset + limit]
-            return {"generation": self._generation, "total": len(self._epochs),
-                    "offset": offset, "limit": limit,
-                    "epochs": [deepcopy(self._epochs[number]) for number in numbers]}
+            total = len(self._epochs)
+            items = (
+                []
+                if offset >= total
+                else [deepcopy(item) for item in islice(reversed(self._epochs), offset, offset + limit)]
+            )
+            return {
+                "generation": self._generation,
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+                "epochs": items,
+            }
 
     def snapshot(self):
         with self._lock:

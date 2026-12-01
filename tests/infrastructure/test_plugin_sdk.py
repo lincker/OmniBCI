@@ -133,3 +133,123 @@ def test_paradigm_borrows_required_capabilities_only_during_setup():
     assert tuple(inspect.signature(Paradigm.render_frame).parameters) == ("self", "elapsed_seconds")
     assert len(sdk.__all__) == 18
     assert not hasattr(sdk, "FrameTiming")
+
+
+def _find_forbidden_plugin_imports(package_dir, *, own_package_prefix: str | None = None) -> list[str]:
+    import ast
+    from pathlib import Path
+
+    root = Path(package_dir).resolve()
+    violations: list[str] = []
+
+    def is_allowed_omnibci(module: str, names: tuple[str, ...] = ()) -> bool:
+        if module == "omnibci.sdk" or module.startswith("omnibci.sdk."):
+            return True
+        if module == "omnibci" and names and all(name == "sdk" for name in names):
+            return True
+        if own_package_prefix and (
+            module == own_package_prefix or module.startswith(own_package_prefix + ".")
+        ):
+            return True
+        return False
+
+    for path in sorted(root.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        relative = path.relative_to(root)
+        max_relative_level = len(relative.parts)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if (alias.name == "omnibci" or alias.name.startswith("omnibci.")) and not is_allowed_omnibci(
+                        alias.name
+                    ):
+                        violations.append(f"{relative}:{node.lineno}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    if node.level > max_relative_level:
+                        violations.append(
+                            f"{relative}:{node.lineno}: relative import escapes plugin root (level={node.level})"
+                        )
+                    continue
+                mod = node.module or ""
+                if (mod == "omnibci" or mod.startswith("omnibci.")) and not is_allowed_omnibci(
+                    mod, tuple(alias.name for alias in node.names)
+                ):
+                    violations.append(f"{relative}:{node.lineno}: from {mod} import ...")
+    return violations
+
+
+def test_all_builtin_plugin_files_only_import_public_sdk(tmp_path):
+    from omnibci.infrastructure.plugin_management.catalog import PluginCatalog, vendor_plugins_dir
+
+    vendor_root = vendor_plugins_dir().resolve()
+    discovered_dirs = sorted({
+        descriptor.location.resolve()
+        for descriptor in PluginCatalog(plugin_dir=tmp_path).scan_all()
+        if descriptor.source == "builtin"
+    })
+    manifest_dirs = sorted(path.parent.resolve() for path in vendor_root.rglob("manifest.toml"))
+    assert discovered_dirs == manifest_dirs
+    assert discovered_dirs
+
+    scanned_files: set[str] = set()
+    violations: list[str] = []
+    for package_dir in discovered_dirs:
+        rel_pkg = package_dir.relative_to(vendor_root)
+        own_prefix = "omnibci.infrastructure.plugins." + ".".join(rel_pkg.parts)
+        for py_file in package_dir.rglob("*.py"):
+            if "__pycache__" not in py_file.parts:
+                scanned_files.add(py_file.relative_to(vendor_root).as_posix())
+        violations.extend(
+            f"{rel_pkg.as_posix()}/{item}"
+            for item in _find_forbidden_plugin_imports(package_dir, own_package_prefix=own_prefix)
+        )
+
+    # Guard against namespace-package omissions: acquisition entrypoints and helpers must be scanned.
+    expected = {
+        "acquisition/file/reader.py",
+        "acquisition/file/adapter.py",
+        "acquisition/neuroscan/curry8/curry8.py",
+        "acquisition/neuroscan/curry8/trigger.py",
+        "acquisition/neuroscan/scan45/scan45.py",
+        "acquisition/neuroscan/scan45/_inpout.py",
+    }
+    assert expected <= scanned_files
+    assert violations == []
+
+
+def test_builtin_plugin_ast_guard_detects_entrypoint_and_helper_violations(tmp_path):
+    import shutil
+    from omnibci.infrastructure.plugin_management.catalog import vendor_plugins_dir
+
+    sample_dir = tmp_path / "file"
+    shutil.copytree(
+        vendor_plugins_dir() / "acquisition" / "file",
+        sample_dir,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    assert _find_forbidden_plugin_imports(sample_dir) == []
+
+    reader = sample_dir / "reader.py"
+    original_reader = reader.read_text(encoding="utf-8")
+    reader.write_text(
+        "from omnibci.infrastructure.config_paths import resolve_config_path\n" + original_reader,
+        encoding="utf-8",
+    )
+    violations = _find_forbidden_plugin_imports(sample_dir)
+    assert any("reader.py" in item and "omnibci.infrastructure.config_paths" in item for item in violations)
+    reader.write_text(original_reader, encoding="utf-8")
+    assert _find_forbidden_plugin_imports(sample_dir) == []
+
+    adapter = sample_dir / "adapter.py"
+    original_adapter = adapter.read_text(encoding="utf-8")
+    adapter.write_text(
+        original_adapter + "\ndef _bad():\n    from omnibci.infrastructure.acquisition.metadata import signal_info\n",
+        encoding="utf-8",
+    )
+    helper_violations = _find_forbidden_plugin_imports(sample_dir)
+    assert any("adapter.py" in item and "omnibci.infrastructure.acquisition.metadata" in item for item in helper_violations)
+    adapter.write_text(original_adapter, encoding="utf-8")
+    assert _find_forbidden_plugin_imports(sample_dir) == []

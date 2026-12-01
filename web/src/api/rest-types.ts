@@ -488,7 +488,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List all processed epochs in the current engine run */
+        /** List retained processed epochs in the current engine run (latest 2,000) */
         get: operations["get_epochs_api_v1_results_epochs_get"];
         put?: never;
         post?: never;
@@ -1879,7 +1879,10 @@ export interface components {
         EpochListResponse: {
             /** Generation */
             generation: string | null;
-            /** Total */
+            /**
+             * Total
+             * @description Number of closed epochs currently retained in memory (up to 2,000).
+             */
             total: number;
             /** Offset */
             offset: number;

@@ -19,8 +19,7 @@ from enum import IntEnum
 
 import numpy as np
 
-from omnibci.sdk import SignalSource, SourceObservation
-from omnibci.infrastructure.acquisition.metadata import signal_info
+from omnibci.sdk import ChannelDescriptor, SignalInfo, SignalSource, SourceObservation
 
 logger = logging.getLogger(__name__)
 
@@ -241,8 +240,39 @@ class Curry8DataReader(SignalSource):
         metadata = self._metadata
         text = json.dumps(asdict(metadata), ensure_ascii=False, indent=2)
         try:
-            info = signal_info(signal_channel_count=metadata.channel_count - 1,
-                               sample_rate=metadata.sample_rate, channel_labels=metadata.channel_labels[:-1])
+            signal_count = metadata.channel_count - 1
+            if type(signal_count) is not int or signal_count < 1:
+                raise ValueError("Source metadata requires a positive integer signal channel count")
+            sample_rate = metadata.sample_rate
+            if (
+                isinstance(sample_rate, bool)
+                or not isinstance(sample_rate, (int, float))
+                or not math.isfinite(sample_rate)
+                or sample_rate <= 0
+                or int(sample_rate) != sample_rate
+            ):
+                raise ValueError("Source metadata requires a positive integer sample rate")
+            labels = metadata.channel_labels[:-1]
+            if labels and len(labels) != signal_count:
+                raise ValueError(f"Source channel labels must describe exactly {signal_count} signal rows")
+            channels = tuple(
+                ChannelDescriptor(
+                    index=idx,
+                    name=(
+                        f"CH{idx + 1}"
+                        if not labels or not isinstance(labels[idx], str) or not labels[idx].strip()
+                        else labels[idx]
+                    ),
+                    channel_id=f"channel-{idx}",
+                    name_provenance=(
+                        "generated"
+                        if not labels or not isinstance(labels[idx], str) or not labels[idx].strip()
+                        else None
+                    ),
+                )
+                for idx in range(signal_count)
+            )
+            info = SignalInfo(sample_rate=int(sample_rate), channels=channels)
         except ValueError as exc:
             return SourceObservation(native_text=text, signal_info=None, native_event="final-row",
                                      provenance="device-reported", layout_error=str(exc)[:4096])

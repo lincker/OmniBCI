@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import pytest
 
 from omnibci.application.events import EpochProcessed, TrialOutcome
-from omnibci.application.services.results_service import ResultsService
+from omnibci.application.services.results_service import MAX_EPOCHS, ResultsService
 from omnibci.domain.classification import Classification
 from omnibci.shared.events import Event, EventType
 
@@ -114,7 +114,7 @@ def test_every_terminal_epoch_is_listed_without_requiring_a_prediction():
     assert service.snapshot()["trials"] == []
 
 
-def test_epoch_history_retains_entire_run_and_supports_independent_pages():
+def test_epoch_history_retains_bounded_window_and_supports_independent_pages():
     service = ResultsService(lambda: "run")
     for number in range(1, 206):
         publish_epoch(service, number)
@@ -126,6 +126,54 @@ def test_epoch_history_retains_entire_run_and_supports_independent_pages():
     page["epochs"][0]["status"] = "error"
     assert service.epochs(offset=200)["epochs"][0]["status"] == "no_result"
     assert service.epochs(offset=205)["epochs"] == []
+
+
+def test_epoch_history_evicts_oldest_records_past_window_limit_and_rejects_stale_duplicates():
+    assert MAX_EPOCHS == 2000
+    service = ResultsService(lambda: "run")
+    for number in range(1, MAX_EPOCHS + 6):
+        publish_epoch(service, number)
+    # Late or duplicate older epoch numbers must not re-enter after eviction.
+    publish_epoch(service, 1)
+    publish_epoch(service, MAX_EPOCHS + 5)
+
+    newest = service.epochs(offset=0, limit=5)
+    assert newest["total"] == MAX_EPOCHS
+    assert [item["epoch_number"] for item in newest["epochs"]] == [2005, 2004, 2003, 2002, 2001]
+
+    oldest = service.epochs(offset=MAX_EPOCHS - 5, limit=25)
+    assert oldest["total"] == MAX_EPOCHS
+    assert [item["epoch_number"] for item in oldest["epochs"]] == [10, 9, 8, 7, 6]
+    assert service.epochs(offset=MAX_EPOCHS, limit=25)["epochs"] == []
+
+
+@pytest.mark.parametrize("max_epochs", [0, -1, True, 2.5, "2000", MAX_EPOCHS + 1])
+def test_results_service_rejects_invalid_max_epochs(max_epochs):
+    with pytest.raises(ValueError, match="max_epochs"):
+        ResultsService(lambda: "run", max_epochs=max_epochs)
+
+
+def test_epoch_page_handles_huge_offset_without_overflow():
+    import sys
+
+    service = ResultsService(lambda: "run")
+    for number in range(1, MAX_EPOCHS + 2):
+        publish_epoch(service, number)
+
+    first = service.epochs(offset=0, limit=3)
+    assert first["total"] == MAX_EPOCHS
+    assert [item["epoch_number"] for item in first["epochs"]] == [2001, 2000, 1999]
+    assert service.epochs(offset=MAX_EPOCHS - 1, limit=5)["epochs"][0]["epoch_number"] == 2
+
+    for huge_offset in (sys.maxsize, sys.maxsize + 1000, 10**30):
+        page = service.epochs(offset=huge_offset, limit=25)
+        assert page == {
+            "generation": "run",
+            "total": MAX_EPOCHS,
+            "offset": huge_offset,
+            "limit": 25,
+            "epochs": [],
+        }
 
 
 def test_epoch_history_resets_on_new_generation_and_rejects_late_records():

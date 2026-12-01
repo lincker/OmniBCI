@@ -363,3 +363,81 @@ def test_other_version_classification_does_not_block_the_selected_store(tmp_path
 def test_root_providers_and_plugin_directory_cannot_define_two_scopes(tmp_path):
     with pytest.raises(ValueError, match="scope|root|directory"):
         PluginCatalog({}, plugin_dir=tmp_path)
+
+
+def test_user_plugins_dir_preserves_windows_legacy_install_and_handles_conflicts(tmp_path, monkeypatch):
+    import platformdirs
+    from omnibci.application.configuration.service import ConfigurationService
+    from omnibci.application.plugin_management.packages import PluginPackageStorageError
+    from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter, user_plugins_dir
+    from omnibci.infrastructure.plugin_management.loader import PluginLoader
+    from omnibci.infrastructure.repositories.configuration_repository import TomlConfigurationRepository
+    from omnibci.sdk import Effector
+
+    monkeypatch.delenv("OMNIBCI_PLUGIN_DIR", raising=False)
+    local_app_data = tmp_path / "LocalAppData"
+
+    def fake_windows_user_data_dir(appname, appauthor=None, **_kwargs):
+        if appauthor is False:
+            return str(local_app_data / appname)
+        return str(local_app_data / (appauthor or appname) / appname)
+
+    monkeypatch.setattr(platformdirs, "user_data_dir", fake_windows_user_data_dir)
+    canonical = local_app_data / "OmniBCI" / "plugins"
+    legacy = local_app_data / "OmniBCI" / "OmniBCI" / "plugins"
+
+    # 1. Fresh install picks the canonical directory.
+    assert user_plugins_dir() == canonical
+
+    # 2. Existing legacy Windows installation (even if canonical has only a controller lock)
+    #    continues discovering and loading bound experiment plugins without reinstalling.
+    (canonical / "locks").mkdir(parents=True, exist_ok=True)
+    (canonical / "locks" / "controller.lock").write_text("", encoding="utf-8")
+    code = (
+        "from omnibci.sdk import Effector\n"
+        "class Driver(Effector):\n"
+        "    def __init__(self, *, parameters, resource_root): self.gain = parameters['gain']\n"
+        "    def setup(self): pass\n"
+        "    def execute(self, command): pass\n"
+        "    def quiesce(self): pass\n"
+        "    def teardown(self): pass\n"
+    )
+    archive = package_archive(tmp_path, code=code)
+    legacy_store = ManagedPluginPackageStore(legacy)
+    installed = legacy_store.install_archive(archive).package
+    legacy_store.set_enabled(installed.package_id, installed.version, True)
+    selection = installed.contributions[0].selection
+
+    assert user_plugins_dir() == legacy
+    config = ConfigurationService(
+        TomlConfigurationRepository(tmp_path / "config"),
+        CatalogConfigurationAdapter(PluginCatalog()),
+    )
+    profile = config.create("effector", selection, "Legacy effector", {"gain": 2.5})
+    accepted = config.repository.save_module(
+        config.propose(
+            "actuation",
+            [{"slot": "actuation.effector", "profile_id": profile.profile_id}],
+            settings=config.default_module_settings("actuation"),
+        ),
+        expected_revision=None,
+    )
+    assert accepted.bindings[0].selection == selection
+    descriptor = PluginCatalog().resolve_selection("effector", selection)
+    assert descriptor.location.is_relative_to(legacy.resolve())
+    instance = PluginLoader.instantiate(descriptor, Effector, parameters={"gain": 2.5})
+    assert instance.gain == 2.5
+
+    # 3. Explicit host settings and environment overrides take precedence.
+    explicit = tmp_path / "explicit-plugins"
+    assert user_plugins_dir(host_settings={"PLUGINS.user_dir": str(explicit)}) == explicit
+    monkeypatch.setenv("OMNIBCI_PLUGIN_DIR", str(tmp_path / "env-plugins"))
+    assert user_plugins_dir(host_settings={"PLUGINS.user_dir": str(explicit)}) == tmp_path / "env-plugins"
+    monkeypatch.delenv("OMNIBCI_PLUGIN_DIR")
+
+    # 4. Populating both legacy and canonical directories fails loudly rather than silently shadowing.
+    canonical_store = ManagedPluginPackageStore(canonical)
+    canonical_store.install_archive(archive)
+    with pytest.raises(PluginPackageStorageError, match="PLUGINS.user_dir"):
+        user_plugins_dir()
+    assert user_plugins_dir(host_settings={"PLUGINS.user_dir": str(canonical)}) == canonical

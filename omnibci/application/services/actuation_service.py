@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 class ActuationAppService(OutputSession[ActuationProcess]):
     role = ACTUATION_PEER
+    _VALID_ACK_STATUSES = frozenset({"ok", "superseded", "stale", "cancelled"})
     _enabled_connection = None
     _activation = None
     _settled_connection = None
@@ -335,6 +336,38 @@ class ActuationAppService(OutputSession[ActuationProcess]):
         if emitted is not None:
             self._emit_telemetry(emitted)
             self._notify_state_changed()
+
+    def on_actuation_ack(self, event) -> None:
+        data = event.data
+        if not isinstance(data, dict):
+            logger.warning("Ignoring actuation acknowledgement with non-dict payload")
+            return
+        peer = data.get("peer")
+        if peer is not None and peer != self.role:
+            return
+        status = data.get("status")
+        command_id = data.get("command_id")
+        if (
+            not isinstance(status, str)
+            or status not in self._VALID_ACK_STATUSES
+            or not isinstance(command_id, str)
+            or not command_id
+            or command_id != command_id.strip()
+        ):
+            logger.warning("Ignoring actuation acknowledgement without a valid status and command identity")
+            return
+        target_id = data.get("target_id")
+        message = data.get("message")
+        if isinstance(message, str) and message:
+            logger.info(
+                "Actuation ack command_id=%s status=%s target_id=%s message=%s",
+                command_id, status, target_id, message,
+            )
+        else:
+            logger.info(
+                "Actuation ack command_id=%s status=%s target_id=%s",
+                command_id, status, target_id,
+            )
 
     def _release_session(self):
         self._stop(release=True)

@@ -55,9 +55,6 @@ class FakeEngine(EnginePort):
     def subscribe(self, event_type, handler) -> None:
         self.subscriptions.append((event_type, handler))
 
-    def on_stimulation_ack(self, event):
-        pass
-
     def on_peer_delivery_fault(self, event):
         pass
 
@@ -90,7 +87,6 @@ class TestAssemble:
         c = assemble(engine)
         assert c.acquisition_service._command_executor is c.command_results
         assert c.actuation_service._host is c.ipc_runtime
-        assert c.actuation_feedback is not None
         assert c.stimulation_service._host is c.ipc_runtime
         assert c.stimulation_service._command_results._dispatcher is c.ipc_runtime
         assert c.engine_service is engine
@@ -1034,3 +1030,100 @@ def test_inventory_reports_profile_storage_failures_as_actionable_errors(monkeyp
         response = client.get("/api/v1/plugin-packages")
         assert response.status_code == status, response.text
         assert response.json()["success"] is False
+
+
+@pytest.mark.asyncio
+async def test_production_container_logs_actuation_acks_without_websocket_clients(
+    tmp_path, monkeypatch, caplog,
+):
+    import logging
+    from time import monotonic, sleep
+    from omnibci.bootstrap import build_container
+
+    monkeypatch.setenv("OMNIBCI_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("OMNIBCI_PLUGIN_DIR", str(tmp_path / "plugins"))
+    container = await build_container()
+    try:
+        container.start()
+        statuses = ("ok", "superseded", "stale", "cancelled")
+        with caplog.at_level(logging.INFO, logger="omnibci.application.services.actuation_service"):
+            for index, status in enumerate(statuses, 1):
+                container.ipc_runtime.dispatch(Event(EventType.ActuationAck, {
+                    "peer": "actuation",
+                    "command_id": f"cmd-{status}-{index}",
+                    "target_id": index,
+                    "status": status,
+                    "message": f"detail-{status}" if status == "cancelled" else None,
+                }))
+            container.ipc_runtime.dispatch(Event(EventType.ActuationAck, {
+                "peer": "actuation",
+                "command_id": "",
+                "status": "unknown",
+            }))
+            deadline = monotonic() + 5.0
+            while monotonic() < deadline:
+                messages = [record.getMessage() for record in caplog.records]
+                if all(
+                    any(f"cmd-{status}-{index}" in msg and f"status={status}" in msg for msg in messages)
+                    for index, status in enumerate(statuses, 1)
+                ):
+                    break
+                sleep(0.01)
+            messages = [record.getMessage() for record in caplog.records]
+            for index, status in enumerate(statuses, 1):
+                assert any(
+                    f"cmd-{status}-{index}" in msg and f"status={status}" in msg
+                    for msg in messages
+                ), f"Missing server log for {status}: {messages}"
+            assert any("Ignoring actuation acknowledgement" in msg for msg in messages)
+            assert container.engine_service._engine is None
+    finally:
+        await container.engine_service.shutdown()
+        await container.stop()
+
+
+@pytest.mark.asyncio
+async def test_single_active_container_per_process_rejects_second_start_until_stopped(
+    tmp_path, monkeypatch,
+):
+    from omnibci.bootstrap import build_container
+    from omnibci.infrastructure.storage import ControllerOwnershipError
+
+    config_a, plugins_a = tmp_path / "config-a", tmp_path / "plugins-a"
+    config_b, plugins_b = tmp_path / "config-b", tmp_path / "plugins-b"
+
+    monkeypatch.setenv("OMNIBCI_CONFIG_DIR", str(config_a))
+    monkeypatch.setenv("OMNIBCI_PLUGIN_DIR", str(plugins_a))
+    first = await build_container()
+
+    monkeypatch.setenv("OMNIBCI_CONFIG_DIR", str(config_b))
+    monkeypatch.setenv("OMNIBCI_PLUGIN_DIR", str(plugins_b))
+    second = await build_container()
+
+    try:
+        first.start()
+        assert first.ipc_runtime.is_ready
+
+        with pytest.raises(ControllerOwnershipError, match="already active in this OS process"):
+            second.start()
+        assert not second.ipc_runtime.is_ready
+        assert not (config_b / "locks" / "controller.lock").exists()
+        assert not (plugins_b / "locks" / "controller.lock").exists()
+        # First instance remains active and unaffected.
+        assert first.ipc_runtime.is_ready
+    finally:
+        await second.engine_service.shutdown()
+        await second.stop()
+        await first.engine_service.shutdown()
+        assert await first.stop() == []
+
+    # After full shutdown, a new container can start cleanly in the same OS process.
+    monkeypatch.setenv("OMNIBCI_CONFIG_DIR", str(config_b))
+    monkeypatch.setenv("OMNIBCI_PLUGIN_DIR", str(plugins_b))
+    third = await build_container()
+    try:
+        third.start()
+        assert third.ipc_runtime.is_ready
+    finally:
+        await third.engine_service.shutdown()
+        assert await third.stop() == []

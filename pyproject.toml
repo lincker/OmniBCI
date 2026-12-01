@@ -168,10 +168,33 @@ source_modules = ["omnibci.infrastructure.plugin_management"]
 forbidden_modules = ["omnibci.infrastructure.plugins"]
 
 [[tool.importlinter.contracts]]
-name = "Built-in plugin implementations must not import plugin management"
+name = "Built-in plugin implementations must only depend on the public SDK"
 type = "forbidden"
+allow_indirect_imports = true
 source_modules = ["omnibci.infrastructure.plugins"]
-forbidden_modules = ["omnibci.infrastructure.plugin_management"]
+forbidden_modules = [
+    "omnibci.domain",
+    "omnibci.application",
+    "omnibci.presentation",
+    "omnibci.shared",
+    "omnibci.bootstrap",
+    "omnibci.infrastructure.acquisition",
+    "omnibci.infrastructure.actuation",
+    "omnibci.infrastructure.ipc",
+    "omnibci.infrastructure.neuroengine",
+    "omnibci.infrastructure.plugin_management",
+    "omnibci.infrastructure.repositories",
+    "omnibci.infrastructure.signal_processing",
+    "omnibci.infrastructure.stimulation",
+    "omnibci.infrastructure.async_lifecycle",
+    "omnibci.infrastructure.config_paths",
+    "omnibci.infrastructure.node_client",
+    "omnibci.infrastructure.outbound",
+    "omnibci.infrastructure.process_lifecycle",
+    "omnibci.infrastructure.process_tree",
+    "omnibci.infrastructure.server_logging",
+    "omnibci.infrastructure.storage",
+]
 
 [[tool.importlinter.contracts]]
 name = "Shared IPC and output hosts must not depend on engine assembly"

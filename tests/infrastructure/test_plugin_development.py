@@ -256,3 +256,47 @@ def test_development_workspace_cannot_redirect_to_another_store(tmp_path, monkey
     with pytest.raises(PackageInstallError, match='symlink'):
         develop_project(project, configuration, 'effector')
     assert not list(ordinary.iterdir())
+
+
+def test_development_resolves_relative_file_paths_against_configuration_file_dir(development, tmp_path, monkeypatch):
+    from omnibci.infrastructure.plugins.acquisition.file.reader import FileReader
+    from tests.plugin_configuration_helpers import builtin_selection
+
+    project = source_project(tmp_path / "plugin-src")
+    config_dir = tmp_path / "experiment"
+    expected_cnt = config_dir / "recordings" / "subject.cnt"
+    expected_cnt.parent.mkdir(parents=True)
+    expected_cnt.write_bytes(b"develop-expected")
+
+    decoy_cwd = tmp_path / "launch-cwd"
+    decoy_cnt = decoy_cwd / "recordings" / "subject.cnt"
+    decoy_cnt.parent.mkdir(parents=True)
+    decoy_cnt.write_bytes(b"decoy-cwd")
+
+    modules = module_configuration(["decoder"])
+    modules["acquisition"] = {
+        "expected_revision": None,
+        "settings": {},
+        "bindings": [{
+            "slot": "acquisition.source",
+            "selection": builtin_selection("acquisition", "file_reader").to_dict(),
+            "parameters": {"data_file_path": "recordings/subject.cnt", "file_reader_chunk_size": 100},
+        }],
+    }
+    configuration = config_dir / "development.json"
+    configuration.write_text(json.dumps(modules), encoding="utf-8")
+
+    monkeypatch.chdir(decoy_cwd)
+    run = development._prepare_run(project, configuration, "decoder", (), project / ".omnibci-dev")
+    saved = json.loads((run / "run.json").read_text(encoding="utf-8"))
+    resolved_param = saved["modules"]["acquisition"]["bindings"][0]["parameters"]["data_file_path"]
+    assert Path(resolved_param) == expected_cnt.resolve()
+
+    # Running FileReader from another working directory opens the exact same recording.
+    monkeypatch.setenv("OMNIBCI_CONFIG_DIR", str(run / "configuration"))
+    reader = FileReader(
+        parameters={"data_file_path": resolved_param, "file_reader_chunk_size": 100},
+        resource_root=project,
+    )
+    assert Path(reader.file_path) == expected_cnt.resolve()
+    assert Path(reader.file_path).read_bytes() == b"develop-expected"

@@ -21,6 +21,7 @@ from omnibci.infrastructure.plugin_management.registry import enabled_package_di
 from omnibci.infrastructure.plugin_management.compatibility import installed_host_version
 
 from omnibci.application.plugin_management.identity import PLUGIN_KINDS, PluginSelection
+from omnibci.application.plugin_management.packages import PluginPackageStorageError
 from omnibci.infrastructure.plugin_management.descriptors import (
     PluginDescriptor,
 )
@@ -33,7 +34,6 @@ from omnibci.infrastructure.plugin_management.manifest import (
 log = logging.getLogger(__name__)
 
 _APP_NAME = "OmniBCI"
-_APP_AUTHOR = "OmniBCI"  # Windows roaming path segment
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +56,24 @@ def vendor_plugins_dir() -> Path:
     return pkg_root / "infrastructure" / "plugins"
 
 
+def _has_installed_plugin_state(directory: Path) -> bool:
+    """Return True when a user plugin root holds installed packages or enablement state."""
+    if (directory / "state" / "enabled.json").is_file():
+        return True
+    packages_dir = directory / "packages"
+    if not packages_dir.is_dir():
+        return False
+    try:
+        for family in packages_dir.iterdir():
+            if family.name.startswith("__") or not family.is_dir():
+                continue
+            if any(version.is_dir() for version in family.iterdir()):
+                return True
+    except OSError:
+        return False
+    return False
+
+
 def user_plugins_dir(*, host_settings: dict | None = None) -> Optional[Path]:
     """Resolve the user plugins directory; return None if undeterminable.
 
@@ -66,7 +84,9 @@ def user_plugins_dir(*, host_settings: dict | None = None) -> Optional[Path]:
     3. The platform-specific default from *platformdirs*:
          macOS   ~/Library/Application Support/OmniBCI/plugins
          Linux   ~/.local/share/OmniBCI/plugins          (XDG_DATA_HOME honoured)
-         Windows %APPDATA%\\OmniBCI\\OmniBCI\\plugins
+         Windows %LOCALAPPDATA%\\OmniBCI\\plugins
+                 (falls back to legacy %LOCALAPPDATA%\\OmniBCI\\OmniBCI\\plugins
+                 when only the legacy directory has installed plugin state)
 
     The directory is **not created** here — callers that need to write should
     mkdir themselves.
@@ -84,13 +104,25 @@ def user_plugins_dir(*, host_settings: dict | None = None) -> Optional[Path]:
     # 3. platformdirs (optional dependency — graceful degradation)
     try:
         from platformdirs import user_data_dir  # noqa: PLC0415
-        return Path(user_data_dir(_APP_NAME, _APP_AUTHOR)) / "plugins"
+        canonical = Path(user_data_dir(_APP_NAME, appauthor=False)) / "plugins"
+        legacy = Path(user_data_dir(_APP_NAME, _APP_NAME)) / "plugins"
     except ImportError:
         log.warning(
             "platformdirs not installed; user plugin directory unavailable. "
             "Install it with: pip install platformdirs"
         )
         return None
+    if legacy != canonical:
+        canonical_has_state = _has_installed_plugin_state(canonical)
+        legacy_has_state = _has_installed_plugin_state(legacy)
+        if canonical_has_state and legacy_has_state:
+            raise PluginPackageStorageError(
+                f"Installed user plugins exist in both default directories ({canonical} and {legacy}). "
+                "Set PLUGINS.user_dir or OMNIBCI_PLUGIN_DIR explicitly to select one."
+            )
+        if legacy_has_state:
+            return legacy
+    return canonical
 
 
 RootProvider = Callable[[], list[PluginRoot]]

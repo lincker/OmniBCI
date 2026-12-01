@@ -36,7 +36,7 @@ from omnibci.shared.events import Event, EventType
 from omnibci.infrastructure.async_lifecycle import await_owned
 from omnibci.infrastructure.ipc.output_node_host import OutputNodeHost
 from omnibci.infrastructure.outbound import make_actuation_ack, make_actuation_fault
-from omnibci.infrastructure.actuation.engine_channel import engine_peer_config
+from omnibci.infrastructure.ipc.peer_configs import actuation_client_config
 from omnibci.infrastructure.actuation.actuator import Actuator
 from omnibci.application.commands.actuation_commands import (
     InvalidActuationCommand,
@@ -61,7 +61,7 @@ class Actuation(OutputNodeHost):
     ):
         source = self._init_host(
             settings_snapshot=settings_snapshot,
-            peer_config_factory=engine_peer_config,
+            peer_config_factory=actuation_client_config,
             stop_event=stop_event,
             startup_reporter=startup_reporter,
         )

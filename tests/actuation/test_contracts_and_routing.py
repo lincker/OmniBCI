@@ -15,8 +15,7 @@ from omnibci.application.commands.actuation_commands import (
 )
 from omnibci.application.events import TrialOutcome
 from omnibci.domain.classification import Classification
-from omnibci.infrastructure.actuation.engine_channel import engine_peer_config
-from omnibci.infrastructure.ipc.peer_configs import actuation_peer_config
+from omnibci.infrastructure.ipc.peer_configs import actuation_client_config, actuation_peer_config
 from omnibci.infrastructure.outbound import payload_to_jsonable
 from omnibci.shared.events import Event, EventType
 from tests.actuation.test_application import _app, _run
@@ -252,18 +251,18 @@ async def test_cancelled_owner_waits_and_reports_the_actual_device_outcome(fails
 
 class TestRouteMirror:
     def test_routes_are_mirror_images(self):
-        actuation_side = engine_peer_config("127.0.0.1", 8001)
+        actuation_side = actuation_client_config("127.0.0.1", 8001)
         engine_side = actuation_peer_config("127.0.0.1", 8001)
         assert actuation_side.routes.outbound == engine_side.routes.inbound
         assert actuation_side.routes.inbound == engine_side.routes.outbound
 
     def test_actuation_dials_out(self):
         from omnibci.infrastructure.ipc.peer_transport import ConnectTransport
-        cfg = engine_peer_config("10.0.0.5", 9001)
+        cfg = actuation_client_config("10.0.0.5", 9001)
         assert isinstance(cfg.transport, ConnectTransport)
 
     def test_command_inbound_feedback_outbound(self):
-        cfg = engine_peer_config("127.0.0.1", 8001)
+        cfg = actuation_client_config("127.0.0.1", 8001)
         assert cfg.routes.inbound == frozenset({EventType.ActuationCommand, EventType.SettleActuation,
                                                EventType.ResumeActuation})
         assert cfg.routes.outbound == frozenset({

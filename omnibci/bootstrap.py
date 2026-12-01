@@ -7,7 +7,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock, RLock
-from typing import Callable, Iterable
+from typing import Callable, ClassVar, Iterable
 
 from omnibci.shared.events import EventType
 from omnibci.application.configuration.definitions import ENGINE_SETTING_DEFAULTS
@@ -31,7 +31,7 @@ from omnibci.application.plugin_management.packages import package_references_fr
 from omnibci.infrastructure.async_lifecycle import await_owned
 from omnibci.infrastructure.ipc.runtime import IpcRuntime
 from omnibci.infrastructure.server_logging import ServerLogging
-from omnibci.infrastructure.storage import acquire_controller_locks
+from omnibci.infrastructure.storage import ControllerOwnershipError, acquire_controller_locks
 from omnibci.infrastructure.neuroengine.builder import NeuroEngineBuilder
 from omnibci.infrastructure.repositories.configuration_repository import TomlConfigurationRepository
 from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter, user_plugins_dir
@@ -40,7 +40,6 @@ from omnibci.infrastructure.plugin_management.execution_history import PluginExe
 from omnibci.infrastructure.plugin_management.market import configured_market_repository
 from omnibci.infrastructure.plugin_management.preparation import PluginArtifactPreparer
 from omnibci.infrastructure.stimulation.process_manager import StimulationProcessManager
-from omnibci.infrastructure.actuation.feedback import ActuationFeedbackHandler
 from omnibci.infrastructure.actuation.process_manager import ActuationProcessManager
 
 logger = logging.getLogger(__name__)
@@ -84,7 +83,6 @@ class AppContainer:
     # The composition root supplies the manager; lightweight service fixtures may omit it.
     actuation_process_manager: ActuationProcessManager | None = None
     actuation_service: ActuationAppService | None = None
-    actuation_feedback: ActuationFeedbackHandler | None = None
     # Shared correlation rendezvous for commands that must report actual worker
     # execution before REST returns success.
     command_results: CommandResultBroker | None = None
@@ -100,6 +98,9 @@ class AppContainer:
     _lifecycle_lock: RLock = field(default_factory=RLock, init=False, repr=False)
     _release_lock: Lock = field(default_factory=Lock, init=False, repr=False)
     _start_attempted: bool = field(default=False, init=False, repr=False)
+    _owns_process: bool = field(default=False, init=False, repr=False)
+    _process_lock: ClassVar[Lock] = Lock()
+    _active_owner: ClassVar["AppContainer | None"] = None
 
     def _release_controller_locks(self) -> None:
         # A late completion can run on a thread another stop() is joining.
@@ -107,9 +108,18 @@ class AppContainer:
             if self._controller_locks is not None:
                 self._controller_locks.close()
                 self._controller_locks = None
+            if self._owns_process:
+                with AppContainer._process_lock:
+                    if AppContainer._active_owner is self:
+                        AppContainer._active_owner = None
+                self._owns_process = False
 
     def _release_after_engine_exit(self) -> bool:
-        return self.engine_service.after_thread_exit(self._release_controller_locks)
+        after_exit = getattr(self.engine_service, "after_thread_exit", None)
+        if callable(after_exit):
+            return after_exit(self._release_controller_locks)
+        self._release_controller_locks()
+        return False
 
     def start(
         self,
@@ -121,8 +131,21 @@ class AppContainer:
         with self._lifecycle_lock:
             if self._start_attempted:
                 raise RuntimeError("This container has already been started")
-            if self.controller_roots:
-                self._controller_locks = acquire_controller_locks(self.controller_roots)
+            enforce_single_owner = bool(self.controller_roots or isinstance(self.ipc_runtime, IpcRuntime))
+            if enforce_single_owner:
+                with AppContainer._process_lock:
+                    if AppContainer._active_owner is not None:
+                        raise ControllerOwnershipError(
+                            "Another OmniBCI server container is already active in this OS process"
+                        )
+                    AppContainer._active_owner = self
+                    self._owns_process = True
+            try:
+                if self.controller_roots:
+                    self._controller_locks = acquire_controller_locks(self.controller_roots)
+            except BaseException:
+                self._release_controller_locks()
+                raise
             self._start_attempted = True
             if self.ipc_runtime is not None:
                 try:
@@ -160,15 +183,16 @@ class AppContainer:
     def _stop(self) -> list[str]:
         with self._lifecycle_lock:
             errors = []
+            has_ownership = self._controller_locks is not None or self._owns_process
             if self.ipc_runtime is not None and self.ipc_runtime.has_owned_resources:
                 try:
                     self.ipc_runtime.stop()
                 except Exception as exc:
                     errors.append(f"IPC runtime: {exc}")
-                if self.ipc_runtime.has_owned_resources and self._controller_locks is not None:
+                if self.ipc_runtime.has_owned_resources and has_ownership:
                     self.ipc_runtime.on_shutdown_complete(self._release_after_engine_exit)
                     return errors or ["IPC runtime still owns resources"]
-            if self._controller_locks is not None and self._release_after_engine_exit():
+            if has_ownership and self._release_after_engine_exit():
                 errors.append("Controller locks retained until the NeuroEngine thread exits")
             return errors
 
@@ -234,12 +258,9 @@ def assemble(
         add_state_listener(output_results.notify_state_changed)
     ipc_runtime.subscribe(EventType.PeerDeliveryFault, stimulation.on_peer_delivery_fault)
     ipc_runtime.subscribe(EventType.PeerDeliveryFault, actuation.on_peer_delivery_fault)
+    ipc_runtime.subscribe(EventType.ActuationAck, actuation.on_actuation_ack)
     ipc_runtime.subscribe(EventType.ActuationFault, actuation.on_actuation_fault)
     ipc_runtime.subscribe(EventType.ActuationState, actuation.on_actuation_state)
-    feedback = ActuationFeedbackHandler()
-    for event_type in (EventType.ActuationAck, EventType.ActuationState, EventType.ActuationFault):
-        ipc_runtime.subscribe(event_type, feedback.on_feedback)
-    ipc_runtime.subscribe(EventType.StimulationAck, engine_service.on_stimulation_ack)
     bind_peers = getattr(engine_service, "bind_output_peers", None)
     if callable(bind_peers):
         bind_peers(stimulation=stimulation, actuation=actuation)
@@ -252,7 +273,6 @@ def assemble(
         results_service=ResultsService(lambda: engine_service.generation),
         actuation_process_manager=actuation_process_manager,
         actuation_service=actuation,
-        actuation_feedback=feedback,
         command_results=command_results,
     )
 
