@@ -85,8 +85,9 @@ point inward:
 
 The Application layer does not depend on Infrastructure. Infrastructure implements
 ports defined by Domain and Application, while concrete bindings are centralized in
-`omnibci/bootstrap.py`. Fifteen `import-linter` contracts in `pyproject.toml`
-continuously enforce these boundaries.
+`omnibci/bootstrap.py`. Seventeen `import-linter` contracts in `pyproject.toml`
+(paired with an AST SDK-import check across all built-in plugin files in
+`tests/infrastructure/test_plugin_sdk.py`) continuously enforce these boundaries.
 
 ### Plugins
 
@@ -107,7 +108,13 @@ and normal module hosts.
 
 Configure the user plugin directory with the `OMNIBCI_PLUGIN_DIR` environment
 variable or `PLUGINS.user_dir` in the user configuration directory's
-`settings.toml`. Restart the server after changing this deployment setting.
+`settings.toml`. When unset, the directory defaults to
+`~/Library/Application Support/OmniBCI/plugins` on macOS,
+`~/.local/share/OmniBCI/plugins` on Linux, and `%LOCALAPPDATA%\OmniBCI\plugins`
+on Windows (automatically preserving legacy `%LOCALAPPDATA%\OmniBCI\OmniBCI\plugins`
+installations on upgrade when only the legacy directory has installed plugin state,
+and failing explicitly if both contain installed plugins). Restart the server after
+changing this deployment setting.
 
 ## Getting Started
 
@@ -161,7 +168,9 @@ After starting the server and console below, open the **Session** workspace and
 click any node on the pipeline board (**Acquisition**, **Signal Processing**,
 **Stimulation**, or **Actuation**) to open its slide-over configuration drawer.
 Scan45, Curry8, and File Reader can each have multiple saved Profiles. For File
-Reader, set `data_file_path` to an EEG file available on the server machine.
+Reader, set `data_file_path` to an EEG file available on the server machine (use
+an absolute path for external recordings; relative paths resolve against the active
+configuration directory rather than the process working directory).
 Saving a reusable Profile is optional; module Connect/Start actions apply the
 current values directly.
 
@@ -199,11 +208,16 @@ without starting `NeuroEngine` or binding output ports.
 
 ### 5. Start the Web Console
 
-Open another terminal:
+Open another terminal at the **repository root** (where the root `package.json`
+lives — not inside `web/` or any legacy `frontend/` directory):
 
 ```bash
 npm --workspace web run dev
 ```
+
+(`npm run dev` from the repository root is a shorthand for the same command; to
+launch the Electron desktop shell instead, run `npm --workspace desktop run dev`
+after building, or see [docs/desktop.md](docs/desktop.md).)
 
 Open <http://localhost:5173> and operate the **Session** workspace:
 
@@ -222,10 +236,10 @@ and waveform preview work with Processing stopped. Stopping the Engine stops
 Acquisition and Processing while leaving independent Stimulation and Actuation
 sessions running.
 
-**Session** and **Results** show the latest 200 decoded trials (plus full-run
-paginated closed-epoch summaries) in memory for the current Engine generation.
-Restarting the Engine clears that in-memory view. Persistent raw EEG recording and
-historical result export are not part of the minimal runtime.
+**Session** and **Results** show the latest 200 decoded trials (plus up to the
+latest 2,000 paginated closed-epoch summaries) in memory for the current Engine
+generation. Restarting the Engine clears that in-memory view. Persistent raw EEG
+recording and historical result export are not part of the minimal runtime.
 
 Open **Settings → Logs** (`#logs`) to view recent application logs from the
 connected server. The page refreshes every five seconds while visible, offers a
@@ -236,7 +250,14 @@ Vite proxies `/api` and WebSocket traffic to `http://127.0.0.1:8000` by default.
 To use a server on another machine:
 
 ```bash
+# macOS / Linux
 VITE_SERVER=http://192.168.1.10:8000 npm --workspace web run dev
+```
+
+```powershell
+# Windows (PowerShell)
+$env:VITE_SERVER = "http://192.168.1.10:8000"
+npm --workspace web run dev
 ```
 
 The desktop app can connect to this same Server: choose **Connect to existing
