@@ -88,7 +88,7 @@ if (!specPath || !outPath) {
 
 const content = generate(specPath);
 if (check) {
-  const existing = readFileSync(outPath, "utf8");
+  const existing = readFileSync(outPath, "utf8").replace(/\r\n/g, "\n");
   if (existing !== content) {
     console.error(`${outPath} is out of date with ${specPath}; run \`npm --workspace web run codegen\`.`);
     process.exit(1);
