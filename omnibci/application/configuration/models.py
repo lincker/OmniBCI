@@ -16,7 +16,7 @@ from omnibci.application.configuration.definitions import (
 )
 from omnibci.application.configuration.errors import PluginProfileValidationError
 from omnibci.domain.channel_mapping import ProcessingInput
-from omnibci.domain.target_mapping import TargetMapping
+from omnibci.domain.target_mapping import TargetBinding, TargetMapping
 
 
 MODULE_KINDS = {
@@ -242,6 +242,22 @@ class ProfileBinding:
         return cls(**{**_parse_profile_fields(data), "profile_id": data.get("profile_id")})
 
 
+def _activation_revision(module: str, settings: dict, values: list[dict]) -> str:
+    semantic = [{key: value for key, value in item.items() if key not in {"profile_id", "profile_revision"}}
+                for item in values]
+    content = _canonical({"module": module, "settings": settings, "bindings": semantic})
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _legacy_unsorted_values(parsed: tuple[ProfileBinding, ...], raw_bindings: list) -> list[dict]:
+    values = [item.to_dict() for item in parsed]
+    for item, raw in zip(values, raw_bindings, strict=True):
+        if "target_mapping" in item and isinstance(raw, Mapping) and isinstance(raw.get("target_mapping"), Mapping):
+            raw_entries = raw["target_mapping"].get("bindings", ())
+            item["target_mapping"]["bindings"] = [TargetBinding.from_dict(entry).to_dict() for entry in raw_entries]
+    return values
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class ModuleActivation:
     """Immutable module content; getters return independent collection copies."""
@@ -263,13 +279,10 @@ class ModuleActivation:
         settings = _object_data(settings, "settings")
         validate_module_settings(module, settings)
         values = [item.to_dict() for item in bindings]
-        semantic = [{key: value for key, value in item.items() if key not in {"profile_id", "profile_revision"}}
-                    for item in values]
         object.__setattr__(self, "module", module)
         object.__setattr__(self, "_settings_json", _canonical(settings))
         object.__setattr__(self, "_bindings_json", _canonical(values))
-        content = _canonical({"module": module, "settings": settings, "bindings": semantic})
-        object.__setattr__(self, "revision", hashlib.sha256(content.encode("utf-8")).hexdigest())
+        object.__setattr__(self, "revision", _activation_revision(module, settings, values))
 
     @property
     def settings(self) -> dict:
@@ -288,9 +301,16 @@ class ModuleActivation:
         _fields(data, {"module", "revision", "settings", "bindings"})
         if not isinstance(data["bindings"], list):
             raise PluginProfileValidationError("bindings must be a list")
-        result = cls(data["module"], data["settings"], tuple(ProfileBinding.from_dict(item) for item in data["bindings"]))
+        parsed = tuple(ProfileBinding.from_dict(item) for item in data["bindings"])
+        result = cls(data["module"], data["settings"], parsed)
         if data["revision"] != result.revision:
-            raise PluginProfileValidationError("Activation revision does not match its content")
+            # Verify previously persisted snapshots whose target_mapping bindings were unsorted.
+            legacy_values = _legacy_unsorted_values(parsed, data["bindings"])
+            legacy_revision = _activation_revision(result.module, result.settings, legacy_values)
+            if data["revision"] != legacy_revision:
+                raise PluginProfileValidationError("Activation revision does not match its content")
+            object.__setattr__(result, "_bindings_json", _canonical(legacy_values))
+            object.__setattr__(result, "revision", legacy_revision)
         return result
 
 

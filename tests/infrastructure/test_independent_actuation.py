@@ -52,7 +52,8 @@ async def test_actuation_owns_its_session_across_engine_and_operator_stops(manag
         definition = profiles.catalog.get("effector", builtin_selection("effector", "logger"))
         config = {"expected_revision": None, "bindings": [{"slot": "actuation.effector",
                   "selection": definition.selection.to_dict(), "parameters": {},
-                  "configuration_version": definition.configuration_version}],
+                  "configuration_version": definition.configuration_version,
+                  "target_mapping": {"schema_version": 1, "bindings": [{"target_id": 1, "action_id": "move_up"}]}}],
                   "settings": {**profiles.default_module_settings("actuation"), "ACTUATION.auto_spawn": managed,
                                "ACTUATION.server_port": controller_port}}
         acks = []
@@ -99,6 +100,7 @@ async def test_actuation_owns_its_session_across_engine_and_operator_stops(manag
             old_generation = engine.generation
             publish(old_generation, 1)
             await until(lambda: len(acks) == 1)
+            assert acks[0]["status"] == "ok"
             assert acks[0]["origin"]["generation"] == old_generation
             assert acks[0]["execution"]["generation"] == session
             assert acks[0]["execution"]["operation_id"] == snapshot["CONFIG.operation_id"]
@@ -112,6 +114,7 @@ async def test_actuation_owns_its_session_across_engine_and_operator_stops(manag
             publish(engine.generation, 3)
             await until(lambda: len(acks) >= 2)
             assert [ack["origin"]["trial_number"] for ack in acks] == [1, 3]
+            assert [ack["status"] for ack in acks] == ["ok", "ok"]
 
             await post("actuation/stop")
             stopped = await status()
@@ -133,6 +136,7 @@ async def test_actuation_owns_its_session_across_engine_and_operator_stops(manag
                 publish(engine.generation, 5)
                 await until(lambda: len(acks) >= 3)
                 assert [ack["origin"]["trial_number"] for ack in acks] == [1, 3, 5]
+                assert [ack["status"] for ack in acks] == ["ok", "ok", "ok"]
             await post("actuation/stop")
             if not managed:
                 await disconnect_node()

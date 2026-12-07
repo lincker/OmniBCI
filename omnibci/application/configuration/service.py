@@ -184,7 +184,7 @@ class ConfigurationService:
             if previous.kind == "decoder" and processing_input is None:
                 channel_input = ProcessingInput()
             mapping = previous.target_mapping if target_mapping is _UNSET else target_mapping
-            if previous.kind == "effector" and target_mapping is None:
+            if previous.kind == "effector" and mapping is None:
                 mapping = TargetMapping()
             saved = self.repository.save_profile(
                 replace(previous, name=name, parameters=values, processing_input=channel_input,
@@ -214,10 +214,15 @@ class ConfigurationService:
             raise PluginSchemaError("Target contribution requires an available configuration schema")
         values = validate_parameters(definition.schema, source.parameters if parameters is None else parameters)
         # Reuse profile validation for names and portable JSON values without saving anything.
+        source_mapping = (
+            TargetMapping()
+            if source.kind == "effector" and source.target_mapping is None
+            else source.target_mapping
+        )
         draft = PluginProfile(source.profile_id, source.name if name is None else name, source.kind, selection,
                               values, definition.configuration_version,
                               processing_input=source.processing_input,
-                              target_mapping=_checked_target_mapping(definition, source.target_mapping))
+                              target_mapping=_checked_target_mapping(definition, source_mapping))
         return ProfileVersionProposal(source.profile_id, source.revision, draft.name, draft.kind,
                                       selection, draft.parameters, draft.configuration_version, package.enabled,
                                       draft.processing_input, draft.target_mapping)
@@ -318,6 +323,8 @@ class ConfigurationService:
             retained = previous.get(item["slot"])
             if (refresh_slots is not None and item["slot"] not in refresh_slots
                     and retained is not None and retained.profile_id == item["profile_id"]):
+                if retained.kind == "effector" and retained.target_mapping is None:
+                    retained = replace(retained, target_mapping=TargetMapping())
                 selected.append(retained)
                 continue
             profile = self.repository.get_profile(item["profile_id"])

@@ -186,3 +186,72 @@ test("TargetMappingEditor loads decoder targets and updates bindings on selectio
     pluginConfigApi.catalog = originalCatalog;
   }
 });
+
+test("targetMappingErrors accepts 0 and MAX_SAFE_INTEGER and rejects 2**53", () => {
+  assert.deepEqual(
+    targetMappingErrors(
+      { schema_version: 1, bindings: [{ target_id: 0, action_id: "move_up" }, { target_id: Number.MAX_SAFE_INTEGER, action_id: "confirm" }] },
+      actions,
+      english.t,
+    ),
+    [],
+  );
+  assert.equal(
+    targetMappingErrors(
+      { schema_version: 1, bindings: [{ target_id: Number.MAX_SAFE_INTEGER + 1, action_id: "move_up" }] },
+      actions,
+      english.t,
+    ).length,
+    1,
+  );
+});
+
+test("TargetMappingEditor resets manual action across effector switches and empty action lists", async () => {
+  let latest = emptyTargetMapping();
+  const view = renderEditor({
+    value: latest,
+    busy: false,
+    actions,
+    decoderSelection: null,
+    onChange: (next) => { latest = next; view.update({ value: next }); },
+  });
+  await view.settle();
+
+  const manualSelect = () => findAll(view.tree, (node) => node.type === "select" && node.props["aria-label"] === "Action")[0];
+  const targetInput = () => findAll(view.tree, (node) => node.type === "input" && node.props.type === "number")[0];
+  const addButton = () => findAll(view.tree, (node) => node.type === "button" && node.props.children === "Add")[0];
+
+  manualSelect().props.onChange({ target: { value: "confirm" } });
+  await view.settle();
+  assert.equal(manualSelect().props.value, "confirm");
+
+  // Switch to another effector package declaring only "run".
+  view.update({ actions: [{ action_id: "run", label: "Run" }] });
+  await view.settle();
+  assert.equal(manualSelect().props.value, "run");
+
+  targetInput().props.onChange({ target: { value: "7" } });
+  await view.settle();
+  assert.equal(addButton().props.disabled, false);
+  addButton().props.onClick();
+  await view.settle();
+  assert.deepEqual(latest, { schema_version: 1, bindings: [{ target_id: 7, action_id: "run" }] });
+
+  // Switch to a newer version of the same package with different actions.
+  view.update({ actions: [{ action_id: "halt", label: "Halt" }] });
+  await view.settle();
+  assert.equal(manualSelect().props.value, "halt");
+  targetInput().props.onChange({ target: { value: "8" } });
+  await view.settle();
+  addButton().props.onClick();
+  await view.settle();
+  assert.deepEqual(latest, {
+    schema_version: 1,
+    bindings: [{ target_id: 7, action_id: "run" }, { target_id: 8, action_id: "halt" }],
+  });
+
+  // Switch to an empty action list: Add control is removed/blocked.
+  view.update({ actions: [] });
+  await view.settle();
+  assert.equal(addButton(), undefined);
+});

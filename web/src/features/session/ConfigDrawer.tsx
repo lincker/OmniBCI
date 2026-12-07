@@ -225,6 +225,7 @@ export function ConfigDrawer({
         {slot.kind === "effector" && definition && (
           <section className="drawer-section">
             <TargetMappingEditor
+              key={selectionKey(definition.selection)}
               value={editor.targetMapping ?? emptyTargetMapping()}
               busy={busy}
               actions={definition.actions ?? []}

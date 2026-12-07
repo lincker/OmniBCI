@@ -1,6 +1,8 @@
 """Domain invariants for decoder targets, effector actions, and target mappings."""
 import pytest
 
+from omnibci.domain.classification import Classification, MAX_SAFE_TARGET_ID
+from omnibci.domain.ports.algorithm import Prediction
 from omnibci.domain.target_mapping import (
     DecoderTarget,
     EffectorAction,
@@ -82,3 +84,34 @@ def test_target_mapping_validates_schema_version_and_declared_actions():
             TargetBinding(1, "jump"),
             TargetBinding(2, "fly"),
         )).validate_actions(actions)
+
+
+def test_target_id_enforces_safe_integer_bounds():
+    for valid in (0, MAX_SAFE_TARGET_ID):
+        assert DecoderTarget.from_dict({"target_id": valid, "label": "Ok"}).target_id == valid
+        assert TargetBinding.from_dict({"target_id": valid, "action_id": "go"}).target_id == valid
+        assert Prediction(valid).target_id == valid
+        assert Classification(target_id=valid, event_id=1).target_id == valid
+
+    for overflow in (MAX_SAFE_TARGET_ID + 1, MAX_SAFE_TARGET_ID + 2):
+        with pytest.raises(ValueError):
+            DecoderTarget(overflow, "Too big")
+        with pytest.raises(ValueError):
+            TargetBinding(overflow, "go")
+        with pytest.raises(ValueError):
+            Prediction(overflow)
+        with pytest.raises(ValueError):
+            Classification(target_id=overflow, event_id=1)
+
+
+def test_target_mapping_normalizes_binding_order_by_target_id():
+    ordered = TargetMapping(bindings=(TargetBinding(1, "move_up"), TargetBinding(2, "stop")))
+    reversed_order = TargetMapping(bindings=(TargetBinding(2, "stop"), TargetBinding(1, "move_up")))
+    assert ordered == reversed_order
+    assert ordered.to_dict() == reversed_order.to_dict() == {
+        "schema_version": 1,
+        "bindings": [
+            {"target_id": 1, "action_id": "move_up"},
+            {"target_id": 2, "action_id": "stop"},
+        ],
+    }

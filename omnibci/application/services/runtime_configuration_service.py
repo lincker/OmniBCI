@@ -3,7 +3,7 @@ from collections import OrderedDict
 import asyncio
 from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from threading import RLock
 from time import monotonic
 from uuid import UUID, uuid4
@@ -15,6 +15,7 @@ from omnibci.application.plugin_management.schema import PluginSchemaError
 from omnibci.application.processing_source import processing_input
 from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
 from omnibci.application.services.command_result_service import CommandDeliveryError, CommandTimeoutError
+from omnibci.domain.target_mapping import TargetMapping
 
 
 def read_configuration(repository, sections):
@@ -202,7 +203,17 @@ class RuntimeConfigurationService:
         if entry is None:
             raise KeyError(entry_id)
         current = self.profiles.get_module(module)
-        return self._plan(module, entry.activation, current.revision if current else None,
+        candidate = ModuleActivation(
+            entry.activation.module,
+            entry.activation.settings,
+            tuple(
+                replace(binding, target_mapping=TargetMapping())
+                if binding.kind == "effector" and binding.target_mapping is None
+                else binding
+                for binding in entry.activation.bindings
+            ),
+        )
+        return self._plan(module, candidate, current.revision if current else None,
                           restored_from=entry_id)
 
     def _plan(self, module, candidate, expected_revision, *, restored_from=None):

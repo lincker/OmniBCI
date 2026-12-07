@@ -386,3 +386,296 @@ def test_version_proposal_preserves_valid_target_mapping_and_rejects_removed_act
     with pytest.raises(PluginSchemaError, match="release"):
         profiles.propose_profile(v1.profile_id, "3.0.0")
 
+
+def test_legacy_effector_missing_target_mapping_defaults_on_retain_revert_and_update(tmp_path):
+    from uuid import uuid4
+    from omnibci.application.configuration.models import ModuleActivation, PluginProfile
+    from omnibci.application.services.runtime_configuration_service import RuntimeConfigurationService
+
+    repo = TomlConfigurationRepository(tmp_path / "config")
+    service = ConfigurationService(repo, CatalogConfigurationAdapter())
+    effector = service.catalog.get("effector", builtin_selection("effector", "logger"))
+    settings = service.default_module_settings("actuation")
+
+    # Persist a legacy effector profile and activation snapshot without target_mapping.
+    legacy_profile = repo.save_profile(
+        PluginProfile(str(uuid4()), "Legacy logger", "effector", effector.selection, {}, target_mapping=None),
+        expected_revision=None,
+    )
+    legacy_binding = ProfileBinding(
+        "actuation.effector", "effector", legacy_profile.profile_id, effector.selection, {},
+        configuration_version=legacy_profile.configuration_version,
+        profile_revision=legacy_profile.revision,
+        target_mapping=None,
+    )
+    legacy_activation = ModuleActivation("actuation", settings, (legacy_binding,))
+    saved_legacy = repo.save_module(legacy_activation, expected_revision=None)
+    recorded = repo.record_module_history(saved_legacy, str(uuid4()))
+    history = repo.list_module_history("actuation")
+    assert len(history) == 1 and history[0].entry_id == recorded.entry_id
+    assert history[0].revision == saved_legacy.revision
+
+    # Original stored entry remains verifiable as-is.
+    reloaded = repo.get_module("actuation")
+    assert reloaded.revision == saved_legacy.revision
+    assert reloaded.bindings[0].target_mapping is None
+
+    # 1) Fresh profile selection supplies empty TargetMapping().
+    fresh = service.propose(
+        "actuation",
+        [{"slot": "actuation.effector", "profile_id": legacy_profile.profile_id}],
+        settings=settings,
+        refresh_slots=["actuation.effector"],
+    )
+    service.validate_module(fresh, active_kinds={"effector"})
+    assert fresh.bindings[0].target_mapping == TargetMapping()
+
+    # 2) Settings-only retained binding (refresh_slots=[]) preserves pinned profile_revision and fills TargetMapping().
+    retained = service.propose(
+        "actuation",
+        [{"slot": "actuation.effector", "profile_id": legacy_profile.profile_id}],
+        settings={**settings, "ACTUATION.watchdog_timeout_s": 5.0},
+        refresh_slots=[],
+    )
+    service.validate_module(retained, active_kinds={"effector"})
+    assert retained.bindings[0].profile_revision == legacy_profile.revision
+    assert retained.bindings[0].target_mapping == TargetMapping()
+
+    # 3) Reverting to the legacy history entry produces a valid candidate while preserving history digest.
+    engine = Mock()
+    engine.is_module_running.return_value = False
+    actuation = Mock()
+    actuation.owner_identity.return_value = ("stopped", None, None)
+    runtime = RuntimeConfigurationService(service, engine, actuation=actuation)
+    plan = runtime.revert_plan("actuation", history[0].entry_id)
+    assert plan.errors == ()
+    assert service.module_history_entry("actuation", history[0].entry_id).revision == saved_legacy.revision
+
+    # 4) Updating a legacy profile with target_mapping omitted assigns empty TargetMapping();
+    #    updating an already-mapped profile with target_mapping omitted preserves its bindings.
+    migrated = service.update(
+        legacy_profile.profile_id, name="Legacy renamed", parameters={}, expected_revision=legacy_profile.revision,
+    )
+    assert migrated.target_mapping == TargetMapping()
+    mapped_bindings = TargetMapping(bindings=(TargetBinding(1, "move_up"),))
+    mapped = service.update(
+        migrated.profile_id, name="Mapped", parameters={}, expected_revision=migrated.revision,
+        target_mapping=mapped_bindings,
+    )
+    preserved = service.update(
+        mapped.profile_id, name="Mapped renamed", parameters={}, expected_revision=mapped.revision,
+    )
+    assert preserved.target_mapping == mapped_bindings
+
+
+def test_reordered_target_mapping_is_no_change_and_legacy_unsorted_snapshot_verifies(tmp_path):
+    from omnibci.application.configuration.errors import PluginProfileValidationError
+    from omnibci.application.configuration.models import ModuleActivation, _activation_revision
+    from omnibci.application.node_configuration import project_node_configuration
+    from omnibci.application.services.runtime_configuration_service import RuntimeConfigurationService
+
+    repo = TomlConfigurationRepository(tmp_path / "config")
+    service = ConfigurationService(repo, CatalogConfigurationAdapter())
+    effector = service.catalog.get("effector", builtin_selection("effector", "logger"))
+    settings = service.default_module_settings("actuation")
+
+    forward = service.propose(
+        "actuation",
+        [{
+            "slot": "actuation.effector",
+            "selection": effector.selection.to_dict(),
+            "parameters": {},
+            "target_mapping": {"schema_version": 1, "bindings": [
+                {"target_id": 1, "action_id": "move_up"},
+                {"target_id": 2, "action_id": "move_down"},
+            ]},
+        }],
+        settings=settings,
+    )
+    reversed_order = service.propose(
+        "actuation",
+        [{
+            "slot": "actuation.effector",
+            "selection": effector.selection.to_dict(),
+            "parameters": {},
+            "target_mapping": {"schema_version": 1, "bindings": [
+                {"target_id": 2, "action_id": "move_down"},
+                {"target_id": 1, "action_id": "move_up"},
+            ]},
+        }],
+        settings=settings,
+    )
+    assert forward.revision == reversed_order.revision
+    repo.save_module(forward, expected_revision=None)
+
+    base = {
+        "CONFIG.generation": "gen-1",
+        "CONFIG.operation_id": "op-1",
+        "CONFIG.module_revisions": {"actuation": forward.revision},
+        "CONFIG.engine_revision": None,
+    }
+    proj_a = project_node_configuration({**service.materialize(service.selected_configuration(("actuation",))), **base}, "actuation")
+    assert proj_a.to_dict()["bindings"][0]["target_mapping"]["bindings"] == [
+        {"target_id": 1, "action_id": "move_up"},
+        {"target_id": 2, "action_id": "move_down"},
+    ]
+
+    # Connected active external node gets strategy == "no_change" for reversed equivalent bindings.
+    engine = Mock()
+    engine.is_module_running.return_value = False
+    actuation = Mock()
+    actuation.owner_identity.return_value = ("active", "sess-1", forward.revision)
+    runtime = RuntimeConfigurationService(service, engine, actuation=actuation)
+    plan = runtime.plan(
+        "actuation",
+        [{
+            "slot": "actuation.effector",
+            "selection": effector.selection.to_dict(),
+            "parameters": {},
+            "target_mapping": {"schema_version": 1, "bindings": [
+                {"target_id": 2, "action_id": "move_down"},
+                {"target_id": 1, "action_id": "move_up"},
+            ]},
+        }],
+        settings=settings,
+        expected_revision=forward.revision,
+    )
+    assert plan.strategy == "no_change" and plan.changed_slots == () and plan.errors == ()
+
+    # Changing one action still marks actuation.effector as changed.
+    changed_plan = runtime.plan(
+        "actuation",
+        [{
+            "slot": "actuation.effector",
+            "selection": effector.selection.to_dict(),
+            "parameters": {},
+            "target_mapping": {"schema_version": 1, "bindings": [
+                {"target_id": 2, "action_id": "confirm"},
+                {"target_id": 1, "action_id": "move_up"},
+            ]},
+        }],
+        settings=settings,
+        expected_revision=forward.revision,
+    )
+    assert changed_plan.strategy == "module" and changed_plan.changed_slots == ("actuation.effector",)
+
+    # Legacy unsorted persisted snapshot still passes its original revision digest; tampering fails.
+    unsorted_doc = forward.to_dict()
+    unsorted_doc["bindings"][0]["target_mapping"]["bindings"] = [
+        {"target_id": 2, "action_id": "move_down"},
+        {"target_id": 1, "action_id": "move_up"},
+    ]
+    legacy_rev = _activation_revision("actuation", unsorted_doc["settings"], unsorted_doc["bindings"])
+    assert legacy_rev != forward.revision
+    unsorted_doc["revision"] = legacy_rev
+    loaded = ModuleActivation.from_dict(unsorted_doc)
+    assert loaded.revision == legacy_rev
+    assert [b.target_id for b in loaded.bindings[0].target_mapping.bindings] == [1, 2]
+
+    tampered = {**unsorted_doc, "bindings": [{
+        **unsorted_doc["bindings"][0],
+        "target_mapping": {"schema_version": 1, "bindings": [
+            {"target_id": 2, "action_id": "confirm"},
+            {"target_id": 1, "action_id": "move_up"},
+        ]},
+    }]}
+    with pytest.raises(PluginProfileValidationError, match="revision"):
+        ModuleActivation.from_dict(tampered)
+
+
+def test_rest_enforces_safe_target_id_and_strict_schema_version(tmp_path, monkeypatch):
+    from omnibci.domain.classification import MAX_SAFE_TARGET_ID
+
+    monkeypatch.setenv("OMNIBCI_CONFIG_DIR", str(tmp_path / "config"))
+    with TestClient(create_app()) as client:
+        effectors = client.get("/api/v1/config/plugin-catalog/effector").json()["data"]
+        logger_sel = next(e for e in effectors if e["selection"]["package_id"] == "omnibci.logger")["selection"]
+
+        # Valid boundary IDs (0 and 2**53 - 1) and omitted schema_version succeed.
+        ok = client.post("/api/v1/config/plugin-profiles", json={
+            "kind": "effector",
+            "selection": logger_sel,
+            "name": "Boundaries",
+            "parameters": {},
+            "target_mapping": {"bindings": [
+                {"target_id": MAX_SAFE_TARGET_ID, "action_id": "confirm"},
+                {"target_id": 0, "action_id": "move_up"},
+            ]},
+        })
+        assert ok.status_code == 201, ok.text
+        profile = ok.json()["data"]
+        assert profile["target_mapping"] == {
+            "schema_version": 1,
+            "bindings": [
+                {"target_id": 0, "action_id": "move_up"},
+                {"target_id": MAX_SAFE_TARGET_ID, "action_id": "confirm"},
+            ],
+        }
+
+        bad_mappings = [
+            {"schema_version": True, "bindings": []},
+            {"schema_version": 1.0, "bindings": []},
+            {"schema_version": "1", "bindings": []},
+            {"schema_version": 2, "bindings": []},
+            {"schema_version": 1, "bindings": [{"target_id": -1, "action_id": "move_up"}]},
+            {"schema_version": 1, "bindings": [{"target_id": True, "action_id": "move_up"}]},
+            {"schema_version": 1, "bindings": [{"target_id": 1.5, "action_id": "move_up"}]},
+            {"schema_version": 1, "bindings": [{"target_id": MAX_SAFE_TARGET_ID + 1, "action_id": "move_up"}]},
+            {"schema_version": 1, "bindings": [{"target_id": MAX_SAFE_TARGET_ID + 2, "action_id": "move_up"}]},
+        ]
+        for bad in bad_mappings:
+            assert client.post("/api/v1/config/plugin-profiles", json={
+                "kind": "effector", "selection": logger_sel, "name": "Bad",
+                "parameters": {}, "target_mapping": bad,
+            }).status_code == 422, bad
+            assert client.put(f"/api/v1/config/plugin-profiles/{profile['profile_id']}", json={
+                "name": "Bad", "parameters": {}, "expected_revision": profile["revision"],
+                "target_mapping": bad,
+            }).status_code == 422, bad
+            assert client.post("/api/v1/config/apply-plan", json={
+                "module": "actuation",
+                "expected_revision": None,
+                "settings": {},
+                "bindings": [{
+                    "slot": "actuation.effector", "selection": logger_sel,
+                    "parameters": {}, "target_mapping": bad,
+                }],
+            }).status_code == 422, bad
+
+        # Rejected updates leave the saved profile revision intact.
+        profiles = client.get("/api/v1/config/plugin-profiles").json()["data"]
+        after = next(item for item in profiles if item["profile_id"] == profile["profile_id"])
+        assert after["revision"] == profile["revision"]
+
+
+def test_empty_target_mapping_returns_unmapped_with_zero_driver_calls_and_preserves_settlement():
+    spy = Mock(spec=Effector)
+    spy.setup.return_value = None
+    spy.execute.return_value = None
+    spy.quiesce.return_value = None
+    spy.teardown.return_value = None
+
+    class SpyLoader:
+        @staticmethod
+        def instantiate(*args, **kwargs):
+            return spy
+
+    descriptor = PluginCatalog().resolve_selection("effector", builtin_selection("effector", "logger"))
+    binding = ProfileBinding("actuation.effector", "effector", None, descriptor.selection, {}, target_mapping=TargetMapping())
+    actuator = Actuator(
+        plugin_loader=SpyLoader,
+        settings_snapshot=prepared_snapshot({"PLUGINS.bindings": [binding.to_dict()]}),
+    )
+    app = _app()
+    app.actuator = actuator
+    actuator.setup()
+    for initial_settled in (True, False):
+        app._outputs_settled = initial_settled
+        app._enqueue_command(Event(EventType.ActuationCommand, actuation_payload({"target_id": 1}, command_id=f"c-{initial_settled}")))
+        asyncio.run(app.execute_command())
+        assert app._outputs_settled is initial_settled
+    assert spy.execute.call_count == 0
+    acks = _typed(app.event_bus, EventType.ActuationAck)
+    assert [ack.data["status"] for ack in acks] == ["unmapped", "unmapped"]
+    actuator.teardown()
+

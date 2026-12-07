@@ -1,8 +1,10 @@
 """HTTP contracts for exact plugin profiles and accepted activation snapshots."""
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
+from pydantic_core import PydanticCustomError
 
+from omnibci.domain.classification import MAX_SAFE_TARGET_ID
 from omnibci.presentation.schemas.plugin_selection import PluginSelectionResponse
 from omnibci.presentation.schemas.signal_setup import ProcessingInputModel
 
@@ -20,7 +22,7 @@ class DecoderChannelRequirementsResponse(BaseModel):
 
 
 class DecoderTargetResponse(BaseModel):
-    target_id: int = Field(ge=0)
+    target_id: int = Field(ge=0, le=MAX_SAFE_TARGET_ID)
     label: str
 
 
@@ -32,7 +34,7 @@ class EffectorActionResponse(BaseModel):
 
 class TargetBindingModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    target_id: int = Field(ge=0)
+    target_id: int = Field(ge=0, le=MAX_SAFE_TARGET_ID)
     action_id: str = Field(min_length=1)
 
 
@@ -41,6 +43,13 @@ class TargetMappingModel(BaseModel):
     schema_version: Literal[1] = 1
     bindings: list[TargetBindingModel] = Field(default_factory=list,
         description="Each decoded target_id binds to at most one declared effector action_id.")
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def integer_version(cls, value):
+        if type(value) is not int:
+            raise PydanticCustomError("schema_version_type", "schema_version must be the integer 1")
+        return value
 
 
 class PluginConfigurationResponse(BaseModel):

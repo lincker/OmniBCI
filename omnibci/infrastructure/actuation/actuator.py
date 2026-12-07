@@ -11,6 +11,7 @@ import logging
 from copy import deepcopy
 from typing import Mapping, Optional
 
+from omnibci.domain.classification import MAX_SAFE_TARGET_ID
 from omnibci.domain.ports.effector import Effector
 from omnibci.domain.target_mapping import TargetMapping
 from omnibci.application.plugin_management.schema import validate_parameters
@@ -89,8 +90,8 @@ class Actuator:
         if self._target_mapping is None:
             raise RuntimeError("Actuator.device_command called before setup()")
         target_id = parameters.get("target_id")
-        if type(target_id) is not int or target_id < 0:
-            raise ValueError("target_id must be a non-negative integer")
+        if type(target_id) is not int or not 0 <= target_id <= MAX_SAFE_TARGET_ID:
+            raise ValueError(f"target_id must be an integer between 0 and {MAX_SAFE_TARGET_ID}")
         action = self._target_mapping.action_for(target_id)
         if action is None:
             return None

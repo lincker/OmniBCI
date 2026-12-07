@@ -29,13 +29,19 @@ def test_results_reject_negative_targets(result_factory, target):
         result_factory(target_id=target)
 
 
-@pytest.mark.parametrize("target", [0, 7, np.int32(7), np.int64(7), np.uint64(2**63)])
+@pytest.mark.parametrize("target", [0, 7, np.int32(7), np.int64(7), np.uint64(2**53 - 1)])
 def test_results_normalize_integer_targets_without_overflow(result_factory, target):
     result = result_factory(target_id=target)
 
     assert result.target_id == target
     assert type(result.target_id) is int
     assert result.confidence is None
+
+
+@pytest.mark.parametrize("target", [2**53, np.uint64(2**53), np.uint64(2**63)])
+def test_results_reject_targets_above_safe_integer_bound(result_factory, target):
+    with pytest.raises(ValueError, match="target_id"):
+        result_factory(target_id=target)
 
 
 @pytest.mark.parametrize("confidence", [True, np.bool_(False), "0.5", 0.5j, np.array(0.5)])

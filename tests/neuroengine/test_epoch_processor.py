@@ -212,7 +212,7 @@ class TestDecoding:
         assert "target_id" in message
         assert error.value.__cause__ is None
 
-    @pytest.mark.parametrize("target", [0, 7, np.int32(7), np.int64(7), np.uint64(2**63)])
+    @pytest.mark.parametrize("target", [0, 7, np.int32(7), np.int64(7), np.uint64(2**53 - 1)])
     def test_accepts_python_and_numpy_integer_targets(self, target):
         mgr = _manager(decoder=FakeDecoder(target=target))
         mgr.initialize_epoch(_chunk(), start_idx=0, event_id=4)

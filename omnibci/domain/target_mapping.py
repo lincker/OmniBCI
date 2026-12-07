@@ -2,7 +2,14 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from omnibci.domain.classification import MAX_SAFE_TARGET_ID
 from omnibci.domain.signal_info import integer, name, record, sequence
+
+
+def _target_id(value: object) -> None:
+    integer(value, "target_id")
+    if value > MAX_SAFE_TARGET_ID:
+        raise ValueError(f"target_id must be <= {MAX_SAFE_TARGET_ID}")
 
 
 def _optional_text(value: object, field: str) -> None:
@@ -23,7 +30,7 @@ class DecoderTarget:
     label: str
 
     def __post_init__(self) -> None:
-        integer(self.target_id, "target_id")
+        _target_id(self.target_id)
         name(self.label, "target label")
 
     def to_dict(self) -> dict:
@@ -71,7 +78,7 @@ class TargetBinding:
     action_id: str
 
     def __post_init__(self) -> None:
-        integer(self.target_id, "target_id")
+        _target_id(self.target_id)
         _identifier(self.action_id, "action_id")
 
     def to_dict(self) -> dict:
@@ -99,7 +106,8 @@ class TargetMapping:
             raise ValueError("bindings must contain TargetBinding records")
         if len({binding.target_id for binding in bindings}) != len(bindings):
             raise ValueError("A target can be bound to only one action")
-        object.__setattr__(self, "bindings", bindings)
+        ordered = tuple(sorted(bindings, key=lambda binding: binding.target_id))
+        object.__setattr__(self, "bindings", ordered)
 
     def action_for(self, target_id: int) -> str | None:
         return next((binding.action_id for binding in self.bindings if binding.target_id == target_id), None)

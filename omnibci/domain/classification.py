@@ -4,7 +4,7 @@ Classification — Domain Value Object.
 The result produced by a decoder after analysing one epoch.
 
 Business rules encoded here:
-  - target_id must be non-negative.
+  - target_id must be a safe integer in [0, 2**53 - 1].
   - confidence is in [0.0, 1.0]; None means the decoder did not provide it.
   - forced=True means recognition was triggered early (end-event or unexpected start),
     which callers may treat differently (e.g. lower priority).
@@ -18,11 +18,14 @@ from numbers import Integral, Real
 from omnibci.domain.signal_info import integer
 
 
+MAX_SAFE_TARGET_ID = 2**53 - 1
+
+
 def _normalize_target_id(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, Integral):
         raise TypeError("target_id must be an integer scalar")
-    if value < 0:
-        raise ValueError("target_id must be nonnegative")
+    if value < 0 or value > MAX_SAFE_TARGET_ID:
+        raise ValueError(f"target_id must be between 0 and {MAX_SAFE_TARGET_ID}")
     return int(value)
 
 
