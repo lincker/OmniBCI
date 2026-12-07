@@ -1839,6 +1839,8 @@ export interface components {
             required_names?: string[];
             /** Default Names */
             default_names?: string[];
+            /** Min Sample Rate */
+            min_sample_rate?: number | null;
         };
         /** DecoderTargetResponse */
         DecoderTargetResponse: {
@@ -2009,8 +2011,6 @@ export interface components {
         };
         /** MarketPackageResponse */
         MarketPackageResponse: {
-            /** Domain */
-            domain: string;
             /** Repository Id */
             repository_id: string;
             /** Package Id */
@@ -2033,8 +2033,6 @@ export interface components {
             api_version: string | null;
             /** Platforms */
             platforms: string[];
-            /** Host Version */
-            host_version: string | null;
             /** Requires */
             requires: [
                 string,
@@ -2154,8 +2152,6 @@ export interface components {
         };
         /** PackageVersionResponse */
         PackageVersionResponse: {
-            /** Domain */
-            domain: string | null;
             /** Package Id */
             package_id: string;
             /** Version */
@@ -2216,11 +2212,6 @@ export interface components {
         };
         /** PluginConfigurationResponse */
         PluginConfigurationResponse: {
-            /**
-             * Domain
-             * @enum {string}
-             */
-            domain: "acquisition" | "processing" | "stimulation" | "actuation";
             selection: components["schemas"]["PluginSelectionResponse"];
             /**
              * Kind

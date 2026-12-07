@@ -41,7 +41,6 @@ class PluginPackageService:
         expected_sha256: str | None = None,
         expected_package_id: str | None = None,
         expected_version: str | None = None,
-        expected_domain: str | None = None,
         expected_contributions: Mapping[str, str] | None = None,
     ):
         with self.admission_guard():
@@ -51,7 +50,6 @@ class PluginPackageService:
                 expected_sha256=expected_sha256,
                 expected_package_id=expected_package_id,
                 expected_version=expected_version,
-                expected_domain=expected_domain,
                 expected_contributions=expected_contributions,
             )
 

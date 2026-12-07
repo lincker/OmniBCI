@@ -19,6 +19,7 @@ class DecoderChannelRequirementsResponse(BaseModel):
     min_count: int = Field(default=1, ge=1)
     required_names: list[str] = Field(default_factory=list)
     default_names: list[str] = Field(default_factory=list)
+    min_sample_rate: float | None = Field(default=None, gt=0)
 
 
 class DecoderTargetResponse(BaseModel):
@@ -53,7 +54,6 @@ class TargetMappingModel(BaseModel):
 
 
 class PluginConfigurationResponse(BaseModel):
-    domain: ConfigurationModule
     selection: PluginSelectionResponse
     kind: PluginKind
     label: str

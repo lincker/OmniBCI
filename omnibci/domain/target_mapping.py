@@ -1,9 +1,12 @@
 """Bind decoded target IDs to effector actions without device-specific code."""
 from collections.abc import Sequence
 from dataclasses import dataclass
+import re
 
 from omnibci.domain.classification import MAX_SAFE_TARGET_ID
 from omnibci.domain.signal_info import integer, name, record, sequence
+
+_ACTION_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
 def _target_id(value: object) -> None:
@@ -18,9 +21,8 @@ def _optional_text(value: object, field: str) -> None:
 
 
 def _identifier(value: object, field: str) -> None:
-    name(value, field)
-    if value != value.strip():
-        raise ValueError(f"{field} must not have leading or trailing whitespace")
+    if not isinstance(value, str) or not _ACTION_ID_RE.fullmatch(value):
+        raise ValueError(f"{field} must match ^[a-z0-9][a-z0-9_-]{{0,63}}$")
 
 
 @dataclass(frozen=True)

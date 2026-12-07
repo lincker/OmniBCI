@@ -594,7 +594,6 @@ async def test_live_logger_replacement_preserves_source_and_processing(tmp_path,
     (plugin / "manifest.toml").write_text('''manifest_version=1
 [package]
 id="alternate_logger"
-domain="actuation"
 publisher="test"
 version="1.0.0"
 api_version="1"
@@ -605,20 +604,20 @@ entrypoint="effector:AlternateLogger"
 [[contributions.actions]]
 action_id="move_up"
 label="Move up"
-[contributions.payload_schemas]
-command="command.schema.json"
 [contributions.configuration]
 schema="config.schema.json"
 schema_version=1
 ''')
-    (plugin / "command.schema.json").write_text(json.dumps({
-        "type": "object", "properties": {"action": {"type": "string", "minLength": 1}},
-        "required": ["action"], "additionalProperties": False,
-    }))
     (plugin / "effector.py").write_text(
-        "from omnibci.infrastructure.plugins.effectors.logger.effector import LogEffector\n"
-        "class AlternateLogger(LogEffector):\n"
-        "    pass\n"
+        "from omnibci.sdk import Effector\n"
+        "class AlternateLogger(Effector):\n"
+        "    def __init__(self, *, parameters, resource_root):\n"
+        "        self.parameters = parameters\n"
+        "        self.resource_root = resource_root\n"
+        "    def setup(self): pass\n"
+        "    def teardown(self): pass\n"
+        "    def execute(self, command): pass\n"
+        "    def quiesce(self): pass\n"
     )
     (plugin / "config.schema.json").write_text(json.dumps({
         "type": "object", "properties": {}, "additionalProperties": False,

@@ -87,7 +87,7 @@ def _prepare_run(project, configuration, contribution, companions, workspace, *,
                 if not isinstance(raw_params, dict):
                     continue
                 for param_key, prop_schema in properties.items():
-                    if not (isinstance(prop_schema, dict) and prop_schema.get("x-widget") == "file-path"):
+                    if not (isinstance(prop_schema, dict) and prop_schema.get("format") == "path"):
                         continue
                     raw_value = raw_params.get(param_key)
                     if isinstance(raw_value, str) and raw_value.strip() and not Path(raw_value).expanduser().is_absolute():

@@ -25,6 +25,16 @@ def main(argv=None):
     develop.add_argument("--companion", type=Path, action="append", default=[], help="Companion ZIP (repeatable)")
     develop.add_argument("--port", type=int, default=8002, help="Local development API port")
     develop.add_argument("--command-timeout", type=float, help="Host command timeout in seconds (default: host setting)")
+    clean_legacy = commands.add_parser(
+        "clean-legacy",
+        help="Inspect or archive incompatible pre-v1 plugin enablements, packages, and profiles",
+    )
+    clean_legacy.add_argument("--plugin-dir", type=Path, help="Managed plugin root directory (defaults to host plugin dir)")
+    clean_legacy.add_argument("--config-dir", type=Path, help="Configuration directory (defaults to host config dir)")
+    clean_legacy.add_argument(
+        "--apply", action="store_true",
+        help="Disable legacy enablements and move legacy packages/profiles into a legacy-backup directory",
+    )
     args = parser.parse_args(argv)
     try:
         if args.command == "develop":
@@ -33,8 +43,12 @@ def main(argv=None):
                 signal.signal(signal.SIGBREAK, signal.default_int_handler)
             return develop_project(args.project, args.configuration, args.contribution,
                                    companions=args.companion, port=args.port, command_timeout=args.command_timeout)
-        result = (validate_project(args.project) if args.command == "validate"
-                  else package_project(args.project, args.output))
+        if args.command == "clean-legacy":
+            from omnibci.infrastructure.plugin_management.legacy_cleanup import clean_legacy_state
+            result = clean_legacy_state(plugin_dir=args.plugin_dir, config_dir=args.config_dir, apply=args.apply)
+        else:
+            result = (validate_project(args.project) if args.command == "validate"
+                      else package_project(args.project, args.output))
     except (PackageInstallError, PluginPackageError, ValueError, OSError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, sort_keys=True))

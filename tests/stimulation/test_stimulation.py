@@ -137,7 +137,7 @@ class TestStimulatorStart:
     @pytest.mark.parametrize("observed_hz", [60.0, 59.94])
     def test_nominal_display_rate_matches_logs_and_does_not_requery_on_trial(self, observed_hz, caplog):
         s, mock_renderer, mock_paradigm, _, mock_loop = _make_stimulator()
-        s._payload_schemas = {"trial": {"type": "object", "properties": {}, "additionalProperties": False}}
+        s._trial_schema = {"type": "object", "properties": {}, "additionalProperties": False}
         mock_paradigm.required_refresh_rate_hz = 60.0
         mock_renderer.refresh_rate_hz.return_value = observed_hz
         with caplog.at_level(logging.INFO, logger="omnibci.infrastructure.stimulation.render_loop"):
@@ -191,9 +191,8 @@ class TestStimulatorPresent:
         s.paradigm = MagicMock()
         s.paradigm.present_trial.return_value = None
         s.paradigm.present_result.return_value = None
-        s._payload_schemas = {name: {"type": "object", "properties": {key: {"type": "integer"}},
-                                    "required": [key], "additionalProperties": False}
-                              for name, key in (("trial", "event_id"), ("result", "target_id"))}
+        s._trial_schema = {"type": "object", "properties": {"event_id": {"type": "integer"}},
+                           "required": ["event_id"], "additionalProperties": False}
         return s, s.paradigm
 
     def test_present_trial_delegates(self):

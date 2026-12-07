@@ -61,7 +61,6 @@ class PluginPackageDescriptor:
     location: Path
     api_version: str
     version: str
-    domain: str
     manifest_version: int = 1
     engines: Mapping[str, str] = field(default_factory=dict)
     requires: tuple[tuple[str, str], ...] = ()
@@ -109,7 +108,7 @@ class PluginDescriptor:
     channel_requirements: DecoderChannelRequirements | None = None
     targets: tuple[DecoderTarget, ...] = ()
     actions: tuple[EffectorAction, ...] = ()
-    payload_schemas: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    trial_schema: Mapping[str, Any] | None = None
 
     def supports_platform(self, platform_name: str) -> bool:
         """Both package and contribution constraints must permit the host."""

@@ -254,6 +254,7 @@ class PluginLoader:
                 raise ValueError("Processing requires prepared input_signal")
             if descriptor.channel_requirements is not None:
                 descriptor.channel_requirements.validate_channels(kwargs["input_signal"].channels)
+                descriptor.channel_requirements.validate_sample_rate(kwargs["input_signal"].sample_rate)
             arguments = {
                 "parameters": validate_parameters(
                     dict(descriptor.configuration_schema) if descriptor.configuration_schema is not None else None,

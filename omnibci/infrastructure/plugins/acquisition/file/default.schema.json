@@ -6,7 +6,7 @@
       "type": "string",
       "title": "Recording path",
       "default": "",
-      "x-widget": "file-path",
+      "format": "path",
       "x-scope": "machine",
       "x-apply": "module",
       "minLength": 0

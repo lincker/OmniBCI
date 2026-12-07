@@ -30,9 +30,7 @@ def _write_package(root: Path, directory="device", *, publisher="acme",
     location.mkdir(parents=True)
     package = {
         "id": "device", "publisher": publisher, "version": version,
-        "api_version": "1", "domain": {"acquisition": "acquisition", "trigger": "stimulation",
-            "filter": "processing", "epoch_detector": "processing", "decoder": "processing",
-            "effector": "actuation", "paradigm": "stimulation"}[(contributions or [_contribution()])[0]["kind"]],
+        "api_version": "1",
         **(package_fields or {}),
     }
     document = {
@@ -276,7 +274,7 @@ def test_manifest_rejects_removed_plugin_type_field(tmp_path):
 
 def test_duplicate_package_version_is_ambiguous_across_categories(tmp_path):
     _write_package(tmp_path, "source")
-    _write_package(tmp_path, "trigger", contributions=[_contribution("trigger", "trigger")], package_fields={"domain": "acquisition"})
+    _write_package(tmp_path, "trigger", contributions=[_contribution("trigger", "trigger")])
     catalog = _catalog(PluginRoot(tmp_path, "user", 0))
 
     for category, contribution in (("acquisition", "reader"), ("trigger", "trigger")):

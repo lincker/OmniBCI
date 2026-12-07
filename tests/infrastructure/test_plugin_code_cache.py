@@ -1,5 +1,6 @@
 """One locally selected artifact owns code; each binding owns its Instance."""
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 import py_compile
 import sys
@@ -13,10 +14,20 @@ from tests.infrastructure.test_plugin_contributions import _catalog, _contributi
 
 
 def package(tmp_path, *, entrypoint='driver:Driver', body='', constructor='self.parameters = parameters', extra=None):
+    config = {'schema': 'config.schema.json', 'schema_version': 1}
     root = _write_package(tmp_path, contributions=[
-        _contribution('first', 'effector', entrypoint=entrypoint),
-        _contribution('second', 'effector', entrypoint=entrypoint),
+        _contribution('first', 'effector', entrypoint=entrypoint, configuration=config),
+        _contribution('second', 'effector', entrypoint=entrypoint, configuration=config),
     ])
+    (root / 'config.schema.json').write_text(json.dumps({
+        'type': 'object',
+        'properties': {
+            'values': {'type': 'array', 'items': {'type': 'integer'}},
+            'value': {'type': 'integer'},
+            'fail': {'type': 'boolean'},
+        },
+        'additionalProperties': False,
+    }))
     marker = tmp_path / 'imports.txt'
     code = f'''from pathlib import Path
 from omnibci.sdk import Effector

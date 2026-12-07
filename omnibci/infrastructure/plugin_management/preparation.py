@@ -20,14 +20,16 @@ from omnibci.infrastructure.plugin_management.manifest import PluginResolutionEr
 from omnibci.infrastructure.plugin_management.installer import PackageInstallError, PluginPackageInstaller
 from omnibci.infrastructure.plugin_management.paths import managed_package_path
 from omnibci.infrastructure.plugin_management.compatibility import (
-    check_dependencies, installed_host_libraries, installed_host_version,
+    BASELINE_DISTRIBUTIONS, RESERVED_DISTRIBUTIONS, check_dependencies,
+    installed_host_libraries, installed_host_version, is_valid_distribution_name,
+    normalize_dependency,
 )
 from omnibci.infrastructure.plugin_management.catalog import vendor_plugins_dir
 
 
 _FIELDS = frozenset({
-    'location', 'plugin_dir', 'content_sha256', 'environment_sha256', 'node_id', 'target',
-    'origin', 'verified_repository', 'entrypoint', 'binding_sha256',
+    'location', 'plugin_dir', 'content_sha256', 'environment_sha256', 'dependencies',
+    'node_id', 'target', 'origin', 'verified_repository', 'entrypoint', 'binding_sha256',
 })
 _FAILURES = (ValueError, TypeError, OSError, PluginResolutionError, PluginPackageError, PackageInstallError)
 
@@ -48,12 +50,25 @@ def configured_bindings(snapshot: dict, *, slot: str | None = None, modules=None
                  and (modules is None or value['slot'].split('.', 1)[0] in modules))
 
 
-def _environment() -> dict:
+def _dependency_scope(requirements_sets) -> tuple[str, ...]:
+    names = {normalize_dependency(name) for name in BASELINE_DISTRIBUTIONS}
+    for requirements in requirements_sets:
+        for name in requirements:
+            names.add(normalize_dependency(name))
+    return tuple(sorted(names))
+
+
+def _libraries(dependencies: tuple[str, ...]) -> dict[str, str]:
+    extra = tuple(name for name in dependencies if name not in BASELINE_DISTRIBUTIONS)
+    return installed_host_libraries(extra) if extra else installed_host_libraries()
+
+
+def _environment(dependencies: tuple[str, ...] = BASELINE_DISTRIBUTIONS) -> dict:
     return {
         'python': sys.version, 'implementation': sys.implementation.name,
         'abi': sys.implementation.cache_tag, 'platform': sys.platform,
         'target': f'{sys.platform}-{platform.machine().lower()}',
-        'host_version': installed_host_version(), 'libraries': installed_host_libraries(),
+        'host_version': installed_host_version(), 'libraries': _libraries(dependencies),
     }
 
 
@@ -85,9 +100,18 @@ def _artifact_state(location, binding, plugin_dir, environment):
 def _check_record(record):
     if not isinstance(record, dict) or record.keys() != _FIELDS:
         raise ValueError('Prepared artifact has missing or unknown fields')
-    for name in _FIELDS - {'plugin_dir', 'verified_repository'}:
+    for name in _FIELDS - {'plugin_dir', 'verified_repository', 'dependencies'}:
         if not isinstance(record[name], str) or not record[name]:
             raise ValueError(f'Invalid prepared artifact {name}')
+    dependencies = record['dependencies']
+    if (not isinstance(dependencies, list)
+            or any(not is_valid_distribution_name(item)
+                   or item != normalize_dependency(item)
+                   or item in RESERVED_DISTRIBUTIONS
+                   for item in dependencies)
+            or dependencies != sorted(set(dependencies))
+            or not set(BASELINE_DISTRIBUTIONS).issubset(dependencies)):
+        raise ValueError('Invalid prepared artifact dependencies')
     for name in ('content_sha256', 'environment_sha256', 'binding_sha256'):
         if not is_valid_sha256(record[name]):
             raise ValueError(f'Invalid prepared artifact {name}')
@@ -123,7 +147,11 @@ def _verify_prepared_declarations(binding: ProfileBinding, record: dict, *,
         raise ValueError(f'Selected contribution is not supported on {sys.platform}')
     if descriptor.configuration_version != binding.configuration_version:
         raise ValueError('Configuration schema migration required')
-    check_dependencies(dict(descriptor.package.requires), environment['libraries'])
+    requires = dict(descriptor.package.requires)
+    declared_names = {normalize_dependency(name) for name in requires}
+    if not declared_names.issubset(record['dependencies']):
+        raise ValueError('Prepared artifact environment omits declared dependencies')
+    check_dependencies(requires, environment['libraries'])
     validate_parameters(descriptor.configuration_schema, binding.parameters)
     # Detect edits while reading schemas/declarations, before any code import.
     if not verify_inventory_unchanged(location, files, stats):
@@ -140,7 +168,7 @@ def read_prepared_plugin(binding: ProfileBinding, record: dict):
         _check_record(record)
         if record['binding_sha256'] != fingerprint(binding.to_dict()):
             raise ValueError('Prepared artifact does not match this binding')
-        environment = _environment()
+        environment = _environment(tuple(record['dependencies']))
         if record['node_id'] != platform.node():
             raise ValueError('Prepared artifact belongs to another node')
         if record['target'] != environment['target']:
@@ -175,23 +203,57 @@ class PluginArtifactPreparer:
         if not isinstance(existing, dict) or any(not isinstance(slot, str) for slot in existing):
             raise PluginLoadError('PLUGINS.artifacts must map slots to prepared artifacts')
         artifacts = {slot: record for slot, record in existing.items() if slot.split('.', 1)[0] not in modules}
+        by_module: dict[str, list[ProfileBinding]] = {}
         for binding in bindings:
-            if binding.slot in existing:
-                read_prepared_plugin(binding, existing[binding.slot])
-                artifacts[binding.slot] = existing[binding.slot]
-            else:
-                artifacts[binding.slot] = self.prepare(binding)
+            by_module.setdefault(binding.slot.split('.', 1)[0], []).append(binding)
+        for module_bindings in by_module.values():
+            if all(binding.slot in existing for binding in module_bindings):
+                env_digests = set()
+                for binding in module_bindings:
+                    read_prepared_plugin(binding, existing[binding.slot])
+                    artifacts[binding.slot] = existing[binding.slot]
+                    env_digests.add(existing[binding.slot]['environment_sha256'])
+                if len(env_digests) > 1:
+                    raise PluginLoadError('Execution artifacts must use one local environment')
+                continue
+            descriptors = {}
+            retained = {}
+            for binding in module_bindings:
+                if binding.slot in existing:
+                    retained[binding.slot] = read_prepared_plugin(binding, existing[binding.slot])
+                    descriptors[binding.slot] = retained[binding.slot]
+                else:
+                    try:
+                        descriptors[binding.slot] = self.store.catalog.resolve_selection(
+                            binding.kind, binding.selection,
+                        )
+                    except _FAILURES as exc:
+                        raise PluginLoadError(f'{binding.slot}: {exc}') from exc
+            dependencies = _dependency_scope(dict(item.package.requires) for item in descriptors.values())
+            environment = _environment(dependencies)
+            environment_digest = fingerprint(environment)
+            for binding in module_bindings:
+                if binding.slot in retained:
+                    record = existing[binding.slot]
+                    if record['dependencies'] != list(dependencies) or record['environment_sha256'] != environment_digest:
+                        raise PluginLoadError(
+                            f'{binding.slot}: Prepared artifact environment changed for module dependency set'
+                        )
+                    artifacts[binding.slot] = record
+                else:
+                    artifacts[binding.slot] = self._prepare_descriptor(
+                        binding, descriptors[binding.slot], dependencies=dependencies, environment=environment,
+                    )
         result['PLUGINS.artifacts'] = artifacts
         return result
 
-    def prepare(self, binding: ProfileBinding) -> dict:
-        """Resolve once at admission and bind static declarations to checked bytes."""
+    def _prepare_descriptor(self, binding: ProfileBinding, descriptor, *,
+                            dependencies: tuple[str, ...], environment: dict) -> dict:
         try:
-            descriptor = self.store.catalog.resolve_selection(binding.kind, binding.selection)
             if not descriptor.supports_platform(sys.platform):
                 raise ValueError(f'Selected contribution is not supported on {sys.platform}')
-            environment = _environment()
-            check_dependencies(dict(descriptor.package.requires), environment['libraries'])
+            requires = dict(descriptor.package.requires)
+            check_dependencies(requires, environment['libraries'])
             directory = None if descriptor.source == 'builtin' else self.store.plugin_dir
             files, stats, digest, origin, repository = _artifact_state(
                 descriptor.location, binding, directory, environment,
@@ -199,6 +261,7 @@ class PluginArtifactPreparer:
             record = {
                 'location': str(descriptor.location), 'plugin_dir': str(directory) if directory is not None else None,
                 'content_sha256': digest, 'environment_sha256': fingerprint(environment),
+                'dependencies': list(dependencies),
                 'node_id': platform.node(), 'target': environment['target'], 'origin': origin,
                 'verified_repository': repository, 'entrypoint': str(descriptor.entrypoint),
                 'binding_sha256': fingerprint(binding.to_dict()),
@@ -213,6 +276,16 @@ class PluginArtifactPreparer:
             return record
         except _FAILURES as exc:
             raise PluginLoadError(f'{binding.slot}: {exc}') from exc
+
+    def prepare(self, binding: ProfileBinding) -> dict:
+        """Resolve once at admission and bind static declarations to checked bytes."""
+        try:
+            descriptor = self.store.catalog.resolve_selection(binding.kind, binding.selection)
+            dependencies = _dependency_scope((dict(descriptor.package.requires),))
+            environment = _environment(dependencies)
+        except _FAILURES as exc:
+            raise PluginLoadError(f'{binding.slot}: {exc}') from exc
+        return self._prepare_descriptor(binding, descriptor, dependencies=dependencies, environment=environment)
 
 
 def execution_receipt(snapshot: dict, module: str, operation_id: str) -> PluginExecutionReceipt:

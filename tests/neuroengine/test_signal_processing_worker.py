@@ -53,7 +53,7 @@ class TestFilterLoading:
         from omnibci.infrastructure.plugin_management.catalog import PluginCatalog
         from uuid import uuid4
         descriptor = PluginCatalog().resolve_selection("filter", builtin_selection("filter", "BASELINE_CORRECTION"))
-        selection = replace(descriptor.selection, package_id="missing") if missing else descriptor.selection
+        selection = replace(descriptor.selection, package_id="missing.filter") if missing else descriptor.selection
         return prepared_snapshot({"PLUGINS.bindings": [ProfileBinding(
             f"processing.filter.{uuid4()}", "filter", None, selection, {},
         ).to_dict() for _ in range(count)]})

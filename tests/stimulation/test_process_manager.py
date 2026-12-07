@@ -31,7 +31,7 @@ def _paradigm_snapshot():
             "CONFIG.engine_revision": "b" * 64, "CONFIG.generation": "run",
             "PLUGINS.bindings": [{
         "slot": "stimulation.paradigm", "kind": "paradigm", "profile_id": None,
-        "selection": {"package_id": "OmniBCI.classic40SSVEP",
+        "selection": {"package_id": "omnibci.classic40_ssvep",
                       "contribution_id": "default", "version": "0.1.0"},
         "parameters": {}, "configuration_version": 1, "profile_revision": 0,
     }]}, ("stimulation",))
@@ -148,7 +148,7 @@ def test_ready_status_reports_paradigm_from_pinned_binding(
     engine_service._applied_snapshot = snapshot
     stimulation_service.handle_start_stimulation(StartStimulationCommand(), settings_snapshot=snapshot)
 
-    paradigm = "OmniBCI.classic40SSVEP/default@0.1.0"
+    paradigm = "omnibci.classic40_ssvep/default@0.1.0"
     assert manager.current_paradigm == paradigm
     assert mock_process_cls.call_args.kwargs["kwargs"]["settings_snapshot"] == {
         **stimulation_service.applied_snapshot, "PLUGINS.bindings": [snapshot["PLUGINS.bindings"][0]],

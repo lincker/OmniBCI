@@ -25,6 +25,7 @@ dependencies = [
     "scikit-learn==1.8.0",
     # Configuration
     "tomlkit==0.14.0",
+    "packaging>=24.0",
     "platformdirs>=4.0",
     "cryptography>=46.0.0",
     # API
@@ -58,7 +59,8 @@ dev = [
 include = ["omnibci*"]
 
 [tool.setuptools.package-data]
-# Include non-Python runtime assets in source and wheel distributions.
+# Include PEP 561 typing marker and non-Python runtime assets in distributions.
+"omnibci" = ["py.typed"]
 "omnibci.infrastructure.plugins" = ["**/manifest.toml", "**/*.schema.json", "**/resource/**/*.png", "**/resource/*.ofp"]
 
 # ============================================================================

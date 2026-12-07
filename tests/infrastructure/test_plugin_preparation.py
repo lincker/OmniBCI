@@ -178,7 +178,7 @@ def test_preparation_rechecks_declared_dependencies_in_the_actual_environment(tm
     directory = tmp_path / 'plugins'
     installer = PluginPackageInstaller(directory / 'packages', host_dependencies={'numpy': '0.0.0'})
     store = ManagedPluginPackageStore(directory, installer=installer)
-    package = store.install_archive(_archive(tmp_path, manifest=_manifest(requires={'numpy': '0.0.0'}))).package
+    package = store.install_archive(_archive(tmp_path, manifest=_manifest(requires={'numpy': '==0.0.0'}))).package
     store.set_enabled(package.package_id, package.version, True)
     binding = ProfileBinding('acquisition.source', 'acquisition', None,
                              package.contributions[0].selection, {})
@@ -315,7 +315,8 @@ class Driver(Effector):
     loaded = load_configured_plugin_bundle(snapshot, binding.slot, 'effector', Effector)
     assert calls == 1
     assert isinstance(loaded.instance, Effector)
-    assert 'command' in loaded.payload_schemas
+    assert loaded.trial_schema is None
+    assert loaded.descriptor.actions
 
 
 def _rt_snapshot(binding):
@@ -498,3 +499,85 @@ def test_lazy_relative_import_rejects_changed_or_injected_source(tmp_path, exist
     with pytest.raises(PluginLoadError, match="source.*preparation"):
         instance.execute({})
     assert not hasattr(instance, "value")
+
+
+def test_module_environment_fingerprint_pins_union_of_declared_dependencies(tmp_path, monkeypatch):
+    from importlib import metadata as importlib_metadata
+    from uuid import uuid4
+    from omnibci.infrastructure.plugin_management.installer import PluginPackageInstaller
+    from omnibci.infrastructure.plugin_management.preparation import (
+        PluginArtifactPreparer, execution_receipt, read_prepared_plugin,
+    )
+    from tests.infrastructure.test_package_installer import _archive, _manifest
+
+    simulated = {"mne": "1.11.0", "pylsl": "1.16.2"}
+    original_version = importlib_metadata.version
+
+    def fake_version(name):
+        key = name.lower().replace("_", "-")
+        if key in simulated:
+            if simulated[key] is None:
+                raise importlib_metadata.PackageNotFoundError(name)
+            return simulated[key]
+        return original_version(name)
+
+    monkeypatch.setattr(importlib_metadata, "version", fake_version)
+
+    plugin_dir = tmp_path / "plugins"
+    installer = PluginPackageInstaller(plugin_dir / "packages", host_version="1.0.0")
+    store = ManagedPluginPackageStore(plugin_dir, installer=installer)
+
+    decoder_manifest = _manifest(id="dec_pkg", requires={"mne": ">=1.0"})
+    decoder_manifest["contributions"] = [{"id": "dec", "kind": "decoder", "entrypoint": "driver:Dec"}]
+    filter_manifest = _manifest(id="flt_pkg", requires={"pylsl": ">=1.16"})
+    filter_manifest["contributions"] = [{"id": "flt", "kind": "filter", "entrypoint": "driver:Flt"}]
+
+    dec_pkg = store.install_archive(_archive(tmp_path, manifest=decoder_manifest, name="dec.zip")).package
+    flt_pkg = store.install_archive(_archive(tmp_path, manifest=filter_manifest, name="flt.zip")).package
+    store.set_enabled(dec_pkg.package_id, dec_pkg.version, True)
+    store.set_enabled(flt_pkg.package_id, flt_pkg.version, True)
+
+    dec_binding = ProfileBinding("processing.decoder", "decoder", None, dec_pkg.contributions[0].selection, {})
+    flt_slot = f"processing.filter.{uuid4()}"
+    flt_binding = ProfileBinding(flt_slot, "filter", None, flt_pkg.contributions[0].selection, {})
+    snapshot = {
+        "PLUGINS.bindings": [dec_binding.to_dict(), flt_binding.to_dict()],
+        "CONFIG.generation": "run",
+        "CONFIG.module_revisions": {"processing": "a" * 64},
+        "CONFIG.engine_revision": "b" * 64,
+    }
+
+    preparer = PluginArtifactPreparer(store)
+    prepared = preparer.prepare_snapshot(snapshot, ("processing",))
+    dec_record = prepared["PLUGINS.artifacts"]["processing.decoder"]
+    flt_record = prepared["PLUGINS.artifacts"][flt_slot]
+
+    assert dec_record["dependencies"] == flt_record["dependencies"] == ["mne", "numpy", "pylsl", "scipy"]
+    assert dec_record["environment_sha256"] == flt_record["environment_sha256"]
+    receipt = execution_receipt(prepared, "processing", "op-1")
+    assert receipt.environment_sha256 == dec_record["environment_sha256"]
+
+    # Changing either declared dependency within its allowed range invalidates both records before import.
+    simulated["mne"] = "1.12.0"
+    for binding, record in ((dec_binding, dec_record), (flt_binding, flt_record)):
+        with pytest.raises(PluginLoadError, match="environment changed"):
+            read_prepared_plugin(binding, record)
+
+    # Fresh preparation succeeds with a new environment digest.
+    reprepared = preparer.prepare_snapshot(snapshot, ("processing",))
+    new_digest = reprepared["PLUGINS.artifacts"]["processing.decoder"]["environment_sha256"]
+    assert new_digest != dec_record["environment_sha256"]
+    assert reprepared["PLUGINS.artifacts"][flt_slot]["environment_sha256"] == new_digest
+
+    # Changing the second slot's dependency also invalidates both records.
+    simulated["pylsl"] = "1.17.0"
+    with pytest.raises(PluginLoadError, match="environment changed"):
+        read_prepared_plugin(dec_binding, reprepared["PLUGINS.artifacts"]["processing.decoder"])
+
+    # Incompatible or missing dependency still fails preparation.
+    simulated["mne"] = "0.9.0"
+    with pytest.raises(PluginLoadError, match="dependency"):
+        preparer.prepare_snapshot(snapshot, ("processing",))
+    simulated["mne"] = None
+    with pytest.raises(PluginLoadError, match="dependency"):
+        preparer.prepare_snapshot(snapshot, ("processing",))

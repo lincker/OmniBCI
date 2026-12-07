@@ -268,13 +268,16 @@ def test_selection_round_trips_and_cannot_be_mutated():
         selection.version = "4.0.0"
 
 
-@pytest.mark.parametrize("version", ["1", "0.0.0", "1beta", "1.2.3-rc.1+build.4", "1" * 128])
+@pytest.mark.parametrize("version", ["1", "0.0.0", "1" * 128])
 def test_existing_exact_version_spellings_are_preserved(version):
     selection = PluginSelection("acme.test", "main", version)
     assert PluginSelection.from_dict(selection.to_dict()) == selection
 
 
-@pytest.mark.parametrize("version", [None, "", "*", ">=1", "1.0.*", " 1.0.0", "1.0.0.", "1" * 129, "１.0.0"])
+@pytest.mark.parametrize("version", [
+    None, "", "*", ">=1", "==1.0.0", "1.0.*", " 1.0.0", "1.0.0 ", "1.0.0.",
+    "1..0", ".1.0", "1beta", "1.2.3-rc.1+build.4", "1" * 129, "１.0.0",
+])
 def test_selections_require_exact_versions(version):
     with pytest.raises(ValueError) as raised:
         PluginSelection("acme.test", "main", version)
@@ -283,7 +286,12 @@ def test_selections_require_exact_versions(version):
 
 @pytest.mark.parametrize(("field", "value"), [
     ("package_id", None), ("package_id", True), ("package_id", ""),
-    ("package_id", " acme.test"), ("contribution_id", 1), ("contribution_id", "main "),
+    ("package_id", " acme.test"), ("package_id", "acme.test "),
+    ("package_id", "Acme.test"), ("package_id", "acme.Test"),
+    ("package_id", "unqualified"), ("package_id", "a.b.c"),
+    ("package_id", f"{'a' * 65}.test"), ("package_id", f"acme.{'t' * 65}"),
+    ("contribution_id", 1), ("contribution_id", "main "), ("contribution_id", " main"),
+    ("contribution_id", "Main"), ("contribution_id", "m" * 65),
 ])
 def test_selection_fields_reject_coercion_or_trimming(field, value):
     data = {"package_id": "acme.test", "contribution_id": "main", "version": "1.0.0", field: value}

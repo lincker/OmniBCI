@@ -88,7 +88,7 @@ def test_each_kind_uses_installed_development_artifact_and_canonical_loader(deve
     store = ManagedPluginPackageStore(run / "plugins")
     selection = PluginSelection("test.device", kind, "1.0.0")
     descriptor = store.catalog.resolve_selection(kind, selection)
-    assert descriptor.package.domain == "acquisition"
+    assert not hasattr(descriptor.package, "domain")
     assert store.get_package(selection.package_id, selection.version).origin == "development"
     binding = ProfileBinding(SLOTS[kind], kind, None, selection, {}, 1)
     snapshot = PluginArtifactPreparer(store).prepare_snapshot({"PLUGINS.bindings": [binding.to_dict()]}, [record["module"]])

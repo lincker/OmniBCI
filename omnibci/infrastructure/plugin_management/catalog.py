@@ -399,7 +399,6 @@ def adapt_descriptor(descriptor: PluginDescriptor, platform_name: str):
     return PluginConfiguration(
         selection=descriptor.selection,
         kind=descriptor.category,
-        domain=descriptor.package.domain,
         label=descriptor.display_name,
         description=descriptor.description,
         schema=deepcopy(descriptor.configuration_schema),

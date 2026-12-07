@@ -38,8 +38,8 @@ PROTOCOL = (
     (8.0, 0), (8.8, 0.5), (9.6, 1), (10.4, 1.5), (11.2, 0),
     (12.0, 0.5), (12.8, 1), (13.6, 1.5), (14.4, 0), (15.2, 0.5),
 )
-DECODER_SELECTION = PluginSelection("OmniBCI.command10_fbcca", "default", "0.1.0")
-PARADIGM_SELECTION = PluginSelection("OmniBCI.command10SSVEP", "default", "0.1.0")
+DECODER_SELECTION = PluginSelection("omnibci.command10_fbcca", "default", "0.1.0")
+PARADIGM_SELECTION = PluginSelection("omnibci.command10_ssvep", "default", "0.1.0")
 
 
 def signal_info(rate=250, channels=3, signal_type="eeg"):
@@ -361,21 +361,18 @@ def test_builtin_is_a_standalone_paradigm_with_generic_trial_controls():
     assert not any(item.identifier == PARADIGM_SELECTION.package_id for item in catalog.list_contributions("decoder"))
     assert validate_parameters(descriptor.configuration_schema, {}) == {}
     for cue in range(11):
-        assert validate_parameters(descriptor.payload_schemas["trial"], {"cue_target_id": cue}) == {"cue_target_id": cue}
-    for target_id in range(1, 11):
-        assert validate_parameters(descriptor.payload_schemas["result"], {"target_id": target_id}) == {"target_id": target_id}
+        assert validate_parameters(descriptor.trial_schema, {"cue_target_id": cue}) == {"cue_target_id": cue}
 
 
-@pytest.mark.parametrize("schema, payload", [
-    ("trial", {}), ("trial", {"event_id": 1}), ("trial", {"cue_target_id": -1}),
-    ("trial", {"cue_target_id": 11}), ("trial", {"cue_target_id": True}),
-    ("trial", {"cue_target_id": 1, "extra": 1}), ("result", {}),
-    ("result", {"target_id": 0}), ("result", {"target_id": 11}), ("result", {"target_id": False}),
+@pytest.mark.parametrize("payload", [
+    {}, {"event_id": 1}, {"cue_target_id": -1},
+    {"cue_target_id": 11}, {"cue_target_id": True},
+    {"cue_target_id": 1, "extra": 1},
 ])
-def test_invalid_payloads_are_rejected_before_plugin_callbacks(schema, payload):
+def test_invalid_payloads_are_rejected_before_plugin_callbacks(payload):
     descriptor = PluginCatalog().resolve_selection("paradigm", PARADIGM_SELECTION)
     with pytest.raises(ValueError):
-        validate_parameters(descriptor.payload_schemas[schema], payload, apply_defaults=False)
+        validate_parameters(descriptor.trial_schema, payload, apply_defaults=False)
 
 
 def test_installed_zip_is_complete_and_executes_without_source_resources(tmp_path):

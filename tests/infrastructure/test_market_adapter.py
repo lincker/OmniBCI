@@ -42,7 +42,6 @@ def configured(tmp_path, monkeypatch):
     repo.clock = lambda: _NOW
     archive = package_archive(tmp_path).read_bytes()
     index = _index(archive)
-    index["packages"][0]["domain"] = "actuation"
     index["packages"][0]["contributions"] = [{"id": "output", "kind": "effector"}]
     repo._opener = _Opener({_URL: _signed(index, key), _DOWNLOAD: archive})
     return svc, store, environment, key, index
@@ -167,7 +166,6 @@ def test_real_signed_http_to_disabled_install_enable_profile_and_runtime_plan(tm
     key = Ed25519PrivateKey.generate()
     archive = package_archive(tmp_path).read_bytes()
     index = _index(archive)
-    index["packages"][0]["domain"] = "actuation"
     index["packages"][0]["contributions"] = [{"id": "output", "kind": "effector"}]
     signed = _signed(index, key)
     class Handler(BaseHTTPRequestHandler):

@@ -30,7 +30,7 @@ from tests.plugin_configuration_helpers import builtin_selection, prepared_snaps
 
 def test_builtin_command10_decoder_and_logger_effector_declare_targets_and_actions():
     catalog = CatalogConfigurationAdapter()
-    decoder = catalog.get("decoder", PluginSelection("OmniBCI.command10_fbcca", "default", "0.1.0"))
+    decoder = catalog.get("decoder", PluginSelection("omnibci.command10_fbcca", "default", "0.1.0"))
     assert [(t.target_id, t.label) for t in decoder.targets] == [
         (1, "Up"), (2, "Down"), (3, "Left"), (4, "Right"),
         (5, "A"), (6, "X"), (7, "B"), (8, "Y"), (9, "C"), (10, "Z"),
@@ -45,11 +45,9 @@ def test_builtin_command10_decoder_and_logger_effector_declare_targets_and_actio
 
 
 def test_manifest_enforces_owner_and_uniqueness_for_targets_and_actions(tmp_path):
-    (tmp_path / "cmd.json").write_text('{"type":"object","properties":{},"additionalProperties":false}')
-
     # Effector without actions is rejected.
-    doc = _manifest(domain="actuation")
-    doc["contributions"][0].update(kind="effector", payload_schemas={"command": "cmd.json"})
+    doc = _manifest()
+    doc["contributions"][0].update(kind="effector")
     with pytest.raises(PluginManifestError, match="actions"):
         parse_manifest(doc, tmp_path, source="user", precedence=0, host_version="1.0.0")
 
@@ -67,7 +65,7 @@ def test_manifest_enforces_owner_and_uniqueness_for_targets_and_actions(tmp_path
         parse_manifest(doc, tmp_path, source="user", precedence=0, host_version="1.0.0")
 
     # Actions on a decoder are rejected.
-    decoder_doc = _manifest(domain="processing")
+    decoder_doc = _manifest()
     decoder_doc["contributions"][0].update(
         kind="decoder", channel_requirements={}, actions=[{"action_id": "go", "label": "Go"}],
     )
@@ -81,7 +79,7 @@ def test_manifest_enforces_owner_and_uniqueness_for_targets_and_actions(tmp_path
         parse_manifest(doc, tmp_path, source="user", precedence=0, host_version="1.0.0")
 
     # Duplicate target_id on a decoder is rejected.
-    decoder_doc = _manifest(domain="processing")
+    decoder_doc = _manifest()
     decoder_doc["contributions"][0].update(
         kind="decoder", channel_requirements={},
         targets=[{"target_id": 1, "label": "Up"}, {"target_id": 1, "label": "Other"}],
@@ -148,7 +146,7 @@ def test_rest_catalog_and_profiles_round_trip_target_mapping(tmp_path):
     client = TestClient(app)
 
     decoders = client.get("/api/v1/config/plugin-catalog/decoder").json()["data"]
-    cmd10 = next(d for d in decoders if d["selection"]["package_id"] == "OmniBCI.command10_fbcca")
+    cmd10 = next(d for d in decoders if d["selection"]["package_id"] == "omnibci.command10_fbcca")
     assert len(cmd10["targets"]) == 10 and cmd10["targets"][0] == {"target_id": 1, "label": "Up"}
 
     effectors = client.get("/api/v1/config/plugin-catalog/effector").json()["data"]
@@ -341,12 +339,11 @@ def test_version_proposal_preserves_valid_target_mapping_and_rejects_removed_act
     def build_effector_archive(version, actions):
         manifest = {
             "manifest_version": 1,
-            "package": {"id": "arm", "publisher": "acme", "version": version, "api_version": "1", "domain": "actuation"},
+            "package": {"id": "arm", "publisher": "acme", "version": version, "api_version": "1"},
             "contributions": [{
                 "id": "output", "kind": "effector", "entrypoint": "driver:Driver",
                 "display_name": "Arm",
                 "actions": actions,
-                "payload_schemas": {"command": "cmd.json"},
                 "configuration": {"schema": "cfg.json", "schema_version": 1},
             }],
         }
@@ -354,7 +351,6 @@ def test_version_proposal_preserves_valid_target_mapping_and_rejects_removed_act
         with zipfile.ZipFile(dest, "w") as archive:
             archive.writestr("manifest.toml", tomlkit.dumps(manifest))
             archive.writestr("cfg.json", json.dumps({"type": "object", "properties": {}, "additionalProperties": False}))
-            archive.writestr("cmd.json", json.dumps({"type": "object", "properties": {"action": {"type": "string"}}, "required": ["action"], "additionalProperties": False}))
             archive.writestr("driver.py", "pass\n")
         return dest
 

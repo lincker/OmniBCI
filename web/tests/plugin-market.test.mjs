@@ -131,13 +131,13 @@ const elements = (tree) => Array.isArray(tree) ? tree.flatMap(elements)
 const content = (tree) => Array.isArray(tree) ? tree.map(content).join("")
   : React.isValidElement(tree) ? content(tree.props.children) : tree == null || typeof tree === "boolean" ? "" : String(tree);
 
-async function withMarket(action, { empty = false } = {}) {
+async function withMarket(action, { empty = false, contributions = null } = {}) {
   const originalMarket = { ...pluginMarketApi }, originalConfig = { ...pluginConfigApi };
-  const contribution = { kind: "epoch_detector", selection: { package_id: "example.events", version: "1.0.0", contribution_id: "edge-detector" } };
-  pluginMarketApi.installed = async () => empty ? [] : [{ package_id: "example.events", version: "1.0.0", domain: "processing", label: "Event tools",
-    description: "Marker windows", enabled: true, available: true, references: [], contributions: [contribution] }];
-  pluginMarketApi.catalog = async () => empty ? [] : [{ package_id: "example.events", version: "2.0.0", domain: "processing", display_name: "Event tools",
-    repository_id: "official", description: "Marker windows", size: 1024, platforms: [], contributions: [contribution] }];
+  const items = contributions ?? [{ kind: "epoch_detector", selection: { package_id: "example.events", version: "1.0.0", contribution_id: "edge-detector" } }];
+  pluginMarketApi.installed = async () => empty ? [] : [{ package_id: "example.events", version: "1.0.0", label: "Event tools",
+    description: "Marker windows", enabled: true, available: true, references: [], contributions: items }];
+  pluginMarketApi.catalog = async () => empty ? [] : [{ package_id: "example.events", version: "2.0.0", display_name: "Event tools",
+    repository_id: "official", description: "Marker windows", size: 1024, platforms: [], contributions: items }];
   pluginConfigApi.profiles = async () => [];
   const hooks = []; let cursor = 0, dirty = true, tree, effects = [];
   const dispatcher = {
@@ -217,6 +217,26 @@ test("an empty package inventory does not claim the search hid existing versions
   }, { empty: true });
 });
 
+
+test("multi-contribution packages appear under every derived module category", async () => {
+  const contributions = [
+    { kind: "acquisition", selection: { package_id: "example.events", version: "1.0.0", contribution_id: "reader" } },
+    { kind: "trigger", selection: { package_id: "example.events", version: "1.0.0", contribution_id: "trigger" } },
+  ];
+  await withMarket(async (h) => {
+    await h.click("acquisition");
+    assert.match(content(h.tree), /Showing 1 of 1 installed versions/);
+    await h.click("stimulation");
+    assert.match(content(h.tree), /Showing 1 of 1 installed versions/);
+    await h.click("Signal Processing");
+    assert.match(content(h.tree), /Showing 0 of 1 installed versions/);
+    await h.click("Repository");
+    await h.click("acquisition");
+    assert.match(content(h.tree), /Showing 1 of 1 repository versions/);
+    await h.click("stimulation");
+    assert.match(content(h.tree), /Showing 1 of 1 repository versions/);
+  }, { contributions });
+});
 
 test("domain tabs filter exact package versions in installed and repository views", async () => {
   await withMarket(async (h) => {

@@ -19,7 +19,7 @@ const actions = [
   { action_id: "move_down", label: "Move down" },
   { action_id: "confirm", label: "Confirm" },
 ];
-const decoderSelection = { package_id: "OmniBCI.command10_fbcca", contribution_id: "default", version: "0.1.0" };
+const decoderSelection = { package_id: "omnibci.command10_fbcca", contribution_id: "default", version: "0.1.0" };
 const effectorSelection = { package_id: "omnibci.logger", contribution_id: "default", version: "0.1.0" };
 
 function walk(node, visit) {
@@ -154,7 +154,6 @@ test("TargetMappingEditor loads decoder targets and updates bindings on selectio
   pluginConfigApi.catalog = async () => [{
     selection: decoderSelection,
     kind: "decoder",
-    domain: "processing",
     label: "10-command SSVEP FBCCA",
     description: null,
     schema: null,

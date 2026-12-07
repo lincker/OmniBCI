@@ -1,6 +1,7 @@
 """Plugin API v1 construction, built-in contribution loading, and decoder input runtime."""
 from dataclasses import replace
 import inspect
+import json
 from pathlib import Path
 import sys
 from textwrap import dedent
@@ -180,11 +181,14 @@ def test_constructor_size_limit_includes_schema_defaults(monkeypatch):
     load.assert_not_called()
 
 
-def _custom_descriptor(tmp_path, body="self.parameters = parameters; self.resource_root = resource_root"):
+def _custom_descriptor(tmp_path, body="self.parameters = parameters; self.resource_root = resource_root", *, schema=None):
+    config_block = ""
+    if schema is not None:
+        (tmp_path / "config.schema.json").write_text(json.dumps(schema), encoding="utf-8")
+        config_block = '        [contributions.configuration]\n        schema = "config.schema.json"\n        schema_version = 1\n'
     (tmp_path / "manifest.toml").write_text(dedent('''
         manifest_version = 1
         [package]
-        domain = "actuation"
         id = "example"
         publisher = "test"
         version = "1.0.0"
@@ -196,10 +200,7 @@ def _custom_descriptor(tmp_path, body="self.parameters = parameters; self.resour
         [[contributions.actions]]
         action_id = "run"
         label = "Run"
-        [contributions.payload_schemas]
-        command = "command.schema.json"
-    '''), encoding="utf-8")
-    (tmp_path / "command.schema.json").write_text('{"type":"object","properties":{},"additionalProperties":false}')
+    ''') + dedent(config_block), encoding="utf-8")
     (tmp_path / "output.py").write_text(dedent(f'''
         from omnibci.sdk import Effector
         class Output(Effector):
@@ -215,7 +216,11 @@ def _custom_descriptor(tmp_path, body="self.parameters = parameters; self.resour
 
 
 def test_api_one_needs_no_registry_alias_and_copies_parameters(tmp_path):
-    selected = _custom_descriptor(tmp_path)
+    selected = _custom_descriptor(tmp_path, schema={
+        "type": "object",
+        "properties": {"mapping": {"type": "array", "items": {"type": "integer"}}},
+        "additionalProperties": False,
+    })
     parameters = {"mapping": [1, 2]}
     plugin = PluginLoader.instantiate(selected, Effector, parameters=parameters)
     plugin.parameters["mapping"].append(3)
@@ -274,7 +279,7 @@ def test_package_and_contribution_platforms_both_apply(catalog):
 @pytest.mark.parametrize("platforms", [[], "win32", ["windows"], ["linux", "linux"], [1]])
 @pytest.mark.parametrize("section", ["package", "contribution"])
 def test_malformed_platforms_reject_package(tmp_path, platforms, section):
-    package = {"id": "example", "publisher": "test", "version": "1", "domain": "acquisition", "api_version": "1"}
+    package = {"id": "example", "publisher": "test", "version": "1", "api_version": "1"}
     contribution = {"id": "reader", "kind": "acquisition", "entrypoint": "reader:Reader"}
     (package if section == "package" else contribution)["platforms"] = platforms
     (tmp_path / "manifest.toml").write_text(tomlkit.dumps({

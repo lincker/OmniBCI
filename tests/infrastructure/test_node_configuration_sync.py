@@ -47,7 +47,7 @@ class MetadataCatalog:
             self.definitions[kind] = PluginConfiguration(
                 selection=PluginSelection(f"test.{kind}", kind, "1.0.0"), kind=kind,
                 label=kind, description=None,
-                configuration_version=1, domain=_SLOTS[kind].split(".")[0],
+                configuration_version=1,
                 schema={"type": "object", "additionalProperties": False, "properties": properties},
                 available=not server or kind not in {"paradigm", "trigger", "effector"},
             )

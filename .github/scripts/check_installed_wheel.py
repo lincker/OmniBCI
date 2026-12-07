@@ -71,7 +71,7 @@ def main():
         assert sum(1 for _ in pack.iter_cue_frames()) == 40
         assert sum(1 for _ in pack.iter_result_frames()) == 40
     command10 = catalog.resolve_selection(
-        "paradigm", PluginSelection("OmniBCI.command10SSVEP", "default", "0.1.0"),
+        "paradigm", PluginSelection("omnibci.command10_ssvep", "default", "0.1.0"),
     )
     paradigm = PluginLoader.instantiate(command10, sdk.Paradigm, parameters={})
     renderer, trigger = MagicMock(spec=sdk.RenderSurface), MagicMock(spec=sdk.TriggerOutput)
@@ -86,7 +86,7 @@ def main():
         paradigm.teardown()
     assert renderer.release_texture.call_count == 11
     command10_decoder = catalog.resolve_selection(
-        "decoder", PluginSelection("OmniBCI.command10_fbcca", "default", "0.1.0"),
+        "decoder", PluginSelection("omnibci.command10_fbcca", "default", "0.1.0"),
     )
     assert (command10.location / "targets.py").read_bytes() == (command10_decoder.location / "targets.py").read_bytes()
     signal = sdk.SignalInfo(sample_rate=250, channels=(

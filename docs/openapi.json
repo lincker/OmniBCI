@@ -8771,6 +8771,18 @@
             },
             "type": "array",
             "title": "Default Names"
+          },
+          "min_sample_rate": {
+            "anyOf": [
+              {
+                "type": "number",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Sample Rate"
           }
         },
         "type": "object",
@@ -9277,10 +9289,6 @@
       },
       "MarketPackageResponse": {
         "properties": {
-          "domain": {
-            "type": "string",
-            "title": "Domain"
-          },
           "repository_id": {
             "type": "string",
             "title": "Repository Id"
@@ -9338,17 +9346,6 @@
             "type": "array",
             "title": "Platforms"
           },
-          "host_version": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Host Version"
-          },
           "requires": {
             "items": {
               "prefixItems": [
@@ -9369,7 +9366,6 @@
         },
         "type": "object",
         "required": [
-          "domain",
           "repository_id",
           "package_id",
           "version",
@@ -9381,7 +9377,6 @@
           "contributions",
           "api_version",
           "platforms",
-          "host_version",
           "requires"
         ],
         "title": "MarketPackageResponse"
@@ -9706,17 +9701,6 @@
       },
       "PackageVersionResponse": {
         "properties": {
-          "domain": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Domain"
-          },
           "package_id": {
             "type": "string",
             "title": "Package Id"
@@ -9815,7 +9799,6 @@
         },
         "type": "object",
         "required": [
-          "domain",
           "package_id",
           "version",
           "label",
@@ -9884,16 +9867,6 @@
       },
       "PluginConfigurationResponse": {
         "properties": {
-          "domain": {
-            "type": "string",
-            "enum": [
-              "acquisition",
-              "processing",
-              "stimulation",
-              "actuation"
-            ],
-            "title": "Domain"
-          },
           "selection": {
             "$ref": "#/components/schemas/PluginSelectionResponse"
           },
@@ -9987,7 +9960,6 @@
         },
         "type": "object",
         "required": [
-          "domain",
           "selection",
           "kind",
           "label",

@@ -9,8 +9,7 @@ from omnibci.domain.ports.effector import Effector
 from omnibci.infrastructure.actuation.actuator import Actuator
 
 
-COMMAND_SCHEMA = json.loads((Path(__file__).parents[2] /
-    "omnibci/infrastructure/plugins/effectors/logger/command.schema.json").read_text())
+DECLARED_ACTIONS = frozenset({"move_up", "move_down", "move_left", "move_right", "confirm", "cancel"})
 
 
 class _FakeEffector(Effector):
@@ -51,7 +50,7 @@ class _ExplodingEffector(Effector):
 def _actuator_with(effector) -> Actuator:
     a = Actuator(settings_snapshot={})
     a.effector = effector
-    a._command_schema = COMMAND_SCHEMA
+    a._declared_actions = DECLARED_ACTIONS
     return a
 
 
@@ -60,7 +59,7 @@ def test_void_lifecycle_results_do_not_accept_false_as_success(monkeypatch, oper
     effector = _FakeEffector()
     monkeypatch.setattr(effector, operation, lambda *args: False)
     actuator = Actuator(settings_snapshot={})
-    actuator._command_schema = COMMAND_SCHEMA
+    actuator._declared_actions = DECLARED_ACTIONS
     monkeypatch.setattr(actuator, "_load_effector", lambda: effector)
     if operation != "setup":
         actuator.setup()
@@ -99,7 +98,6 @@ class TestLifecycle:
                 id = "user-device"
                 publisher = "alice"
                 version = "1.0.0"
-                domain = "actuation"
                 api_version = "1"
                 [[contributions]]
                 id = "default"
@@ -109,17 +107,12 @@ class TestLifecycle:
                 [[contributions.actions]]
                 action_id = "grip"
                 label = "Grip"
-                [contributions.payload_schemas]
-                command = "command.schema.json"
                 [contributions.configuration]
                 schema = "schema.json"
                 schema_version = 1
                 """
             ),
             encoding="utf-8",
-        )
-        (package_dir / "command.schema.json").write_text(
-            '{"type":"object","properties":{"action":{"type":"string","minLength":1},"confidence":{"type":"number","minimum":0,"maximum":1}},"required":["action"],"additionalProperties":false}'
         )
         (package_dir / "schema.json").write_text('{"type":"object","properties":{},"additionalProperties":false}')
         (package_dir / "driver.py").write_text(
@@ -248,3 +241,33 @@ class TestLifecycle:
             a.setup()
         a.teardown()
         assert a.effector is None
+
+
+@pytest.mark.parametrize("payload,expected", [
+    ({"action": "move_up"}, {"action": "move_up"}),
+    ({"action": "move_up", "confidence": 0.0}, {"action": "move_up", "confidence": 0.0}),
+    ({"action": "move_up", "confidence": 0.7}, {"action": "move_up", "confidence": 0.7}),
+    ({"action": "move_up", "confidence": 1.0}, {"action": "move_up", "confidence": 1.0}),
+])
+def test_actuator_executes_declared_actions_with_optional_confidence(payload, expected):
+    eff = _FakeEffector()
+    a = _actuator_with(eff)
+    a.execute(payload)
+    assert eff.calls == [("execute", expected)]
+
+
+@pytest.mark.parametrize("bad_payload", [
+    {"action": "undeclared"},
+    {"action": "move_up", "confidence": None},
+    {"action": "move_up", "confidence": -0.1},
+    {"action": "move_up", "confidence": 1.1},
+    {"action": "move_up", "confidence": float("nan")},
+    {"action": "move_up", "confidence": True},
+    {"action": "move_up", "extra": 1},
+])
+def test_actuator_rejects_undeclared_actions_and_invalid_confidence(bad_payload):
+    eff = _FakeEffector()
+    a = _actuator_with(eff)
+    with pytest.raises((TypeError, ValueError)):
+        a.execute(bad_payload)
+    assert eff.calls == []

@@ -10,19 +10,19 @@ def section_settings(settings, section):
 
 
 _BUILTIN_ALIASES: dict[tuple[str, str], tuple[str, str]] = {
-    ("acquisition", "file_reader"): ("OmniBCI.file_reader", "default"),
-    ("acquisition", "neuroscan_curry8_reader"): ("OmniBCI.neuroscan_curry8_reader", "default"),
-    ("trigger", "neuroscan_curry8_trigger"): ("OmniBCI.neuroscan_curry8_reader", "trigger"),
-    ("acquisition", "neuroscan_scan45_reader"): ("OmniBCI.neuroscan_scan45_reader", "default"),
-    ("trigger", "neuroscan_scan45_trigger"): ("OmniBCI.neuroscan_scan45_reader", "trigger"),
-    ("decoder", "THUBCI_SSVEP_classic40CCA"): ("OmniBCI.classic40_cca", "default"),
-    ("decoder", "THUBCI_SSVEP_classic40FBCCA"): ("OmniBCI.classic40_fbcca", "default"),
-    ("decoder", "COMMAND10_SSVEP_FBCCA"): ("OmniBCI.command10_fbcca", "default"),
+    ("acquisition", "file_reader"): ("omnibci.file_reader", "default"),
+    ("acquisition", "neuroscan_curry8_reader"): ("omnibci.neuroscan_curry8_reader", "default"),
+    ("trigger", "neuroscan_curry8_trigger"): ("omnibci.neuroscan_curry8_reader", "trigger"),
+    ("acquisition", "neuroscan_scan45_reader"): ("omnibci.neuroscan_scan45_reader", "default"),
+    ("trigger", "neuroscan_scan45_trigger"): ("omnibci.neuroscan_scan45_reader", "trigger"),
+    ("decoder", "THUBCI_SSVEP_classic40CCA"): ("omnibci.classic40_cca", "default"),
+    ("decoder", "THUBCI_SSVEP_classic40FBCCA"): ("omnibci.classic40_fbcca", "default"),
+    ("decoder", "COMMAND10_SSVEP_FBCCA"): ("omnibci.command10_fbcca", "default"),
     ("epoch_detector", "DEFAULT_EPOCH_DETECTOR"): ("omnibci.default_epoch_detector", "default"),
     ("filter", "BASELINE_CORRECTION"): ("omnibci.baseline_correction", "default"),
     ("effector", "logger"): ("omnibci.logger", "default"),
-    ("paradigm", "STIMULATION_THUBCI_SSVEP_classic40"): ("OmniBCI.classic40SSVEP", "default"),
-    ("paradigm", "STIMULATION_COMMAND10_SSVEP"): ("OmniBCI.command10SSVEP", "default"),
+    ("paradigm", "STIMULATION_THUBCI_SSVEP_classic40"): ("omnibci.classic40_ssvep", "default"),
+    ("paradigm", "STIMULATION_COMMAND10_SSVEP"): ("omnibci.command10_ssvep", "default"),
 }
 
 
@@ -106,10 +106,9 @@ def output_payload_files(document):
         kind = contribution.get("kind")
         if not isinstance(kind, str):
             continue
-        fields = {"paradigm": ("trial", "result"), "effector": ("command",)}.get(kind, ())
-        if fields and "payload_schemas" not in contribution:
-            name = f"payload-{index}.schema.json"
-            contribution["payload_schemas"] = dict.fromkeys(fields, name)
+        if kind == "paradigm" and "trial_schema" not in contribution:
+            name = f"trial-{index}.schema.json"
+            contribution["trial_schema"] = name
             files[name] = json.dumps({"type": "object", "properties": {}, "additionalProperties": False})
         if kind == "effector" and "actions" not in contribution:
             contribution["actions"] = [{"action_id": "run", "label": "Run"}]
@@ -126,7 +125,7 @@ def package_archive(tmp_path, version="1.0.0", *, properties=None, schema_versio
     publisher, name = package_id.split(".")
     manifest = {
         "manifest_version": 1,
-        "package": {"id": name, "publisher": publisher, "version": version, "api_version": "1", "domain": "actuation"},
+        "package": {"id": name, "publisher": publisher, "version": version, "api_version": "1"},
         "contributions": [{"id": "output", "kind": "effector",
                            "entrypoint": "driver:Driver", "display_name": "Test output",
                            "configuration": {"schema": "configuration.schema.json", "schema_version": schema_version}}],

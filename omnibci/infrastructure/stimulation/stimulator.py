@@ -69,7 +69,7 @@ class _NoTrigger(TriggerEmitter):
 class Stimulator:
     def __init__(self, *, settings_snapshot: dict) -> None:
         self._snapshot = deepcopy(settings_snapshot)
-        self._payload_schemas = {}
+        self._trial_schema = None
         self.paradigm: Paradigm | None    = None
         self.trigger:  TriggerEmitter | None = None
         self._loop:    RenderLoop | None  = None
@@ -100,7 +100,9 @@ class Stimulator:
         loaded = load_configured_plugin_bundle(
             self._snapshot, "stimulation.paradigm", "paradigm", Paradigm,
         )
-        self._payload_schemas = dict(loaded.payload_schemas)
+        if loaded.trial_schema is None:
+            raise RuntimeError("Paradigm requires a declared trial_schema")
+        self._trial_schema = dict(loaded.trial_schema)
         return loaded.instance
 
     # ── Internal setup ─────────────────────────────────────────────────────
@@ -197,7 +199,9 @@ class Stimulator:
         self._check_owner()
         if self.paradigm is None:
             raise RuntimeError("Stimulation paradigm has not been initialized")
-        payload = validate_parameters(self._payload_schemas["trial"], parameters, apply_defaults=False)
+        if self._trial_schema is None:
+            raise RuntimeError("Stimulation trial schema has not been prepared")
+        payload = validate_parameters(self._trial_schema, parameters, apply_defaults=False)
         self._require_none(self.paradigm.present_trial(payload), "Paradigm.present_trial")
 
     @property
@@ -215,5 +219,19 @@ class Stimulator:
         self._check_owner()
         if self.paradigm is None:
             raise RuntimeError("Stimulation paradigm has not been initialized")
-        payload = validate_parameters(self._payload_schemas["result"], result, apply_defaults=False)
+        from collections.abc import Mapping
+        from omnibci.domain.classification import MAX_SAFE_TARGET_ID, _normalize_confidence
+        if not isinstance(result, Mapping):
+            raise ValueError("Feedback payload must be a mapping")
+        unknown = sorted(set(result) - {"target_id", "confidence"})
+        if unknown:
+            raise ValueError(f"Unknown feedback fields: {', '.join(map(str, unknown))}")
+        target_id = result.get("target_id")
+        if type(target_id) is not int or not 0 <= target_id <= MAX_SAFE_TARGET_ID:
+            raise ValueError(f"target_id must be an integer between 0 and {MAX_SAFE_TARGET_ID}")
+        payload: dict[str, object] = {"target_id": target_id}
+        if "confidence" in result:
+            confidence = _normalize_confidence(result["confidence"])
+            if confidence is not None:
+                payload["confidence"] = confidence
         self._require_none(self.paradigm.present_result(payload), "Paradigm.present_result")

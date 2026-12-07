@@ -165,7 +165,7 @@ def test_selected_effector_keeps_host_revision_private():
 def test_trigger_constructor_does_not_receive_host_revision(monkeypatch):
     selected = _output_binding("stimulation.trigger", "trigger", "neuroscan_scan45_trigger")
     descriptor = PluginCatalog().resolve_selection("trigger", builtin_selection("trigger", "neuroscan_scan45_trigger"))
-    assert descriptor.package.domain == "acquisition"
+    assert not hasattr(descriptor.package, "domain")
     monkeypatch.setattr(sys, "platform", "win32")
     loader = Mock()
     load_configured_plugin(prepared_snapshot({"PLUGINS.bindings": [selected], "CONFIG.module_revisions": {

@@ -23,11 +23,11 @@ const sampleDef = {
   kind: "acquisition",
   label: "File Playback",
   available: true,
-  selection: { package_id: "OmniBCI.file_reader", contribution_id: "default", version: "0.1.0" },
+  selection: { package_id: "omnibci.file_reader", contribution_id: "default", version: "0.1.0" },
   schema: {
     type: "object",
     required: ["data_file_path"],
-    properties: { data_file_path: { type: "string", default: "", "x-widget": "file-path" } },
+    properties: { data_file_path: { type: "string", default: "", format: "path" } },
   },
 };
 
@@ -297,7 +297,7 @@ test("opening processing decoder auto-initializes default epoch detector when un
     kind: "decoder",
     label: "Classic 40 CCA",
     available: true,
-    selection: { package_id: "OmniBCI.classic40_cca", contribution_id: "default", version: "0.1.0" },
+    selection: { package_id: "omnibci.classic40_cca", contribution_id: "default", version: "0.1.0" },
     schema: { type: "object", properties: {} },
   };
   const detectorDef = {
@@ -395,14 +395,14 @@ test("filter chain supports adding two instances without closing drawer and reor
     kind: "filter",
     label: "Bandpass Filter",
     available: true,
-    selection: { package_id: "OmniBCI.bandpass", contribution_id: "default", version: "0.1.0" },
+    selection: { package_id: "omnibci.bandpass", contribution_id: "default", version: "0.1.0" },
     schema: { type: "object", properties: { low_hz: { type: "number" } } },
   };
   let entries = {
     "processing.filters": {
       profile: null,
       selection: filterDef.selection,
-      plugin: JSON.stringify(["OmniBCI.bandpass", "default", "0.1.0"]),
+      plugin: JSON.stringify(["omnibci.bandpass", "default", "0.1.0"]),
       name: "",
       parameters: { low_hz: 4 },
       processingInput: null,

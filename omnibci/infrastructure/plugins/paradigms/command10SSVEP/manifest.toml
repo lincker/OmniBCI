@@ -2,11 +2,10 @@
 manifest_version = 1
 
 [package]
-domain = "stimulation"
-id = "command10SSVEP"
+id = "command10_ssvep"
 version = "0.1.0"
 api_version = "1"
-publisher = "OmniBCI"
+publisher = "omnibci"
 
 [[contributions]]
 id = "default"
@@ -14,6 +13,7 @@ kind = "paradigm"
 entrypoint = "paradigm:Command10SSVEP"
 display_name = "10-command SSVEP"
 description = "Four direction targets with A/B/C and X/Y/Z command targets at fixed 60 Hz."
+trial_schema = "trial.schema.json"
 
 [contributions.controls.n_trials]
 label = "Trial count"
@@ -35,7 +35,3 @@ payload_key = "cue_target_id"
 [contributions.configuration]
 schema = "default.schema.json"
 schema_version = 1
-
-[contributions.payload_schemas]
-trial = "trial.schema.json"
-result = "result.schema.json"

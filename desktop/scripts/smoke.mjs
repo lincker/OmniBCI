@@ -144,7 +144,7 @@ try {
   await new Promise((resolve, reject) => probe.close(error => error ? reject(error) : resolve()));
   await page.getByRole("button", { name: "Stimulation · Configure", exact: true }).click();
   const paradigm = (await api("/config/plugin-catalog/paradigm")).body.data
-    .find(item => item.selection.package_id === "OmniBCI.classic40SSVEP" && item.selection.contribution_id === "default");
+    .find(item => item.selection.package_id === "omnibci.classic40_ssvep" && item.selection.contribution_id === "default");
   assert.ok(paradigm?.available, "The bundled Classic40 paradigm must be available");
   await page.getByRole("combobox", { name: /^Plugin and version/ }).selectOption(JSON.stringify([
     paradigm.selection.package_id, paradigm.selection.contribution_id, paradigm.selection.version,
@@ -215,7 +215,7 @@ try {
   await page.getByRole("button", { name: "Signal processing · Configure", exact: true }).click();
   await page.getByRole("heading", { name: "Decoder", exact: true }).waitFor();
   const decoder = (await api("/config/plugin-catalog/decoder")).body.data
-    .find(item => item.selection.package_id === "OmniBCI.classic40_cca" && item.selection.contribution_id === "default");
+    .find(item => item.selection.package_id === "omnibci.classic40_cca" && item.selection.contribution_id === "default");
   assert.ok(decoder?.available, "The bundled CCA decoder must be available");
   await page.getByRole("combobox", { name: /^Plugin and version/ }).selectOption(JSON.stringify([
     decoder.selection.package_id, decoder.selection.contribution_id, decoder.selection.version,

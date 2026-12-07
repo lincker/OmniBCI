@@ -35,6 +35,10 @@ def test_effector_action_round_trip_and_validation():
     for bad in (
         {"action_id": "", "label": "Up"},
         {"action_id": " move_up", "label": "Up"},
+        {"action_id": "Move_Up", "label": "Up"},
+        {"action_id": "_leading", "label": "Up"},
+        {"action_id": "-leading", "label": "Up"},
+        {"action_id": "a" * 65, "label": "Up"},
         {"action_id": "move_up", "label": ""},
         {"action_id": "move_up", "label": "Up", "description": "  "},
         {"action_id": "move_up", "label": "Up", "extra": True},

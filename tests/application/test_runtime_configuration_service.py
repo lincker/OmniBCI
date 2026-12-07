@@ -653,7 +653,7 @@ def test_acquisition_can_be_selected_and_started_without_other_modules(mod_profi
     _accept_plan(mod_profiles, rt, plan)
     snapshot = accepted_runtime_settings(profiles=mod_profiles)
     assert [item["slot"] for item in snapshot["PLUGINS.bindings"]] == ["acquisition.source"]
-    assert source_id_for(snapshot) == "OmniBCI.neuroscan_scan45_reader/default@0.1.0"
+    assert source_id_for(snapshot) == "omnibci.neuroscan_scan45_reader/default@0.1.0"
     assert "ACQUISITION.signal_source" not in snapshot
 
 

@@ -2,11 +2,10 @@
 manifest_version = 1
 
 [package]
-domain = "processing"
 id = "command10_fbcca"
 version = "0.1.0"
 api_version = "1"
-publisher = "OmniBCI"
+publisher = "omnibci"
 
 [[contributions]]
 id = "default"
@@ -19,6 +18,7 @@ description = "Training-free FBCCA for the Command10 paradigm's fixed target IDs
 description = "Select posterior EEG channels such as O1, Oz, O2 or parieto-occipital channels. Names and order are configurable; EEG sampling must be at least 200 Hz."
 signal_type = "eeg"
 min_count = 1
+min_sample_rate = 200
 required_names = []
 default_names = []
 

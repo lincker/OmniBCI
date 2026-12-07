@@ -29,7 +29,6 @@ def artifacts(tmp_path):
     archive = package_archive(tmp_path)
     key = Ed25519PrivateKey.generate()
     index = _index(archive.read_bytes())
-    index["packages"][0]["domain"] = "actuation"
     index["packages"][0]["contributions"] = [{"id": "output", "kind": "effector"}]
     store = ManagedPluginPackageStore(tmp_path / "plugins")
     return store, archive, key, index
@@ -358,7 +357,6 @@ def test_cross_source_retries_preserve_enablement_and_reject_conflicting_bytes(a
     changed = package_archive(tmp_path, code="changed = True\n")
     if first == "local":
         index = _index(changed.read_bytes())
-        index["packages"][0]["domain"] = "actuation"
         index["packages"][0]["contributions"] = [{"id": "output", "kind": "effector"}]
         repository._opener.routes = {_URL: _signed(index, key), _DOWNLOAD: changed.read_bytes()}
     with pytest.raises(PluginPackageError, match="different|conflict|immutable"):

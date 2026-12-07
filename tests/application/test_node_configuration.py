@@ -56,7 +56,7 @@ class LocalCatalog:
         self.calls = []
         self.definitions = {
             kind: PluginConfiguration(
-                selection=binding(kind).selection, kind=kind, domain=SLOTS[kind].split(".")[0],
+                selection=binding(kind).selection, kind=kind,
                 label=kind, description=None, available=True, configuration_version=1,
                 schema={"type": "object", "properties": {}, "additionalProperties": False},
             ) for kind in kinds

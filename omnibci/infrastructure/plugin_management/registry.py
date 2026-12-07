@@ -7,12 +7,16 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import logging
 from pathlib import Path
 import threading
 
+from omnibci.application.plugin_management.identity import is_valid_package_id, is_valid_version
 from omnibci.application.plugin_management.packages import PluginPackageError, PluginPackageStorageError
 from omnibci.infrastructure.plugin_management.paths import managed_package_path
 from omnibci.infrastructure.storage import atomic_write, file_lock
+
+logger = logging.getLogger(__name__)
 
 
 class InstalledPackageRegistry:
@@ -47,7 +51,7 @@ class InstalledPackageRegistry:
             for item in document["enabled"]:
                 if not isinstance(item, dict) or item.keys() != {"package_id", "version"}:
                     raise ValueError("invalid enabled package identity")
-                managed_package_path(self.root / "packages", item["package_id"], item["version"])
+                managed_package_path(self.root / "packages", item["package_id"], item["version"], allow_legacy=True)
                 pair = (item["package_id"], item["version"])
                 if pair in enabled:
                     raise ValueError("duplicate enabled package")
@@ -95,6 +99,13 @@ def enabled_package_directories(plugin_dir: Path) -> list[Path]:
     registry = InstalledPackageRegistry(plugin_dir)
     paths = []
     for package_id, version in sorted(registry.read()):
+        if not (is_valid_package_id(package_id) and is_valid_version(version)):
+            logger.warning(
+                "Skipping incompatible pre-v1 enabled plugin %s@%s; disable or remove it",
+                package_id,
+                version,
+            )
+            continue
         path = managed_package_path(registry.root / "packages", package_id, version)
         if not path.is_dir():
             raise PluginPackageStorageError(f"Enabled package is missing: {package_id}@{version}")

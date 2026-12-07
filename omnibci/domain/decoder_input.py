@@ -1,6 +1,7 @@
 """Plugin-owned requirements for the final ordered decoder input channels."""
 from collections.abc import Sequence
 from dataclasses import dataclass
+import math
 
 from omnibci.domain.signal_info import ChannelDescriptor, record
 
@@ -23,6 +24,7 @@ class DecoderChannelRequirements:
     min_count: int = 1
     required_names: tuple[str, ...] = ()
     default_names: tuple[str, ...] = ()
+    min_sample_rate: float | None = None
 
     def __post_init__(self) -> None:
         for field in ("description", "signal_type"):
@@ -33,6 +35,16 @@ class DecoderChannelRequirements:
                 object.__setattr__(self, field, value.strip())
         if type(self.min_count) is not int or self.min_count < 1:
             raise ValueError("min_count must be a positive integer")
+        if self.min_sample_rate is not None:
+            if isinstance(self.min_sample_rate, bool) or not isinstance(self.min_sample_rate, (int, float)):
+                raise ValueError("min_sample_rate must be a positive finite number")
+            try:
+                rate = float(self.min_sample_rate)
+            except OverflowError as exc:
+                raise ValueError("min_sample_rate must be a positive finite number") from exc
+            if not math.isfinite(rate) or rate <= 0:
+                raise ValueError("min_sample_rate must be a positive finite number")
+            object.__setattr__(self, "min_sample_rate", rate)
         for field in ("required_names", "default_names"):
             object.__setattr__(self, field, _names(getattr(self, field), field))
         if self.default_names:
@@ -62,3 +74,20 @@ class DecoderChannelRequirements:
         missing = [name for name in self.required_names if name not in names]
         if missing:
             raise ValueError("Decoder input is missing required channels: " + ", ".join(missing))
+
+    def validate_sample_rate(self, sample_rate: int | float) -> None:
+        """Validate the mapped source sample rate against min_sample_rate when declared."""
+        if self.min_sample_rate is None:
+            return
+        if isinstance(sample_rate, bool) or not isinstance(sample_rate, (int, float)):
+            raise ValueError("sample_rate must be a positive finite number")
+        try:
+            rate = float(sample_rate)
+        except OverflowError as exc:
+            raise ValueError("sample_rate must be a positive finite number") from exc
+        if not math.isfinite(rate) or rate <= 0:
+            raise ValueError("sample_rate must be a positive finite number")
+        if rate < self.min_sample_rate:
+            raise ValueError(
+                f"Decoder requires a sample rate of at least {self.min_sample_rate:g} Hz; got {rate:g} Hz"
+            )

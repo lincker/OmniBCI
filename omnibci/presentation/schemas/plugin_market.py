@@ -11,7 +11,6 @@ class MarketContributionResponse(BaseModel):
 
 
 class MarketPackageResponse(BaseModel):
-    domain: str
     repository_id: str
     package_id: str
     version: str
@@ -23,7 +22,6 @@ class MarketPackageResponse(BaseModel):
     contributions: list[MarketContributionResponse]
     api_version: str | None
     platforms: list[str]
-    host_version: str | None
     requires: list[tuple[str, str]]
 
 

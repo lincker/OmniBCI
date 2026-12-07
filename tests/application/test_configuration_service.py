@@ -871,7 +871,7 @@ def test_idle_status_reads_configuration_queries(consumer_profiles):
 
     engine = SimpleNamespace(applied_snapshot=None, is_engine_ready=False)
     view = _RuntimeSettings(engine, _queries(consumer_profiles))
-    assert source_id_for(view) == "OmniBCI.file_reader/default@0.1.0"
+    assert source_id_for(view) == "omnibci.file_reader/default@0.1.0"
 
 
 def test_planner_uses_queries_for_revision_and_plugin_apply_hints(consumer_profiles):
@@ -943,7 +943,7 @@ def test_signal_setup_uses_queries_for_selected_profiles(consumer_profiles):
     acquisition = SimpleNamespace(cached_descriptor_for=lambda binding: None)
     svc = SignalSetupService(_queries(consumer_profiles), engine, acquisition, None)
     state = svc.read()
-    assert state["selected_source_id"] == "OmniBCI.file_reader/default@0.1.0"
+    assert state["selected_source_id"] == "omnibci.file_reader/default@0.1.0"
     assert not state["readiness"]["ready"]
 
 

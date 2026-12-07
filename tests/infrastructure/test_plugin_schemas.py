@@ -24,7 +24,7 @@ SCHEMA = {
 
 def package(tmp_path, **configuration):
     manifest = {"manifest_version": 1, "package": {
-        "id": "example", "publisher": "test", "version": "1", "api_version": "1", "domain": "actuation",
+        "id": "example", "publisher": "test", "version": "1", "api_version": "1",
     }, "contributions": [{
         "id": "output", "kind": "effector", "entrypoint": "output:Output",
         "configuration": configuration or {"schema": "default.schema.json", "schema_version": 1},
@@ -52,7 +52,7 @@ def test_all_builtins_own_valid_defaults_for_their_required_parameters():
 @pytest.mark.parametrize("alias", ["file_reader", "neuroscan_curry8_reader"])
 def test_observed_sources_preserve_optional_expectations_without_an_invented_baseline(alias):
     catalog = PluginCatalog({"effector": lambda: [PluginRoot(vendor_plugins_dir(), "builtin", 100)]})
-    schema = catalog.resolve_selection("acquisition", PluginSelection(f"OmniBCI.{alias}", "default", "0.1.0")).configuration_schema
+    schema = catalog.resolve_selection("acquisition", PluginSelection(f"omnibci.{alias}", "default", "0.1.0")).configuration_schema
     defaults = validate_parameters(schema, {})
     assert not {"sample_rate", "channel_count"} & defaults.keys()
     saved = validate_parameters(schema, {"sample_rate": 500, "channel_count": 33})
@@ -62,7 +62,7 @@ def test_observed_sources_preserve_optional_expectations_without_an_invented_bas
 
 def test_scan45_retains_required_stream_dimensions_and_defaults():
     catalog = PluginCatalog({"effector": lambda: [PluginRoot(vendor_plugins_dir(), "builtin", 100)]})
-    schema = catalog.resolve_selection("acquisition", PluginSelection("OmniBCI.neuroscan_scan45_reader", "default", "0.1.0")).configuration_schema
+    schema = catalog.resolve_selection("acquisition", PluginSelection("omnibci.neuroscan_scan45_reader", "default", "0.1.0")).configuration_schema
     assert {"sample_rate", "channel_count"} <= set(schema["required"])
     defaults = validate_parameters(schema, {})
     assert defaults["sample_rate"] == 1000
@@ -70,7 +70,7 @@ def test_scan45_retains_required_stream_dimensions_and_defaults():
 
 
 def test_curry8_labels_are_optional_and_preserve_all_native_rows():
-    schema = PluginCatalog().resolve_selection("acquisition", PluginSelection("OmniBCI.neuroscan_curry8_reader", "default", "0.1.0")).configuration_schema
+    schema = PluginCatalog().resolve_selection("acquisition", PluginSelection("omnibci.neuroscan_curry8_reader", "default", "0.1.0")).configuration_schema
     assert "channel_labels" not in validate_parameters(schema, {})
     labels = ["PZ", "PO5", "PO3", "POZ", "PO4", "PO6", "O1", "OZ", "O2", "Trigger"]
     assert validate_parameters(schema, {"channel_count": 10, "channel_labels": labels})["channel_labels"] == labels
@@ -81,14 +81,14 @@ def test_curry8_labels_are_optional_and_preserve_all_native_rows():
 
 @pytest.mark.parametrize("labels", ["OZ,Trigger", None, ["OZ", 1], [True, "Trigger"]])
 def test_curry8_labels_require_an_array_of_strings(labels):
-    schema = PluginCatalog().resolve_selection("acquisition", PluginSelection("OmniBCI.neuroscan_curry8_reader", "default", "0.1.0")).configuration_schema
+    schema = PluginCatalog().resolve_selection("acquisition", PluginSelection("omnibci.neuroscan_curry8_reader", "default", "0.1.0")).configuration_schema
     with pytest.raises(PluginSchemaError, match="channel_labels.*must be"):
         validate_parameters(schema, {"channel_labels": labels})
 
 
 @pytest.mark.parametrize("alias", ["file_reader", "neuroscan_curry8_reader", "neuroscan_scan45_reader"])
 def test_acquisition_schemas_use_channel_count_and_reject_the_old_parameter(alias):
-    schema = PluginCatalog().resolve_selection("acquisition", PluginSelection(f"OmniBCI.{alias}", "default", "0.1.0")).configuration_schema
+    schema = PluginCatalog().resolve_selection("acquisition", PluginSelection(f"omnibci.{alias}", "default", "0.1.0")).configuration_schema
     assert "channel_count" in schema["properties"]
     assert "channel_number" not in schema["properties"]
     assert validate_parameters(schema, {"channel_count": 33})["channel_count"] == 33
@@ -158,46 +158,61 @@ def _payload_binding(slot, kind, alias):
     ).to_dict()
 
 
-def _parse_payload_package(tmp_path, kind, declaration):
+def _parse_trial_package(tmp_path, kind, trial_schema):
     from omnibci.infrastructure.plugin_management.manifest import parse_manifest
     from tests.infrastructure.test_package_installer import _manifest
 
     document = _manifest()
     contribution = document["contributions"][0]
     contribution["kind"] = kind
-    if declaration is not None:
-        contribution["payload_schemas"] = declaration
-    if kind == "decoder":
-        contribution["channel_requirements"] = {}
+    if trial_schema is not None:
+        contribution["trial_schema"] = trial_schema
     if kind == "effector":
         contribution["actions"] = [{"action_id": "run", "label": "Run"}]
     return parse_manifest(document, tmp_path, source="user", precedence=0, host_version="1.0.0")
 
 
-@pytest.mark.parametrize("kind,fields", [("paradigm", ("trial", "result")), ("effector", ("command",))])
-def test_payload_schema_paths_are_static_local_role_declarations(tmp_path, kind, fields):
-    (tmp_path / "payload.json").write_text(json.dumps(TRIAL_SCHEMA))
+def test_paradigm_trial_schema_path_is_static_local_role_declaration(tmp_path):
+    (tmp_path / "trial.json").write_text(json.dumps(TRIAL_SCHEMA))
     (tmp_path / "driver.py").write_text("raise AssertionError('Static validation imported code')\n")
-    descriptor, = _parse_payload_package(tmp_path, kind, dict.fromkeys(fields, "payload.json"))
-    assert set(descriptor.payload_schemas) == set(fields)
-    assert all(schema == TRIAL_SCHEMA for schema in descriptor.payload_schemas.values())
+    descriptor, = _parse_trial_package(tmp_path, "paradigm", "trial.json")
+    assert descriptor.trial_schema == TRIAL_SCHEMA
 
 
-@pytest.mark.parametrize("kind,declaration", [
-    ("paradigm", None), ("paradigm", {}), ("paradigm", {"trial": "payload.json"}),
-    ("paradigm", {"trial": "payload.json", "result": "payload.json", "command": "payload.json"}),
-    ("effector", None), ("effector", {}), ("effector", {"result": "payload.json"}),
-])
-def test_output_roles_require_exact_payload_schema_declarations(tmp_path, kind, declaration):
-    (tmp_path / "payload.json").write_text(json.dumps(TRIAL_SCHEMA))
+@pytest.mark.parametrize("declaration", [None, "", 1, {"trial": "trial.json"}])
+def test_paradigm_requires_a_string_trial_schema_declaration(tmp_path, declaration):
+    (tmp_path / "trial.json").write_text(json.dumps(TRIAL_SCHEMA))
+    with pytest.raises(PluginManifestError, match="trial_schema"):
+        _parse_trial_package(tmp_path, "paradigm", declaration)
+
+
+def test_trial_schema_rejects_path_format(tmp_path):
+    bad_trial = {
+        "type": "object",
+        "properties": {"cue_file": {"type": "string", "format": "path"}},
+        "additionalProperties": False,
+    }
+    (tmp_path / "trial.json").write_text(json.dumps(bad_trial))
+    with pytest.raises(PluginManifestError, match="format"):
+        _parse_trial_package(tmp_path, "paradigm", "trial.json")
+
+
+def test_legacy_payload_schemas_field_is_rejected(tmp_path):
+    from omnibci.infrastructure.plugin_management.manifest import parse_manifest
+    from tests.infrastructure.test_package_installer import _manifest
+
+    (tmp_path / "trial.json").write_text(json.dumps(TRIAL_SCHEMA))
+    document = _manifest()
+    document["contributions"][0].update(kind="paradigm", payload_schemas={"trial": "trial.json"})
     with pytest.raises(PluginManifestError, match="payload_schemas"):
-        _parse_payload_package(tmp_path, kind, declaration)
+        parse_manifest(document, tmp_path, source="user", precedence=0, host_version="1.0.0")
 
 
-@pytest.mark.parametrize("kind", ["acquisition", "trigger", "decoder", "filter", "epoch_detector"])
-def test_other_roles_cannot_declare_runtime_payload_schemas(tmp_path, kind):
-    with pytest.raises(PluginManifestError, match="payload_schemas"):
-        _parse_payload_package(tmp_path, kind, {})
+@pytest.mark.parametrize("kind", ["acquisition", "trigger", "decoder", "filter", "epoch_detector", "effector"])
+def test_other_roles_cannot_declare_trial_schema(tmp_path, kind):
+    (tmp_path / "trial.json").write_text(json.dumps(TRIAL_SCHEMA))
+    with pytest.raises(PluginManifestError, match="trial_schema"):
+        _parse_trial_package(tmp_path, kind, "trial.json")
 
 
 @pytest.mark.parametrize("path,contents", [
@@ -206,11 +221,11 @@ def test_other_roles_cannot_declare_runtime_payload_schemas(tmp_path, kind):
     ("payload.json", '{"$ref":"https://example.test/schema"}'),
     ("payload.json", " " * (1024 * 1024 + 1)),
 ], ids=["parent", "absolute", "backslash", "missing", "duplicate-key", "external-reference", "oversize"])
-def test_payload_schemas_reuse_bounded_local_schema_validation(tmp_path, path, contents):
+def test_trial_schema_reuses_bounded_local_schema_validation(tmp_path, path, contents):
     if contents is not None:
         (tmp_path / "payload.json").write_text(contents)
-    with pytest.raises(PluginManifestError, match="payload_schemas"):
-        _parse_payload_package(tmp_path, "effector", {"command": path})
+    with pytest.raises(PluginManifestError, match="trial_schema"):
+        _parse_trial_package(tmp_path, "paradigm", path)
 
 
 def _stimulator():
@@ -240,7 +255,7 @@ def test_stimulation_dispatches_copied_objects_to_only_the_v1_method(method, val
     ("present_trial", None), ("present_trial", 1), ("present_trial", {}),
     ("present_trial", {"event_id": True}), ("present_trial", {"event_id": -1}),
     ("present_trial", {"event_id": 41}), ("present_trial", {"event_id": 1, "revision": "private"}),
-    ("present_result", 3), ("present_result", {"target_id": 0}),
+    ("present_result", 3), ("present_result", {"target_id": -1}),
     ("present_result", {"target_id": 1.5}), ("present_result", {"target_id": True}),
 ])
 def test_stimulation_rejects_bad_payloads_before_the_plugin_callback(method, value):

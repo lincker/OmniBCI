@@ -16,7 +16,6 @@ class PluginConfiguration:
     schema: dict | None
     configuration_version: int | None
     available: bool
-    domain: str
     controls: dict = field(default_factory=dict)
     channel_requirements: DecoderChannelRequirements | None = None
     targets: tuple[DecoderTarget, ...] = ()

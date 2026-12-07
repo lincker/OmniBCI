@@ -127,8 +127,19 @@ export function PluginMarket({ runtimeBusy = false, onBusyChange, onDirtyChange,
   const matches = (text: string) => text.toLowerCase().includes(query.trim().toLowerCase());
   const capabilities = (item: InstalledPackage | MarketPackage) => item.contributions
     .map((part) => `${part.kind} ${kindLabel(part.kind)} ${part.selection.contribution_id}`).join(" ");
-  const displayedInstalled = installed.filter((item) => (domain === "all" || item.domain === domain) && matches(`${item.package_id} ${item.label} ${item.version} ${item.description ?? ""} ${capabilities(item)}`));
-  const displayedCatalog = catalog.filter((item) => (domain === "all" || item.domain === domain) && matches(`${item.package_id} ${item.display_name} ${item.version} ${item.description ?? ""} ${capabilities(item)}`));
+  const moduleForKind: Record<string, ConfigurationModule> = {
+    acquisition: "acquisition",
+    decoder: "processing",
+    epoch_detector: "processing",
+    filter: "processing",
+    paradigm: "stimulation",
+    trigger: "stimulation",
+    effector: "actuation",
+  };
+  const matchesDomain = (item: InstalledPackage | MarketPackage) =>
+    domain === "all" || item.contributions.some((part) => moduleForKind[part.kind] === domain);
+  const displayedInstalled = installed.filter((item) => matchesDomain(item) && matches(`${item.package_id} ${item.label} ${item.version} ${item.description ?? ""} ${capabilities(item)}`));
+  const displayedCatalog = catalog.filter((item) => matchesDomain(item) && matches(`${item.package_id} ${item.display_name} ${item.version} ${item.description ?? ""} ${capabilities(item)}`));
 
   return <div className="settings-workspace plugin-market">
     <aside className="explorer">

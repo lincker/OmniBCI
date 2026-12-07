@@ -541,13 +541,11 @@ def _plugin(directory):
     (package / "manifest.toml").write_text(tomlkit.dumps({
         "manifest_version": 1,
         "package": {"id": "directory", "publisher": "test", "version": SELECTION.version,
-                    "domain": "actuation", "api_version": "1"},
+                    "api_version": "1"},
         "contributions": [{"id": "default", "kind": "effector",
                            "display_name": "Directory probe", "entrypoint": "driver:Probe",
-                           "actions": [{"action_id": "run", "label": "Run"}],
-                           "payload_schemas": {"command": "command.schema.json"}}],
+                           "actions": [{"action_id": "run", "label": "Run"}]}],
     }), encoding="utf-8")
-    (package / "command.schema.json").write_text('{"type":"object","properties":{},"additionalProperties":false}')
     (package / "driver.py").write_text("raise AssertionError('Directory discovery must remain static')\n")
     archive = directory / "package.zip"
     package_project(package, archive)

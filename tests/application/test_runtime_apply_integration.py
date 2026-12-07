@@ -29,9 +29,7 @@ import asyncio
 import json
 from pathlib import Path
 import numpy as np
-from omnibci.sdk import SignalSource
-from omnibci.domain.ports.acquisition import SourceObservation, SourceCheckpoint
-from omnibci.domain.signal_info import SignalInfo, ChannelDescriptor
+from omnibci.sdk import ChannelDescriptor, SignalInfo, SignalSource, SourceCheckpoint, SourceObservation
 class Replay(SignalSource):
     trigger_mode = "events"
     resume_mode = "checkpoint"
@@ -75,7 +73,6 @@ def configured_profiles(tmp_path, monkeypatch, *, actuation_port=8001):
     (plugin / 'manifest.toml').write_text('''manifest_version=1
 [package]
 id="replay"
-domain="acquisition"
 publisher="test"
 version="1.0.0"
 api_version="1"

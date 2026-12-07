@@ -235,7 +235,6 @@ def prepared_input_decoder(tmp_path, monkeypatch):
         publisher = "test"
         version = "1"
         api_version = "1"
-domain = "processing"
         [[contributions]]
         id = "default"
         kind = "decoder"
@@ -298,7 +297,7 @@ def _pinned_worker_snapshot(decoder_alias, broken_kind=None):
     snapshot = prepared_snapshot(snapshot)
     for binding in snapshot["PLUGINS.bindings"]:
         if binding["kind"] == broken_kind:
-            binding["selection"]["package_id"] = "missing-plugin"
+            binding["selection"]["package_id"] = "test.missing-plugin"
     return snapshot
 
 

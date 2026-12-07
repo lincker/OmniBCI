@@ -11,10 +11,9 @@ import logging
 from copy import deepcopy
 from typing import Mapping, Optional
 
-from omnibci.domain.classification import MAX_SAFE_TARGET_ID
+from omnibci.domain.classification import MAX_SAFE_TARGET_ID, _normalize_confidence
 from omnibci.domain.ports.effector import Effector
 from omnibci.domain.target_mapping import TargetMapping
-from omnibci.application.plugin_management.schema import validate_parameters
 from omnibci.infrastructure.plugin_management.loader import PluginLoader
 
 logger = logging.getLogger(__name__)
@@ -30,7 +29,7 @@ class Actuator:
         settings_snapshot: dict,
     ) -> None:
         self.effector: Optional[Effector] = None
-        self._command_schema = None
+        self._declared_actions: frozenset[str] | None = None
         self._target_mapping: TargetMapping | None = None
         self._plugin_loader = plugin_loader
         self._settings_snapshot = deepcopy(settings_snapshot)
@@ -48,7 +47,7 @@ class Actuator:
             loader=self._plugin_loader,
         )
         binding.target_mapping.validate_actions(loaded.descriptor.actions)
-        self._command_schema = dict(loaded.payload_schemas["command"])
+        self._declared_actions = frozenset(action.action_id for action in loaded.descriptor.actions)
         self._target_mapping = binding.target_mapping
         return loaded.instance
 
@@ -107,9 +106,22 @@ class Actuator:
         """
         if self.effector is None:
             raise RuntimeError("Actuator.execute called before setup()")
-        if self._command_schema is None:
-            raise RuntimeError("Effector command schema has not been prepared")
-        payload = validate_parameters(self._command_schema, command, apply_defaults=False)
+        if self._declared_actions is None:
+            raise RuntimeError("Effector actions have not been prepared")
+        if not isinstance(command, Mapping):
+            raise ValueError("Effector command must be a mapping")
+        unknown = sorted(set(command) - {"action", "confidence"})
+        if unknown:
+            raise ValueError(f"Unknown effector command fields: {', '.join(map(str, unknown))}")
+        action = command.get("action")
+        if not isinstance(action, str) or action not in self._declared_actions:
+            raise ValueError(f"Undeclared effector action: {action!r}")
+        payload: dict[str, object] = {"action": action}
+        if "confidence" in command:
+            confidence = _normalize_confidence(command["confidence"])
+            if confidence is None:
+                raise ValueError("Effector command confidence must be a finite real number in [0, 1]")
+            payload["confidence"] = confidence
         if self.effector.execute(payload) is not None:
             raise TypeError("Effector.execute must return None")
 
@@ -119,7 +131,7 @@ class Actuator:
             if self.effector.teardown() is not None:
                 raise TypeError("Effector.teardown must return None")
             self.effector = None
-            self._command_schema = None
+            self._declared_actions = None
             self._target_mapping = None
 
     def quiesce(self) -> None:

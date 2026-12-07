@@ -18,7 +18,7 @@ export interface ConfigurationSchema {
   maxItems?: number;
   "x-scope"?: "portable" | "machine" | "secret";
   "x-apply"?: "restart" | "module" | "trial";
-  "x-widget"?: "file-path";
+  format?: "path";
 }
 
 const schemaTextKeys: Record<string, TranslationKey> = {

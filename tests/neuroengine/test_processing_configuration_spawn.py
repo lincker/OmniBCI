@@ -48,10 +48,9 @@ def test_spawned_worker_preserves_old_trial_then_acknowledges_new_pipeline(tmp_p
     (plugin / "manifest.toml").write_text('''manifest_version = 1
 [package]
 id = "trial_fixture"
-publisher = "Tests"
+publisher = "tests"
 version = "1.0.0"
 api_version = "1"
-domain = "processing"
 [[contributions]]
 id = "default"
 kind = "decoder"
@@ -89,7 +88,7 @@ class ValueDecoder(Decoder):
     install_package_root(plugin)
     catalog = PluginCatalog()
     decoder = next(item for item in catalog.list_contributions("decoder")
-                   if item.package.identifier == "Tests.trial_fixture")
+                   if item.package.identifier == "tests.trial_fixture")
     detector = catalog.resolve_selection("epoch_detector", builtin_selection("epoch_detector", "DEFAULT_EPOCH_DETECTOR"))
     snapshot = {"CONFIG.module_revisions": {"acquisition": "a" * 64, "processing": "a" * 64, "stimulation": "a" * 64, "actuation": "a" * 64}, "CONFIG.engine_revision": "b" * 64, "CONFIG.generation": "run",
                 "ACQUISITION.sample_rate": 250, "ALGORITHM.baseline_duration": 0.0,

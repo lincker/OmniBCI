@@ -3,7 +3,6 @@
 manifest_version = 1
 
 [package]
-domain = "actuation"
 id = "logger"
 version = "0.1.0"
 api_version = "1"
@@ -19,9 +18,6 @@ description = "Hardware-free effector that logs each actuation command — end-t
 [contributions.configuration]
 schema = "default.schema.json"
 schema_version = 1
-
-[contributions.payload_schemas]
-command = "command.schema.json"
 
 [[contributions.actions]]
 action_id = "move_up"

@@ -40,7 +40,7 @@ def _write_effector_manifest(
     (package_dir / "manifest.toml").write_text(tomlkit.dumps({
         "manifest_version": 1,
         "package": {"id": plugin_id, "publisher": publisher, "version": "1.0.0",
-                    "domain": "actuation", "api_version": "1"},
+                    "api_version": "1"},
         "contributions": [contribution],
     }), encoding="utf-8")
     return package_dir

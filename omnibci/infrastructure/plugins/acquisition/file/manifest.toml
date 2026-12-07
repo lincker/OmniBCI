@@ -3,11 +3,10 @@
 manifest_version = 1
 
 [package]
-domain = "acquisition"
 id = "file_reader"
 version = "0.1.0"
 api_version = "1"
-publisher = "OmniBCI"
+publisher = "omnibci"
 
 [[contributions]]
 id = "default"

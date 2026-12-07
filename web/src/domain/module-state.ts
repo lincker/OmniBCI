@@ -82,7 +82,7 @@ export function recordingPathMissing(
   source: Pick<ModuleActivation["bindings"][number], "selection" | "parameters"> | undefined,
 ): boolean {
   return (
-    source?.selection.package_id === "OmniBCI.file_reader" &&
+    source?.selection.package_id === "omnibci.file_reader" &&
     !(typeof source.parameters.data_file_path === "string" && source.parameters.data_file_path.trim())
   );
 }
