@@ -16,6 +16,7 @@ from omnibci.application.configuration.definitions import (
 )
 from omnibci.application.configuration.errors import PluginProfileValidationError
 from omnibci.domain.channel_mapping import ProcessingInput
+from omnibci.domain.target_mapping import TargetMapping
 
 
 MODULE_KINDS = {
@@ -91,6 +92,12 @@ def _processing_input(value, kind: str) -> ProcessingInput | None:
     return value
 
 
+def _target_mapping(value, kind: str) -> TargetMapping | None:
+    if value is not None and (kind != "effector" or not isinstance(value, TargetMapping)):
+        raise PluginProfileValidationError("target_mapping requires an effector profile and TargetMapping")
+    return value
+
+
 def module_for_slot(slot: str) -> str:
     plugin_kind_for_slot(slot)
     return slot.split(".", 1)[0]
@@ -111,6 +118,11 @@ def _parse_profile_fields(data: dict) -> dict:
             result["processing_input"] = ProcessingInput.from_dict(result["processing_input"])
         except (ValueError, TypeError) as exc:
             raise PluginProfileValidationError(f"Invalid processing_input: {exc}") from exc
+    if "target_mapping" in result:
+        try:
+            result["target_mapping"] = TargetMapping.from_dict(result["target_mapping"])
+        except (ValueError, TypeError) as exc:
+            raise PluginProfileValidationError(f"Invalid target_mapping: {exc}") from exc
     return result
 
 
@@ -125,6 +137,7 @@ class PluginProfile:
     revision: int = 0
     format_version: int = 2
     processing_input: ProcessingInput | None = None
+    target_mapping: TargetMapping | None = None
 
     def __post_init__(self) -> None:
         validate_profile_id(self.profile_id)
@@ -142,6 +155,7 @@ class PluginProfile:
         object.__setattr__(self, "name", self.name.strip())
         object.__setattr__(self, "parameters", _object_data(self.parameters, "parameters"))
         object.__setattr__(self, "processing_input", _processing_input(self.processing_input, self.kind))
+        object.__setattr__(self, "target_mapping", _target_mapping(self.target_mapping, self.kind))
 
     def to_dict(self) -> dict:
         data = {
@@ -152,13 +166,15 @@ class PluginProfile:
         }
         if self.processing_input is not None:
             data["processing_input"] = self.processing_input.to_dict()
+        if self.target_mapping is not None:
+            data["target_mapping"] = self.target_mapping.to_dict()
         return data
 
     @classmethod
     def from_dict(cls, data: dict) -> PluginProfile:
         _fields(data, {"format_version", "profile_id", "name", "kind", "selection",
                        "parameters", "configuration_version", "revision"},
-                {"processing_input"})
+                {"processing_input", "target_mapping"})
         return cls(**_parse_profile_fields(data))
 
 
@@ -173,6 +189,7 @@ class ProfileVersionProposal:
     configuration_version: int
     target_enabled: bool
     processing_input: ProcessingInput | None = None
+    target_mapping: TargetMapping | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,6 +204,7 @@ class ProfileBinding:
     configuration_version: int = 1
     profile_revision: int = 0
     processing_input: ProcessingInput | None = None
+    target_mapping: TargetMapping | None = None
 
     def __post_init__(self) -> None:
         if self.kind != plugin_kind_for_slot(self.slot):
@@ -200,6 +218,7 @@ class ProfileBinding:
                           minimum=0 if self.profile_id is None else 1)
         object.__setattr__(self, "parameters", _object_data(self.parameters, "parameters"))
         object.__setattr__(self, "processing_input", _processing_input(self.processing_input, self.kind))
+        object.__setattr__(self, "target_mapping", _target_mapping(self.target_mapping, self.kind))
 
     def to_dict(self) -> dict:
         data = {
@@ -212,12 +231,14 @@ class ProfileBinding:
             data["profile_id"] = self.profile_id
         if self.processing_input is not None:
             data["processing_input"] = self.processing_input.to_dict()
+        if self.target_mapping is not None:
+            data["target_mapping"] = self.target_mapping.to_dict()
         return data
 
     @classmethod
     def from_dict(cls, data: dict) -> ProfileBinding:
         _fields(data, {"slot", "kind", "selection", "parameters", "configuration_version",
-                       "profile_revision"}, {"profile_id", "processing_input"})
+                       "profile_revision"}, {"profile_id", "processing_input", "target_mapping"})
         return cls(**{**_parse_profile_fields(data), "profile_id": data.get("profile_id")})
 
 

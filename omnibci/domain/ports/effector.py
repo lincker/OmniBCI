@@ -39,10 +39,11 @@ class Effector(ABC):
         """Carry out one actuation command.
 
         *command* is the device payload, without host correlation/freshness:
-        ``{"target_id": int, "event_id": int|None,
-        "confidence": float|None}``. The target → concrete device action
-        mapping (which joint, which direction, how far) is device-specific
-        and lives in the implementation.
+        ``{"action": str, "confidence": float}`` (``confidence`` omitted when
+        unknown). ``action`` is one of the ``[[contributions.actions]]``
+        declared in the manifest; the host resolves it from the decoded
+        target through the operator's target mapping, so the driver never
+        sees target IDs.
 
         May block for the duration of the device action — the actuation
         subsystem serializes setup, execute, quiesce and teardown on one device

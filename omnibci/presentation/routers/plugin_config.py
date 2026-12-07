@@ -7,6 +7,7 @@ from omnibci.application.configuration.definitions import ENGINE_SETTING_DEFAULT
 from omnibci.application.configuration.errors import PluginProfileValidationError
 from omnibci.application.plugin_management.identity import PluginSelection
 from omnibci.domain.channel_mapping import ProcessingInput
+from omnibci.domain.target_mapping import TargetMapping
 from omnibci.application.configuration.service import ConfigurationService
 from omnibci.presentation.errors import ApiError, configuration_errors
 from omnibci.presentation.dependencies import get_configuration_service
@@ -42,6 +43,8 @@ def create_profile(body: CreatePluginProfileRequest,
             selection = PluginSelection(**body.selection.model_dump())
             if body.processing_input is not None:
                 values["processing_input"] = ProcessingInput.from_dict(body.processing_input.model_dump(exclude_none=True))
+            if body.target_mapping is not None:
+                values["target_mapping"] = TargetMapping.from_dict(body.target_mapping.model_dump())
         except (ValueError, TypeError) as exc:
             raise PluginProfileValidationError(str(exc)) from exc
         profile = svc.create(body.kind, selection, body.name, body.parameters,
@@ -53,12 +56,19 @@ def create_profile(body: CreatePluginProfileRequest,
 def update_profile(profile_id: str, body: UpdatePluginProfileRequest,
                    svc: ConfigurationService = Depends(get_configuration_service)):
     with configuration_errors():
-        values = body.model_dump(exclude={"processing_input"})
+        values = body.model_dump(exclude={"processing_input", "target_mapping"})
         if "processing_input" in body.model_fields_set:
             try:
                 values["processing_input"] = (
                     ProcessingInput.from_dict(body.processing_input.model_dump(exclude_none=True))
                     if body.processing_input is not None else None)
+            except (ValueError, TypeError) as exc:
+                raise PluginProfileValidationError(str(exc)) from exc
+        if "target_mapping" in body.model_fields_set:
+            try:
+                values["target_mapping"] = (
+                    TargetMapping.from_dict(body.target_mapping.model_dump())
+                    if body.target_mapping is not None else None)
             except (ValueError, TypeError) as exc:
                 raise PluginProfileValidationError(str(exc)) from exc
         profile = svc.update(profile_id, **values)

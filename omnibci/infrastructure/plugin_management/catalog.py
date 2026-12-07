@@ -407,6 +407,8 @@ def adapt_descriptor(descriptor: PluginDescriptor, platform_name: str):
         available=descriptor.supports_platform(platform_name),
         controls=deepcopy(dict(descriptor.controls)),
         channel_requirements=descriptor.channel_requirements,
+        targets=descriptor.targets,
+        actions=descriptor.actions,
     )
 
 

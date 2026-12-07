@@ -193,6 +193,9 @@ def _custom_descriptor(tmp_path, body="self.parameters = parameters; self.resour
         id = "output"
         kind = "effector"
         entrypoint = "output:Output"
+        [[contributions.actions]]
+        action_id = "run"
+        label = "Run"
         [contributions.payload_schemas]
         command = "command.schema.json"
     '''), encoding="utf-8")

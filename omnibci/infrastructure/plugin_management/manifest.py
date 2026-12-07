@@ -11,6 +11,7 @@ from omnibci.application.plugin_management.identity import (
 )
 from omnibci.application.plugin_management.schema import PluginSchemaError, validate_controls, validate_schema
 from omnibci.domain.decoder_input import DecoderChannelRequirements
+from omnibci.domain.target_mapping import DecoderTarget, EffectorAction, unique_declarations
 from omnibci.infrastructure.plugin_management.descriptors import (
     PluginDescriptor, PluginEntrypoint, PluginPackageDescriptor,
 )
@@ -27,6 +28,7 @@ _PACKAGE_FIELDS = frozenset({
 _CONTRIBUTION_FIELDS = frozenset({
     "id", "kind", "entrypoint", "display_name", "description",
     "controls", "platforms", "configuration", "channel_requirements", "payload_schemas",
+    "targets", "actions",
 })
 
 
@@ -218,6 +220,10 @@ def _parse_contributions(
                 raise PluginManifestError(f"{manifest_path}: invalid channel_requirements: {exc}") from exc
         elif "channel_requirements" in contribution:
             raise PluginManifestError(f"{manifest_path}: channel_requirements is only valid for a decoder")
+        targets = _declarations(contribution, "targets", "decoder", category, DecoderTarget, "target_id",
+                                manifest_path, required=False)
+        actions = _declarations(contribution, "actions", "effector", category, EffectorAction, "action_id",
+                                manifest_path, required=True)
         descriptors.append(PluginDescriptor(
             package=metadata,
             contribution_id=identifier,
@@ -234,9 +240,31 @@ def _parse_contributions(
             configuration_schema=configuration_schema,
             configuration_version=configuration_version,
             channel_requirements=requirements,
+            targets=targets,
+            actions=actions,
             payload_schemas=_payload_schemas(contribution, category, package_dir),
         ))
     return tuple(descriptors)
+
+
+def _declarations(contribution: Mapping, field: str, owner: str, kind: str, model, key: str,
+                  manifest_path: Path, *, required: bool) -> tuple:
+    """Parse a read-only [[contributions.<field>]] array owned by a single kind."""
+    if field not in contribution:
+        if required and kind == owner:
+            raise PluginManifestError(f"{manifest_path}: {owner} requires [[contributions.{field}]]")
+        return ()
+    if kind != owner:
+        raise PluginManifestError(f"{manifest_path}: {field} is only valid for a {owner}")
+    try:
+        values = contribution[field]
+        if not isinstance(values, list) or any(not isinstance(item, Mapping) for item in values):
+            raise ValueError(f"{field} must be an array of tables")
+        if required and not values:
+            raise ValueError(f"{field} must not be empty")
+        return unique_declarations(tuple(model.from_dict(dict(item)) for item in values), key, field)
+    except (TypeError, ValueError) as exc:
+        raise PluginManifestError(f"{manifest_path}: invalid {field}: {exc}") from exc
 
 
 def _configuration(contribution: Mapping, package_dir: Path) -> tuple[dict | None, int | None]:

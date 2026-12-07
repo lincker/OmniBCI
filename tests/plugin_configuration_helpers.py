@@ -98,7 +98,7 @@ def accept_profiles(service, selections, *, module_settings=None, engine_setting
 
 
 def output_payload_files(document):
-    """Give synthetic output Contributions explicit empty-object contracts."""
+    """Give synthetic output Contributions explicit contracts."""
     import json
 
     files = {}
@@ -111,6 +111,8 @@ def output_payload_files(document):
             name = f"payload-{index}.schema.json"
             contribution["payload_schemas"] = dict.fromkeys(fields, name)
             files[name] = json.dumps({"type": "object", "properties": {}, "additionalProperties": False})
+        if kind == "effector" and "actions" not in contribution:
+            contribution["actions"] = [{"action_id": "run", "label": "Run"}]
     return files
 
 

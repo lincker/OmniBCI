@@ -32,6 +32,5 @@ class LogEffector(Effector):
         return None
 
     def execute(self, command: Mapping[str, object]) -> None:
-        logger.info("[LogEffector] execute: target_id=%s event_id=%s confidence=%s",
-                    command.get("target_id"), command.get("event_id"),
-                    command.get("confidence"))
+        logger.info("[LogEffector] execute: action=%s confidence=%s",
+                    command.get("action"), command.get("confidence"))

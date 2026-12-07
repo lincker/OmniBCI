@@ -2,7 +2,7 @@
 from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
-from omnibci.presentation.schemas.plugin_config import PluginKind
+from omnibci.presentation.schemas.plugin_config import PluginKind, TargetMappingModel
 from omnibci.presentation.schemas.plugin_selection import PluginSelectionResponse
 from omnibci.presentation.schemas.signal_setup import ProcessingInputModel
 
@@ -68,3 +68,4 @@ class ProfileVersionProposalResponse(BaseModel):
     configuration_version: int
     target_enabled: bool
     processing_input: ProcessingInputModel | None = None
+    target_mapping: TargetMappingModel | None = None

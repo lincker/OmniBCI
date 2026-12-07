@@ -148,10 +148,14 @@ TRIAL_SCHEMA = {
 
 def _payload_binding(slot, kind, alias):
     from omnibci.application.configuration.models import ProfileBinding
+    from omnibci.domain.target_mapping import TargetMapping
     from tests.plugin_configuration_helpers import builtin_selection
 
     descriptor = PluginCatalog().resolve_selection(kind, builtin_selection(kind, alias))
-    return ProfileBinding(slot, kind, None, descriptor.selection, {}).to_dict()
+    return ProfileBinding(
+        slot, kind, None, descriptor.selection, {},
+        target_mapping=TargetMapping() if kind == "effector" else None,
+    ).to_dict()
 
 
 def _parse_payload_package(tmp_path, kind, declaration):
@@ -165,6 +169,8 @@ def _parse_payload_package(tmp_path, kind, declaration):
         contribution["payload_schemas"] = declaration
     if kind == "decoder":
         contribution["channel_requirements"] = {}
+    if kind == "effector":
+        contribution["actions"] = [{"action_id": "run", "label": "Run"}]
     return parse_manifest(document, tmp_path, source="user", precedence=0, host_version="1.0.0")
 
 
@@ -252,8 +258,8 @@ def test_stimulation_callbacks_must_return_none(method, value):
         getattr(owner, method)(value)
 
 
-@pytest.mark.parametrize("command", [None, {"target_id": True}, {"target_id": 1.5}, {"target_id": 2, "seq": 9},
-                                     {"target_id": 2, "unknown": 1}])
+@pytest.mark.parametrize("command", [None, {}, {"action": ""}, {"action": True}, {"action": "move_up", "target_id": 1},
+                                     {"action": "move_up", "unknown": 1}])
 def test_effector_schema_rejects_bad_payloads_before_execute(command):
     from unittest.mock import Mock
     from omnibci.infrastructure.actuation.actuator import Actuator

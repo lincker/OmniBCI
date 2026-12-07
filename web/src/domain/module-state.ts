@@ -6,6 +6,7 @@ import type { ProcessingInput } from "../api/signal-config";
 import type { Translate, TranslationKey } from "../i18n";
 import { schemaErrors, type ConfigurationSchema } from "./schema-validation";
 import { processingInputErrors } from "./processing-input";
+import { targetMappingErrors, type TargetMapping } from "./target-mapping";
 
 export type CurrentPluginConfiguration = {
   sourceOrigin?: "new" | "current" | "profile";
@@ -19,6 +20,7 @@ export type CurrentPluginConfiguration = {
   name: string;
   parameters: Record<string, unknown>;
   processingInput: ProcessingInput | null;
+  targetMapping?: TargetMapping | null;
 };
 
 export const emptyCurrentConfiguration: CurrentPluginConfiguration = {
@@ -163,6 +165,7 @@ export function validateModuleEntries(
     if (entry.schema === null) return t("profiles.schemaRequired");
     const errors = entry.schema ? schemaErrors(entry.schema as ConfigurationSchema, entry.parameters, t) : [];
     if (binding.slot === "processing.decoder") errors.push(...processingInputErrors(entry.processingInput, t));
+    if (binding.slot === "actuation.effector") errors.push(...targetMappingErrors(entry.targetMapping ?? null, undefined, t));
     if (errors.length) return errors[0];
   }
   return null;

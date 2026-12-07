@@ -544,6 +544,7 @@ def _plugin(directory):
                     "domain": "actuation", "api_version": "1"},
         "contributions": [{"id": "default", "kind": "effector",
                            "display_name": "Directory probe", "entrypoint": "driver:Probe",
+                           "actions": [{"action_id": "run", "label": "Run"}],
                            "payload_schemas": {"command": "command.schema.json"}}],
     }), encoding="utf-8")
     (package / "command.schema.json").write_text('{"type":"object","properties":{},"additionalProperties":false}')

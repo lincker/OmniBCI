@@ -19,6 +19,30 @@ class DecoderChannelRequirementsResponse(BaseModel):
     default_names: list[str] = Field(default_factory=list)
 
 
+class DecoderTargetResponse(BaseModel):
+    target_id: int = Field(ge=0)
+    label: str
+
+
+class EffectorActionResponse(BaseModel):
+    action_id: str
+    label: str
+    description: str | None = None
+
+
+class TargetBindingModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    target_id: int = Field(ge=0)
+    action_id: str = Field(min_length=1)
+
+
+class TargetMappingModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    schema_version: Literal[1] = 1
+    bindings: list[TargetBindingModel] = Field(default_factory=list,
+        description="Each decoded target_id binds to at most one declared effector action_id.")
+
+
 class PluginConfigurationResponse(BaseModel):
     domain: ConfigurationModule
     selection: PluginSelectionResponse
@@ -30,6 +54,8 @@ class PluginConfigurationResponse(BaseModel):
     available: bool
     controls: dict[str, dict[str, Any]] = Field(default_factory=dict)
     channel_requirements: DecoderChannelRequirementsResponse | None = None
+    targets: list[DecoderTargetResponse] = Field(default_factory=list)
+    actions: list[EffectorActionResponse] = Field(default_factory=list)
 
 
 class PluginProfileResponse(BaseModel):
@@ -42,6 +68,7 @@ class PluginProfileResponse(BaseModel):
     configuration_version: int
     revision: int
     processing_input: ProcessingInputModel | None = None
+    target_mapping: TargetMappingModel | None = None
 
 
 class CreatePluginProfileRequest(BaseModel):
@@ -51,6 +78,7 @@ class CreatePluginProfileRequest(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     parameters: dict[str, Any] = Field(default_factory=dict)
     processing_input: ProcessingInputModel | None = None
+    target_mapping: TargetMappingModel | None = None
 
 
 class UpdatePluginProfileRequest(BaseModel):
@@ -59,6 +87,7 @@ class UpdatePluginProfileRequest(BaseModel):
     parameters: dict[str, Any]
     expected_revision: int = Field(ge=1)
     processing_input: ProcessingInputModel | None = None
+    target_mapping: TargetMappingModel | None = None
 
 
 class ProfileBindingResponse(BaseModel):
@@ -70,12 +99,15 @@ class ProfileBindingResponse(BaseModel):
     configuration_version: int
     profile_revision: int
     processing_input: ProcessingInputModel | None = None
+    target_mapping: TargetMappingModel | None = None
 
     @model_serializer(mode="wrap")
     def serialize_binding(self, handler):
         data = handler(self)
         if self.processing_input is None:
             data.pop("processing_input", None)
+        if self.target_mapping is None:
+            data.pop("target_mapping", None)
         return data
 
 

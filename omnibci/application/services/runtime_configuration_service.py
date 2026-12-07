@@ -538,7 +538,7 @@ class RuntimeConfigurationService:
         if binding is None:
             return None
         return (binding.kind, binding.selection, binding.parameters, binding.configuration_version,
-                binding.processing_input)
+                binding.processing_input, binding.target_mapping)
 
     def _strategy(self, module, slots, settings, old, new):
         if module in ("engine", "acquisition"):

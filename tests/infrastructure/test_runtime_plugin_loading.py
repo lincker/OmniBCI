@@ -81,8 +81,12 @@ def test_schema_version_requires_migration_before_loading():
 
 
 def _output_binding(slot, kind, alias):
+    from omnibci.domain.target_mapping import TargetMapping
     descriptor = PluginCatalog().resolve_selection(kind, builtin_selection(kind, alias))
-    return ProfileBinding(slot, kind, None, descriptor.selection, {}).to_dict()
+    return ProfileBinding(
+        slot, kind, None, descriptor.selection, {},
+        target_mapping=TargetMapping() if kind == "effector" else None,
+    ).to_dict()
 
 
 def test_selected_paradigm_loads_without_borrowing_hardware():
@@ -153,7 +157,7 @@ def test_selected_effector_keeps_host_revision_private():
     actuator.setup()
     assert not hasattr(actuator.effector, "module_revision")
     assert actuator._settings_snapshot["CONFIG.module_revisions"]["actuation"] == "selected-revision"
-    actuator.execute({"target_id": 1})
+    actuator.execute({"action": "move_up"})
     actuator.teardown()
     assert actuator.effector is None
 

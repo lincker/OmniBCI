@@ -30,6 +30,7 @@ PluginBindingSnapshot = TypedDict(
         "profile_revision": int | None,
         "configuration_version": int | None,
         "processing_input": dict[str, Any] | None,
+        "target_mapping": dict[str, Any] | None,
     },
     total=False,
 )

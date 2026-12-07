@@ -57,13 +57,19 @@ class _SpyBus:
 
 
 class _FakeActuator:
-    def __init__(self, fail_on=frozenset()):
+    def __init__(self, fail_on=frozenset(), unmapped=frozenset()):
         self.executed = []
         self.torn_down = False
         self._fail_on = fail_on
+        self._unmapped = unmapped
 
     def setup(self):
         pass
+
+    def device_command(self, parameters):
+        if parameters.get("target_id") in self._unmapped:
+            return None
+        return dict(parameters)
 
     def execute(self, command):
         if command.get("target_id") in self._fail_on:
@@ -77,13 +83,13 @@ class _FakeActuator:
         pass
 
 
-def _app(fail_on=frozenset()) -> Actuation:
+def _app(fail_on=frozenset(), unmapped=frozenset()) -> Actuation:
     app = Actuation.__new__(Actuation)          # skip __init__: no settings/socket
     app._runtime_snapshot = {"CONFIG.generation": "test-run", "CONFIG.operation_id": "host-operation",
                              "CONFIG.module_revisions": {"actuation": "a" * 64}}
     app.event_bus = _SpyBus()
     app.command_queue = __import__("queue").Queue(maxsize=1)
-    app.actuator = _FakeActuator(fail_on=fail_on)
+    app.actuator = _FakeActuator(fail_on=fail_on, unmapped=unmapped)
     app._heartbeat_interval = 0.01
     app._max_command_age = 0.0        # age gate disabled by default (as in prod)
     app.should_stop = False
@@ -313,6 +319,9 @@ class TestBacklogDrainsToLatest:
         class _BlockingLeadActuator:
             def setup(self):
                 pass
+
+            def device_command(self, parameters):
+                return dict(parameters)
 
             def execute(self, command):
                 executed.append(dict(command))

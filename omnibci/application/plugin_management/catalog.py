@@ -4,6 +4,7 @@ from typing import Protocol
 
 from omnibci.application.plugin_management.identity import PluginSelection
 from omnibci.domain.decoder_input import DecoderChannelRequirements
+from omnibci.domain.target_mapping import DecoderTarget, EffectorAction
 
 
 @dataclass(frozen=True)
@@ -18,6 +19,8 @@ class PluginConfiguration:
     domain: str
     controls: dict = field(default_factory=dict)
     channel_requirements: DecoderChannelRequirements | None = None
+    targets: tuple[DecoderTarget, ...] = ()
+    actions: tuple[EffectorAction, ...] = ()
 
 
 class PluginConfigurationCatalog(Protocol):

@@ -9,7 +9,7 @@ from omnibci.presentation.schemas.acquisition import AcquisitionStatusResponse
 from omnibci.presentation.schemas.actuation import ActuationStatusResponse
 from omnibci.presentation.schemas.engine import EngineStatusResponse
 from omnibci.presentation.schemas.plugin_config import (
-    ProfileBindingResponse, SelectProfileBindingRequest,
+    ProfileBindingResponse, SelectProfileBindingRequest, TargetMappingModel,
 )
 from omnibci.presentation.schemas.plugin_selection import PluginSelectionResponse
 from omnibci.presentation.schemas.signal_setup import ProcessingInputModel, SignalSetupResponse
@@ -24,6 +24,8 @@ class DraftPluginBindingRequest(BaseModel):
     configuration_version: int | None = Field(default=None, ge=1)
     processing_input: ProcessingInputModel | None = Field(default=None,
         description="Required as an explicit object for processing.decoder; omit for other plugin roles.")
+    target_mapping: TargetMappingModel | None = Field(default=None,
+        description="Target-to-action bindings for actuation.effector; omit for other plugin roles.")
 
 
 class RuntimePlanRequest(BaseModel):

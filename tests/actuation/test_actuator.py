@@ -64,7 +64,7 @@ def test_void_lifecycle_results_do_not_accept_false_as_success(monkeypatch, oper
     monkeypatch.setattr(actuator, "_load_effector", lambda: effector)
     if operation != "setup":
         actuator.setup()
-    arguments = ({"target_id": 1},) if operation == "execute" else ()
+    arguments = ({"action": "move_up"},) if operation == "execute" else ()
     with pytest.raises(TypeError, match=operation):
         getattr(actuator, operation)(*arguments)
 
@@ -73,17 +73,17 @@ class TestExecute:
     def test_execute_passes_command_through(self):
         eff = _FakeEffector()
         a = _actuator_with(eff)
-        a.execute({"target_id": 3, "event_id": 7, "confidence": 0.9})
-        assert ("execute", {"target_id": 3, "event_id": 7, "confidence": 0.9}) in eff.calls
+        a.execute({"action": "move_left", "confidence": 0.9})
+        assert ("execute", {"action": "move_left", "confidence": 0.9}) in eff.calls
 
     def test_execute_before_setup_raises(self):
         with pytest.raises(RuntimeError):
-            Actuator(settings_snapshot={}).execute({"target_id": 1})
+            Actuator(settings_snapshot={}).execute({"action": "move_up"})
 
     def test_execute_exception_propagates(self):
         a = _actuator_with(_ExplodingEffector())
         with pytest.raises(RuntimeError, match="device jam"):
-            a.execute({"target_id": 1})
+            a.execute({"action": "move_up"})
 
 
 class TestLifecycle:
@@ -106,6 +106,9 @@ class TestLifecycle:
                 kind = "effector"
                 entrypoint = "driver:UserDevice"
                 display_name = "User Device"
+                [[contributions.actions]]
+                action_id = "grip"
+                label = "Grip"
                 [contributions.payload_schemas]
                 command = "command.schema.json"
                 [contributions.configuration]
@@ -115,7 +118,9 @@ class TestLifecycle:
             ),
             encoding="utf-8",
         )
-        (package_dir / "command.schema.json").write_text('{"type":"object","properties":{"target_id":{"type":"integer"}},"required":["target_id"],"additionalProperties":false}')
+        (package_dir / "command.schema.json").write_text(
+            '{"type":"object","properties":{"action":{"type":"string","minLength":1},"confidence":{"type":"number","minimum":0,"maximum":1}},"required":["action"],"additionalProperties":false}'
+        )
         (package_dir / "schema.json").write_text('{"type":"object","properties":{},"additionalProperties":false}')
         (package_dir / "driver.py").write_text(
             dedent(
@@ -146,17 +151,24 @@ class TestLifecycle:
         install_package_root(package_dir)
         from omnibci.application.configuration.models import ProfileBinding
         from omnibci.application.plugin_management.identity import PluginSelection
+        from omnibci.domain.target_mapping import TargetBinding, TargetMapping
         from omnibci.infrastructure.plugin_management.catalog import PluginCatalog
         descriptor = PluginCatalog().resolve_selection("effector", PluginSelection("alice.user-device", "default", "1.0.0"))
-        binding = ProfileBinding("actuation.effector", "effector", None, descriptor.selection, {})
+        binding = ProfileBinding(
+            "actuation.effector", "effector", None, descriptor.selection, {},
+            target_mapping=TargetMapping(bindings=(TargetBinding(7, "grip"),)),
+        )
         actuator = Actuator(settings_snapshot=prepared_snapshot({"PLUGINS.bindings": [binding.to_dict()]}))
         actuator.setup()
         loaded = actuator.effector
-        actuator.execute({"target_id": 7})
+        device_cmd = actuator.device_command({"target_id": 7, "event_id": 7, "confidence": 0.9})
+        assert device_cmd == {"action": "grip", "confidence": 0.9}
+        assert actuator.device_command({"target_id": 8}) is None
+        actuator.execute(device_cmd)
         actuator.teardown()
 
         assert loaded is not None
-        assert loaded.calls == ["setup", ("execute", {"target_id": 7}), "teardown"]
+        assert loaded.calls == ["setup", ("execute", {"action": "grip", "confidence": 0.9}), "teardown"]
         assert actuator.effector is None
 
     def test_setup_without_configured_effector_raises(self, monkeypatch):

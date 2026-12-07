@@ -21,9 +21,20 @@ from omnibci.application.plugin_management.packages import PackageReference, Plu
 from omnibci.application.plugin_management.schema import PluginSchemaError, validate_parameters
 from omnibci.application.plugin_management.catalog import PluginConfiguration, PluginConfigurationCatalog
 from omnibci.domain.channel_mapping import ProcessingInput
+from omnibci.domain.target_mapping import TargetMapping
 
 
 _UNSET = object()
+
+
+def _checked_target_mapping(definition: PluginConfiguration, mapping: TargetMapping | None) -> TargetMapping | None:
+    """Effector mappings may only name actions the selected contribution declares."""
+    if mapping is not None:
+        try:
+            mapping.validate_actions(definition.actions)
+        except ValueError as exc:
+            raise PluginSchemaError(str(exc)) from exc
+    return mapping
 
 
 def _validate_source_parameters(binding: ProfileBinding) -> None:
@@ -145,32 +156,39 @@ class ConfigurationService:
         return definition, validate_parameters(definition.schema, parameters)
 
     def create(self, kind: str, selection: PluginSelection, name: str, parameters: dict, *,
-               processing_input=_UNSET):
+               processing_input=_UNSET, target_mapping=_UNSET):
         """Save an independent named profile with explicit decoder channel input."""
         with self.change_guard():
             definition, values = self._parameters(kind, selection, parameters)
             if processing_input is _UNSET or processing_input is None and kind == "decoder":
                 processing_input = ProcessingInput() if kind == "decoder" else None
+            if target_mapping is _UNSET or target_mapping is None and kind == "effector":
+                target_mapping = TargetMapping() if kind == "effector" else None
             profile = PluginProfile(
                 profile_id=str(uuid4()), name=name, kind=kind, selection=selection,
                 parameters=values, configuration_version=definition.configuration_version,
                 processing_input=processing_input,
+                target_mapping=_checked_target_mapping(definition, target_mapping),
             )
             saved = self.repository.save_profile(profile, expected_revision=None)
         self._notify_changed()
         return saved
 
     def update(self, profile_id: str, *, name: str, parameters: dict, expected_revision: int,
-               processing_input=_UNSET):
+               processing_input=_UNSET, target_mapping=_UNSET):
         with self.change_guard():
             previous = self.repository.get_profile(profile_id)
-            _, values = self._parameters(previous.kind, previous.selection, parameters,
-                                         previous.configuration_version)
+            definition, values = self._parameters(previous.kind, previous.selection, parameters,
+                                                  previous.configuration_version)
             channel_input = previous.processing_input if processing_input is _UNSET else processing_input
             if previous.kind == "decoder" and processing_input is None:
                 channel_input = ProcessingInput()
+            mapping = previous.target_mapping if target_mapping is _UNSET else target_mapping
+            if previous.kind == "effector" and target_mapping is None:
+                mapping = TargetMapping()
             saved = self.repository.save_profile(
-                replace(previous, name=name, parameters=values, processing_input=channel_input),
+                replace(previous, name=name, parameters=values, processing_input=channel_input,
+                        target_mapping=_checked_target_mapping(definition, mapping)),
                 expected_revision=expected_revision,
             )
         self._notify_changed()
@@ -198,10 +216,11 @@ class ConfigurationService:
         # Reuse profile validation for names and portable JSON values without saving anything.
         draft = PluginProfile(source.profile_id, source.name if name is None else name, source.kind, selection,
                               values, definition.configuration_version,
-                              processing_input=source.processing_input)
+                              processing_input=source.processing_input,
+                              target_mapping=_checked_target_mapping(definition, source.target_mapping))
         return ProfileVersionProposal(source.profile_id, source.revision, draft.name, draft.kind,
                                       selection, draft.parameters, draft.configuration_version, package.enabled,
-                                      draft.processing_input)
+                                      draft.processing_input, draft.target_mapping)
 
     def create_version_profile(self, source_profile_id: str, target_version: str, *,
                                expected_source_revision: int, name: str | None = None,
@@ -214,7 +233,8 @@ class ConfigurationService:
             if not proposal.target_enabled:
                 raise PluginPackageConflictError("Enable the target package before creating its profile")
             return self.create(proposal.kind, proposal.selection, proposal.name, proposal.parameters,
-                               processing_input=proposal.processing_input)
+                               processing_input=proposal.processing_input,
+                               target_mapping=proposal.target_mapping)
 
     def delete(self, profile_id: str, *, expected_revision: int):
         with self.change_guard():
@@ -259,7 +279,8 @@ class ConfigurationService:
         selected = []
         for item in bindings:
             if ({"slot", "selection", "parameters"} <= set(item)
-                    and not set(item) - {"slot", "selection", "parameters", "configuration_version", "processing_input"}):
+                    and not set(item) - {"slot", "selection", "parameters", "configuration_version",
+                                         "processing_input", "target_mapping"}):
                 kind = plugin_kind_for_slot(item["slot"])
                 try:
                     selection = PluginSelection.from_dict(item["selection"])
@@ -278,9 +299,18 @@ class ConfigurationService:
                         channel_input = ProcessingInput.from_dict(channel_input)
                     except (ValueError, TypeError) as exc:
                         raise PluginProfileValidationError(f"Invalid processing_input: {exc}") from exc
+                mapping = item.get("target_mapping")
+                if mapping is not None and kind != "effector":
+                    raise PluginSchemaError("target_mapping requires an effector binding")
+                if kind == "effector":
+                    try:
+                        mapping = TargetMapping() if mapping is None else TargetMapping.from_dict(mapping)
+                    except (ValueError, TypeError) as exc:
+                        raise PluginProfileValidationError(f"Invalid target_mapping: {exc}") from exc
                 selected.append(ProfileBinding(
                     slot=item["slot"], kind=kind, profile_id=None, selection=selection, parameters=parameters,
                     configuration_version=definition.configuration_version, processing_input=channel_input,
+                    target_mapping=_checked_target_mapping(definition, mapping),
                 ))
                 continue
             if set(item) != {"slot", "profile_id"}:
@@ -291,13 +321,17 @@ class ConfigurationService:
                 selected.append(retained)
                 continue
             profile = self.repository.get_profile(item["profile_id"])
-            _, parameters = self._parameters(profile.kind, profile.selection, profile.parameters,
-                                              profile.configuration_version)
+            definition, parameters = self._parameters(profile.kind, profile.selection, profile.parameters,
+                                                      profile.configuration_version)
+            mapping = profile.target_mapping
+            if profile.kind == "effector" and mapping is None:
+                mapping = TargetMapping()
             selected.append(ProfileBinding(
                 slot=item["slot"], kind=profile.kind, profile_id=profile.profile_id,
                 selection=profile.selection, parameters=parameters,
                 configuration_version=profile.configuration_version, profile_revision=profile.revision,
                 processing_input=profile.processing_input,
+                target_mapping=_checked_target_mapping(definition, mapping),
             ))
         normalized = (
             {
@@ -327,12 +361,15 @@ class ConfigurationService:
         for binding in candidate.bindings:
             if binding.kind == "decoder" and binding.processing_input is None:
                 raise PluginSchemaError("Configure the decoder channel mapping in Signal Processing")
+            if binding.kind == "effector" and binding.target_mapping is None:
+                raise PluginSchemaError("Configure the effector target mapping in Actuation")
             _validate_source_parameters(binding)
             definition, parameters = self._parameters(
                 binding.kind, binding.selection, binding.parameters, binding.configuration_version,
             )
             if parameters != binding.parameters:
                 raise PluginSchemaError(f"{binding.slot}: snapshot must include resolved defaults")
+            _checked_target_mapping(definition, binding.target_mapping)
             if binding.kind in available and not definition.available:
                 raise PluginSchemaError(f"{binding.slot}: unavailable on this platform")
 

@@ -25,3 +25,43 @@ default_names = []
 [contributions.configuration]
 schema = "default.schema.json"
 schema_version = 1
+
+[[contributions.targets]]
+target_id = 1
+label = "Up"
+
+[[contributions.targets]]
+target_id = 2
+label = "Down"
+
+[[contributions.targets]]
+target_id = 3
+label = "Left"
+
+[[contributions.targets]]
+target_id = 4
+label = "Right"
+
+[[contributions.targets]]
+target_id = 5
+label = "A"
+
+[[contributions.targets]]
+target_id = 6
+label = "X"
+
+[[contributions.targets]]
+target_id = 7
+label = "B"
+
+[[contributions.targets]]
+target_id = 8
+label = "Y"
+
+[[contributions.targets]]
+target_id = 9
+label = "C"
+
+[[contributions.targets]]
+target_id = 10
+label = "Z"

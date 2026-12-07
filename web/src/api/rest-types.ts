@@ -1807,6 +1807,7 @@ export interface components {
                 [key: string]: unknown;
             };
             processing_input?: components["schemas"]["ProcessingInputModel"] | null;
+            target_mapping?: components["schemas"]["TargetMappingModel"] | null;
         };
         /** CreateVersionProfileRequest */
         CreateVersionProfileRequest: {
@@ -1839,6 +1840,13 @@ export interface components {
             /** Default Names */
             default_names?: string[];
         };
+        /** DecoderTargetResponse */
+        DecoderTargetResponse: {
+            /** Target Id */
+            target_id: number;
+            /** Label */
+            label: string;
+        };
         /** DraftPluginBindingRequest */
         DraftPluginBindingRequest: {
             /** Slot */
@@ -1852,6 +1860,17 @@ export interface components {
             configuration_version?: number | null;
             /** @description Required as an explicit object for processing.decoder; omit for other plugin roles. */
             processing_input?: components["schemas"]["ProcessingInputModel"] | null;
+            /** @description Target-to-action bindings for actuation.effector; omit for other plugin roles. */
+            target_mapping?: components["schemas"]["TargetMappingModel"] | null;
+        };
+        /** EffectorActionResponse */
+        EffectorActionResponse: {
+            /** Action Id */
+            action_id: string;
+            /** Label */
+            label: string;
+            /** Description */
+            description?: string | null;
         };
         /** EngineSettingsResponse */
         EngineSettingsResponse: {
@@ -2227,6 +2246,10 @@ export interface components {
                 };
             };
             channel_requirements?: components["schemas"]["DecoderChannelRequirementsResponse"] | null;
+            /** Targets */
+            targets?: components["schemas"]["DecoderTargetResponse"][];
+            /** Actions */
+            actions?: components["schemas"]["EffectorActionResponse"][];
         };
         /** PluginProfileResponse */
         PluginProfileResponse: {
@@ -2255,6 +2278,7 @@ export interface components {
             /** Revision */
             revision: number;
             processing_input?: components["schemas"]["ProcessingInputModel"] | null;
+            target_mapping?: components["schemas"]["TargetMappingModel"] | null;
         };
         /** PluginSelectionResponse */
         PluginSelectionResponse: {
@@ -2325,6 +2349,7 @@ export interface components {
             /** Profile Revision */
             profile_revision: number;
             processing_input?: components["schemas"]["ProcessingInputModel"] | null;
+            target_mapping?: components["schemas"]["TargetMappingModel"] | null;
         };
         /** ProfileHistoryResponse */
         ProfileHistoryResponse: {
@@ -2359,6 +2384,7 @@ export interface components {
             /** Target Enabled */
             target_enabled: boolean;
             processing_input?: components["schemas"]["ProcessingInputModel"] | null;
+            target_mapping?: components["schemas"]["TargetMappingModel"] | null;
         };
         /** ProfileVersionRequest */
         ProfileVersionRequest: {
@@ -2734,6 +2760,27 @@ export interface components {
             /** Paradigm */
             paradigm?: string | null;
         };
+        /** TargetBindingModel */
+        TargetBindingModel: {
+            /** Target Id */
+            target_id: number;
+            /** Action Id */
+            action_id: string;
+        };
+        /** TargetMappingModel */
+        TargetMappingModel: {
+            /**
+             * Schema Version
+             * @default 1
+             * @constant
+             */
+            schema_version: 1;
+            /**
+             * Bindings
+             * @description Each decoded target_id binds to at most one declared effector action_id.
+             */
+            bindings?: components["schemas"]["TargetBindingModel"][];
+        };
         /** TrialResponse */
         TrialResponse: {
             /** Generation */
@@ -2769,6 +2816,7 @@ export interface components {
             /** Expected Revision */
             expected_revision: number;
             processing_input?: components["schemas"]["ProcessingInputModel"] | null;
+            target_mapping?: components["schemas"]["TargetMappingModel"] | null;
         };
         /**
          * ActuationFaultMessage

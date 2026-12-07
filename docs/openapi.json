@@ -8655,6 +8655,16 @@
                 "type": "null"
               }
             ]
+          },
+          "target_mapping": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TargetMappingModel"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,
@@ -8766,6 +8776,25 @@
         "type": "object",
         "title": "DecoderChannelRequirementsResponse"
       },
+      "DecoderTargetResponse": {
+        "properties": {
+          "target_id": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Target Id"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          }
+        },
+        "type": "object",
+        "required": [
+          "target_id",
+          "label"
+        ],
+        "title": "DecoderTargetResponse"
+      },
       "DraftPluginBindingRequest": {
         "properties": {
           "slot": {
@@ -8802,6 +8831,17 @@
               }
             ],
             "description": "Required as an explicit object for processing.decoder; omit for other plugin roles."
+          },
+          "target_mapping": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TargetMappingModel"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Target-to-action bindings for actuation.effector; omit for other plugin roles."
           }
         },
         "additionalProperties": false,
@@ -8812,6 +8852,35 @@
           "parameters"
         ],
         "title": "DraftPluginBindingRequest"
+      },
+      "EffectorActionResponse": {
+        "properties": {
+          "action_id": {
+            "type": "string",
+            "title": "Action Id"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          }
+        },
+        "type": "object",
+        "required": [
+          "action_id",
+          "label"
+        ],
+        "title": "EffectorActionResponse"
       },
       "EngineSettingsResponse": {
         "properties": {
@@ -9899,6 +9968,20 @@
                 "type": "null"
               }
             ]
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/DecoderTargetResponse"
+            },
+            "type": "array",
+            "title": "Targets"
+          },
+          "actions": {
+            "items": {
+              "$ref": "#/components/schemas/EffectorActionResponse"
+            },
+            "type": "array",
+            "title": "Actions"
           }
         },
         "type": "object",
@@ -9963,6 +10046,16 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/ProcessingInputModel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target_mapping": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TargetMappingModel"
               },
               {
                 "type": "null"
@@ -10181,6 +10274,16 @@
                 "type": "null"
               }
             ]
+          },
+          "target_mapping": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TargetMappingModel"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -10268,6 +10371,16 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/ProcessingInputModel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target_mapping": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TargetMappingModel"
               },
               {
                 "type": "null"
@@ -11437,6 +11550,48 @@
         "title": "StimulationStatusResponse",
         "description": "Live status of the Stimulation subsystem.\n\nactive          — the application service has started stimulation.\nprocess_alive   — the Stimulation subprocess is currently running (auto_spawn only).\nconnected       — the renderer has an active IPC connection to the server.\nengine_linked   — closed-loop feedback is enabled."
       },
+      "TargetBindingModel": {
+        "properties": {
+          "target_id": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Target Id"
+          },
+          "action_id": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Action Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "target_id",
+          "action_id"
+        ],
+        "title": "TargetBindingModel"
+      },
+      "TargetMappingModel": {
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "const": 1,
+            "title": "Schema Version",
+            "default": 1
+          },
+          "bindings": {
+            "items": {
+              "$ref": "#/components/schemas/TargetBindingModel"
+            },
+            "type": "array",
+            "title": "Bindings",
+            "description": "Each decoded target_id binds to at most one declared effector action_id."
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "TargetMappingModel"
+      },
       "TrialResponse": {
         "properties": {
           "generation": {
@@ -11531,6 +11686,16 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/ProcessingInputModel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target_mapping": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TargetMappingModel"
               },
               {
                 "type": "null"

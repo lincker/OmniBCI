@@ -602,6 +602,9 @@ api_version="1"
 id="default"
 kind="effector"
 entrypoint="effector:AlternateLogger"
+[[contributions.actions]]
+action_id="move_up"
+label="Move up"
 [contributions.payload_schemas]
 command="command.schema.json"
 [contributions.configuration]
@@ -609,8 +612,8 @@ schema="config.schema.json"
 schema_version=1
 ''')
     (plugin / "command.schema.json").write_text(json.dumps({
-        "type": "object", "properties": {"target_id": {"type": "integer"}},
-        "required": ["target_id"], "additionalProperties": False,
+        "type": "object", "properties": {"action": {"type": "string", "minLength": 1}},
+        "required": ["action"], "additionalProperties": False,
     }))
     (plugin / "effector.py").write_text(
         "from omnibci.infrastructure.plugins.effectors.logger.effector import LogEffector\n"

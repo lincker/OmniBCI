@@ -22,3 +22,27 @@ schema_version = 1
 
 [contributions.payload_schemas]
 command = "command.schema.json"
+
+[[contributions.actions]]
+action_id = "move_up"
+label = "Move up"
+
+[[contributions.actions]]
+action_id = "move_down"
+label = "Move down"
+
+[[contributions.actions]]
+action_id = "move_left"
+label = "Move left"
+
+[[contributions.actions]]
+action_id = "move_right"
+label = "Move right"
+
+[[contributions.actions]]
+action_id = "confirm"
+label = "Confirm"
+
+[[contributions.actions]]
+action_id = "cancel"
+label = "Cancel"

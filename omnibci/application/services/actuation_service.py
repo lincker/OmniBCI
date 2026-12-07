@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 class ActuationAppService(OutputSession[ActuationProcess]):
     role = ACTUATION_PEER
-    _VALID_ACK_STATUSES = frozenset({"ok", "superseded", "stale", "cancelled"})
+    _VALID_ACK_STATUSES = frozenset({"ok", "superseded", "stale", "cancelled", "unmapped"})
     _enabled_connection = None
     _activation = None
     _settled_connection = None

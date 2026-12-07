@@ -3,6 +3,7 @@ import type { components } from "./rest-types";
 import { requestEnvelope } from "./transport";
 import type { ConfigurationSchema } from "../shared/ui/SchemaForm";
 import type { ProcessingInput } from "./signal-config";
+import type { TargetMapping } from "../domain/target-mapping";
 
 type S = components["schemas"];
 export type PluginKind = S["PluginProfileResponse"]["kind"];
@@ -40,13 +41,15 @@ export const pluginConfigApi = {
   moduleRevertPlan: (module: ConfigurationModule, entryId: string) => configRequest<S["RuntimePlanResponse"]>(`/modules/${module}/revert-plan`, "POST", { entry_id: entryId }),
   profileHistory: (id: string) => configRequest<ProfileHistory[]>(`/plugin-profiles/${encodeURIComponent(id)}/history`),
   profileRevert: (profile: PluginProfile, revision: number) => configRequest<PluginProfile>(`/plugin-profiles/${encodeURIComponent(profile.profile_id)}/revert`, "POST", { revision, expected_revision: profile.revision }),
-  create: (kind: PluginKind, selection: PluginSelection, name: string, parameters: Record<string, unknown>, processing_input?: ProcessingInput) =>
+  create: (kind: PluginKind, selection: PluginSelection, name: string, parameters: Record<string, unknown>, processing_input?: ProcessingInput, target_mapping?: TargetMapping) =>
     configRequest<PluginProfile>("/plugin-profiles", "POST", { kind, selection, name, parameters,
-      ...(processing_input === undefined ? {} : { processing_input }) }),
-  update: (profile: PluginProfile, name: string, parameters: Record<string, unknown>, processing_input?: ProcessingInput | null) =>
+      ...(processing_input === undefined ? {} : { processing_input }),
+      ...(target_mapping === undefined ? {} : { target_mapping }) }),
+  update: (profile: PluginProfile, name: string, parameters: Record<string, unknown>, processing_input?: ProcessingInput | null, target_mapping?: TargetMapping | null) =>
     configRequest<PluginProfile>(`/plugin-profiles/${encodeURIComponent(profile.profile_id)}`, "PUT", {
       name, parameters, expected_revision: profile.revision,
       ...(processing_input === undefined ? {} : { processing_input }),
+      ...(target_mapping === undefined ? {} : { target_mapping }),
     }),
   delete: (profile: PluginProfile) => configRequest<null>(
     `/plugin-profiles/${encodeURIComponent(profile.profile_id)}?expected_revision=${profile.revision}`, "DELETE"),
