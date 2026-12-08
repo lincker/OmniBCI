@@ -1,44 +1,50 @@
 # Develop an OmniBCI plugin
 
-This guide describes the implemented, single **Plugin API v1**. Install the selected OmniBCI host release in your Python 3.14 environment. It supplies `omnibci.sdk` and `omnibci-plugin`; no separate SDK runtime or copied SDK package is needed. The executable [Decoder starter](../examples/decoder_plugin/) is used by the automated tests and the app's offline guide.
+This guide describes the implemented **Plugin API v1** author workflow. Install the selected OmniBCI host release in your Python 3.14 environment; it supplies `omnibci.sdk` (with PEP 561 `py.typed`) and `omnibci-plugin`. No separate SDK runtime is needed. The executable [Decoder starter](../examples/decoder_plugin/) is exercised by automated tests and embedded in the app's offline guide.
 
 ## Choose a Contribution
 
-A Package is an immutable release archive. Each Contribution in its manifest declares one capability. The owning module constructs an Instance for each binding; installing or enabling a package does not execute it.
+A Package is an immutable release archive. Each Contribution in `manifest.toml` declares one capability; mixed-kind packages are supported and UI categories are derived directly from `contributions[*].kind`. Installing or enabling a package never executes its code.
 
 | Kind | Owning module | Required role behavior |
 | --- | --- | --- |
-| `acquisition` | Acquisition | Fixed trigger/resume modes; async connect, observe, start/read/stop and disconnect; checkpoint operations when declared. |
-| `decoder` | Processing | Setup, begin/reset each epoch, readiness check, decode, teardown. |
-| `filter` | Processing | Preserve the window layout; accept explicit `pre_trigger_data`. |
-| `epoch_detector` | Processing | Return an ordered batch of sample boundaries. |
-| `paradigm` | Stimulation | Setup with drawing/trigger capabilities, present trial/result, render frame, report busy state, teardown. |
-| `trigger` | Stimulation | Setup, send, clear, teardown on the host's owner thread. |
-| `effector` | Actuation | Setup, execute, quiesce and teardown through one serial owner. |
+| `acquisition` | Acquisition | Fixed `trigger_mode` (`"events"` / `"level"`), async connect/observe/start/read (`SourceChunk`)/stop/disconnect; optional `resume_mode` & checkpoints. |
+| `epoch_detector` | Processing | `detect(chunk: SourceChunk)` returning ordered `EpochBoundary` records. |
+| `filter` | Processing | Whole-window `apply(data, info: FilterInfo)` preserving shape/layout; optional `setup()`/`teardown()`. |
+| `decoder` | Processing | `decode(filtered_window, info: DecodeInfo) -> DecodeResult` (`Prediction`, `Abstention`, or `None`); optional `setup()`/`begin_epoch()`/`should_decode()`/`teardown()`. |
+| `paradigm` | Stimulation | `setup(capabilities: ParadigmCapabilities)`, `present_trial(params)`, `render_frame(frame: FrameInfo)`, `is_presenting()`; optional `present_result(prediction)` (default no-op), `teardown()`, `required_refresh_rate_hz`. |
+| `trigger` | Stimulation | `send(event_id)` and `clear()` on the renderer owner thread; optional `setup()`/`teardown()`. |
+| `effector` | Actuation | `execute(command: ActionCommand)` and `quiesce()` through one serial owner; optional `setup()`/`teardown()`. |
 
-Use the [API reference](plugin-api-v1.md) for signatures and value invariants. A package's `domain` is classification, not execution ownership; mixed-kind packages are allowed.
+Use the [API reference](plugin-api-v1.md) for exact signatures and invariants.
 
 ## Write the files and imports
 
-Keep `manifest.toml` at the selected project root. Reference your Python module, parameter schema and packaged resources from that manifest. No registry decorator, build hook, `setup.py` or plugin wheel is needed.
+Keep `manifest.toml` at the selected project root. Reference your Python module, optional parameter schema, and packaged resources from the manifest. No registry decorator, build hook, `setup.py`, or plugin wheel is needed.
 
-Import only the supported contracts from `omnibci.sdk`. Use keyword-only constructor inputs:
+Import only from `omnibci.sdk` (plus the standard library and declared installed distributions). Every role receives a single positional `context` argument; stateless plugins may inherit the base constructor:
 
 ```python
-# Acquisition, Paradigm, TriggerEmitter or Effector
-__init__(self, *, parameters, resource_root)
+from omnibci.sdk import PluginContext, ProcessingContext
 
-# Decoder, Filter or EpochDetector
-__init__(self, *, parameters, resource_root, input_signal)
+# Acquisition, Paradigm, TriggerEmitter, or Effector
+def __init__(self, context: PluginContext) -> None:
+    self.params = context.parameters
+    self.assets = context.resource_root / "assets"
+
+# Decoder, Filter, or EpochDetector
+def __init__(self, context: ProcessingContext) -> None:
+    self.params = context.parameters
+    self.assets = context.resource_root / "assets"
+    self.input_signal = context.input_signal
 ```
 
-`parameters` is the selected Contribution's validated copy. `resource_root` is the fixed snapshot being executed; locate packaged assets beneath it instead of using the working directory. Processing receives only its mapped `SignalInfo`. Host IDs, revisions, services, original Acquisition metadata and transport envelopes stay private. Do not import backend implementation modules or vendor `omnibci`.
-
-Construct local state, acquire role resources during the corresponding setup/connect call, and release partial initialization during teardown/disconnect. Decoder `begin_epoch()` resets working state without reloading its model. A Filter and Decoder borrow arrays read-only. Effector `quiesce()` must finish or cancel prior output; a timeout or process exit alone cannot prove that a physical device has stopped.
-
-Declare `api_version = "1"`, `manifest_version = 1`, an exact release version, parameter schemas, and the kind-specific declarations in the [manifest guide](plugin-manifest.md). Empty parameters still use an empty closed object schema. Paradigm trial/result and Effector command schemas are separate from constructor parameters. Only Decoders declare channel requirements.
-
-Paradigms implement `render_frame(elapsed_seconds: float) -> None` on the renderer owner thread. The host owns event polling and VSync frame submission, while plugins own stimulus state and drawing via `RenderSurface`.
+- `context.parameters` is the selected Contribution's validated copy (with any `"format": "path"` strings resolved on the executing node).
+- `context.resource_root` points to the verified package root; locate packaged assets beneath it rather than using the working directory.
+- `context.input_signal` describes only the mapped signal rows and positive `float` sample rate (`µV`/`μV` normalized to `uV`).
+- Static AST validation rejects imports from private `omnibci.*` modules and relative imports escaping the package root. Do not vendor `omnibci`.
+- Acquire heavy/device resources in `connect()`/`setup()` and release partial initialization in `disconnect()`/`teardown()`. Do not mutate borrowed NumPy arrays in place.
+- Declare `manifest_version = 1`, `api_version = "1"`, lowercase `publisher` / `id` / `contribution_id`, exact dot-numeric `version`, and kind-specific declarations (`trial_schema` for paradigms, `actions` for effectors, optional `configuration` / `channel_requirements` / `targets`) as documented in [plugin-manifest.md](plugin-manifest.md).
 
 ## Validate and package
 
@@ -49,17 +55,15 @@ omnibci-plugin validate examples/decoder_plugin
 omnibci-plugin package examples/decoder_plugin --output dist/oz-polarity-demo.zip
 ```
 
-You can also run `python -m omnibci.plugin_cli` with the same arguments. When receiving a source repository, select its actual plugin directory; an enclosing repository ZIP is not automatically unwrapped.
+You can also run `python -m omnibci.plugin_cli` with the same arguments. Select the directory containing `manifest.toml` and place output archives outside that directory.
 
-Both commands use the same static installer rules and report the exact package identity, Contributions, file inventory and archive SHA-256. They execute no plugin code, build hook or dependency installer. `validate` discards its temporary artifact. `package` publishes the requested archive only after validation succeeds.
-
-Archives have deterministic file order, timestamps and modes. VCS, virtual environments, caches, bytecode and `.omnibci-dev` are excluded. Required runtime resources, including resource ZIPs, are retained. Put output archives outside the selected project root so previous outputs cannot be packaged recursively. Symlinks, unsafe/nonportable paths and bundled `omnibci` namespaces are rejected.
+Both commands run identical static manifest, JSON Schema, and AST import checks without executing plugin code. Archives have deterministic order, timestamps, and permissions; VCS metadata, virtual environments, caches, bytecode, and `.omnibci-dev` are excluded; symlinks and vendored `omnibci` namespaces are rejected.
 
 ## Develop a fixed snapshot
 
-Create a JSON file mapping module names to their existing **current configuration** objects: `expected_revision`, `settings`, `bindings`. Use `expected_revision: null`; every run begins with isolated configuration. Bindings contain exact selections and parameters. Decoder bindings also require `processing_input`.
+Create a JSON file mapping module names to their current configuration objects (`expected_revision`, `settings`, `bindings`). Use `expected_revision: null`; every run begins with isolated configuration. Decoder bindings require `processing_input`, and Effector bindings accept `target_mapping`.
 
-This complete example uses the tested Decoder starter with built-in File Reader and epoch detection. Replace the recording path with an existing absolute CNT path whose mapped EEG channels include `Oz`:
+This example runs the tested Decoder starter with the built-in File Reader and epoch detector. Replace `data_file_path` with an existing recording path whose mapped EEG channels include `Oz`:
 
 ```json
 {
@@ -68,7 +72,7 @@ This complete example uses the tested Decoder starter with built-in File Reader 
     "settings": {},
     "bindings": [{
       "slot": "acquisition.source",
-      "selection": {"package_id": "OmniBCI.file_reader", "contribution_id": "default", "version": "0.1.0"},
+      "selection": {"package_id": "omnibci.file_reader", "contribution_id": "default", "version": "0.1.0"},
       "parameters": {"data_file_path": "/absolute/path/recording.cnt", "file_reader_chunk_size": 1000}
     }]
   },
@@ -92,36 +96,23 @@ This complete example uses the tested Decoder starter with built-in File Reader 
 }
 ```
 
-An empty output list keeps all source signal channels. Use an explicit verified mapping when the model needs selected, renamed or reordered channels; see the [Decoder guide](decoder-plugin-development.md#manifest-and-channel-requirements). The file path is a plugin parameter, not a host-supplied source directory. Relative file-path parameters in `--configuration` resolve against the configuration file's directory, while relative recording paths supplied at runtime resolve against the active configuration directory (`OMNIBCI_CONFIG_DIR` or platform user configuration directory); use absolute paths for external recordings.
+Relative `"format": "path"` strings in `--configuration` resolve against the configuration file's directory during development, and against the executing node's configuration directory (`OMNIBCI_CONFIG_DIR` or platform user config dir) at runtime.
 
 ```sh
 omnibci-plugin develop examples/decoder_plugin --contribution oz-polarity --configuration /absolute/path/development.json --command-timeout 60
 ```
 
-`--command-timeout` sets the existing host command timeout for this isolated run only. The example allows 60 seconds for cold File Reader/model initialization; without this option, the normal host default is 10 seconds. Use a finite positive value suited to the intended device/model. This does not retry failed actions or change cleanup confirmation.
-
-The command prints the fixed snapshot path/digest and starts the normal API at `http://127.0.0.1:8002`; `--port` selects another local API port. The requested Contribution must be selected in its owning module. Processing requires an explicit Acquisition companion configuration so the model receives prepared input. Output modules must use managed local hosts. Their existing connection settings remain in their module configuration.
-
-The command connects/starts exactly the configured modules through normal application actions. It does not begin reading, dispatch a stimulation trial or replay a device command. Use normal API/console controls when ready. Point the console at this development API. Startup, validation and resource failures remain real host failures.
-
-Use repeated `--companion /path/release.zip` arguments for non-builtin companions. The development catalog resolves exact identities only from these installations, the selected source snapshot and built-ins. It never borrows the normal mutable inventory. No marketplace account is needed.
+- `--command-timeout` sets the host command timeout for this isolated run (default 10 s).
+- The command prints the fixed snapshot path/SHA-256 and starts the normal API at `http://127.0.0.1:8002` (`--port` overrides).
+- Use repeated `--companion /path/release.zip` arguments for non-builtin companions.
+- Modules start through normal host lifecycles without auto-reading, dispatching trials, or replaying device commands.
 
 ## Edit, stop, restart
 
-Press Ctrl+C (or Ctrl+Break on Windows) and wait for the host to finish cleanup. Managed child processes defer console interrupt signals to the host so shutdown settles outputs and workers in order. Then edit source and run the same command again. A running Instance continues reading its original fixed resources. A new run gets new processes, configuration, inventory and digest, even when the project's development version is unchanged. There is no hot reload or automatic hardware replay.
+Press Ctrl+C (or Ctrl+Break on Windows) and wait for confirmed shutdown. Clean runs remove their `.omnibci-dev/run-*` snapshot automatically; unconfirmed shutdown retains the run directory for diagnostics without blocking later runs. Edit source and relaunch for a fresh snapshot and digest (no hot reload).
 
-Each project uses `.omnibci-dev` for isolated `run-*` snapshot directories. Successful confirmed shutdown removes that run's directory automatically. An interrupted launch, abnormal exit or unconfirmed cleanup retains that `run-*` directory for diagnostics without creating a persistent workspace lock or blocking subsequent runs. Before starting another run that uses exclusive hardware or fixed ports, confirm that any orphaned processes or device operations from the failed run have stopped. Keep retained run directories while investigating.
-
-Development is not an OS security sandbox. Plugin code runs with the host process's permissions and normal device admission. The fixed snapshot path supports source debugging without symlinking execution back to mutable workspace files.
+Development is not an OS security sandbox; plugins execute under the operator-trusted host model.
 
 ## Share or install a release
 
-Package the reviewed source and increment its release version whenever distributed bytes change. Install a received ZIP through **Plugins → Install ZIP…**, enable its exact version, select the Contribution and use its module's Connect/Start action. Saved Profiles are optional reusable parameter copies; they do not activate a plugin.
-
-Market downloads and local ZIPs converge on the same installer and immutable release rules. Already installed eligible packages start offline; only marketplace acquisition needs repository access. A development snapshot does not overwrite an ordinary installed release of the same identity/version.
-
-## Verify the role you implemented
-
-Exercise construction from the packaged artifact, invalid parameters and inputs, required method results, partial setup failure, cancellation and confirmed cleanup. For Processing, test mapped/reordered channels, short windows, repeated epochs, absent pre-trigger data and read-only arrays. For outputs, test serialized ownership and failure to settle. Static validation proves package structure; it cannot prove role behavior or physical timing.
-
-The repository tests cover all seven kinds, immutable source edits, companion isolation, interrupted startup, fresh processes and successful/uncertain shutdown. The installed-wheel check covers packaged resources and SDK identity. Display timing, hardware delivery and physical stopping require tests on the intended equipment; see [validation](validation.md).
+Increment `package.version` whenever distributed bytes change, package with `omnibci-plugin package`, and install via **Plugins → Install ZIP…** (or a signed market repository). Enable the exact version, select the Contribution in its owning module, and Connect/Start. Packages targeting another OS can be installed, enabled, and configured on the controller while execution checks run on the target node before import.

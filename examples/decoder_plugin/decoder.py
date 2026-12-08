@@ -22,9 +22,10 @@ class OzPolarityDemo(Decoder):
         if "Oz" not in names:
             raise ValueError("Oz Polarity Demo requires an Oz input channel")
         self.oz_index = names.index("Oz")
-        self.sample_count = max(
-            2, math.ceil(parameters["window_duration"] * input_signal.sample_rate),
-        )
+        duration = parameters["window_duration"]
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)):
+            raise ValueError("Oz Polarity Demo requires a numeric window_duration")
+        self.sample_count = max(2, math.ceil(duration * input_signal.sample_rate))
 
     def setup(self) -> None:
         pass

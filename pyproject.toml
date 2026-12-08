@@ -53,6 +53,7 @@ dev = [
     # Runtime dependency for Starlette TestClient.
     "httpx>=0.27",
     "import-linter>=2.0",
+    "mypy==2.4.1",
 ]
 
 [tool.setuptools.packages.find]

@@ -1,82 +1,67 @@
 # Plugin API v1 Domain Contracts
 
-This document specifies the implemented **Plugin API v1** Python contracts: the canonical 18-name `omnibci.sdk` exports, two constructor signatures, value invariants, and role lifecycles. See the [manifest guide](plugin-manifest.md) for `manifest.toml` and schema rules, the [developer guide](plugin-development.md) for author workflows (`validate`, `package`, `develop`), and [validation](validation.md) for automated and physical-device verification.
+This document specifies the implemented **Plugin API v1** Python contracts: the canonical 29-name `omnibci.sdk` export surface, single-argument context construction, value invariants, and role lifecycles. The docstrings and type annotations on the exported symbols in [omnibci/sdk/__init__.py](../omnibci/sdk/__init__.py) and [omnibci/domain/ports/](../omnibci/domain/ports/) are normative. See the [manifest guide](plugin-manifest.md) for `manifest.toml` and schema rules, the [developer guide](plugin-development.md) for author workflows (`validate`, `package`, `develop`), the [decoder guide](decoder-plugin-development.md) for the runnable starter, and [validation](validation.md) for automated and physical-device verification.
 
-Terminology follows the [manifest guide](plugin-manifest.md): a **Package** declares **Contributions**; an owning **Module Host** constructs their **Instances**. The seven public role classes are contracts implemented by Contribution entry-point classes, and their methods are invoked on Instances. Package, catalog, profile, and binding identities stay outside the SDK; these names add no public base class or export.
+Terminology follows the [manifest guide](plugin-manifest.md): a **Package** declares **Contributions**; an owning **Module Host** constructs their **Instances**. The seven public role classes are contracts implemented by Contribution entry-point classes, and their methods are invoked on Instances with positional arguments. Package, catalog, profile, and binding identities stay outside the SDK.
 
-## 1. Scope and simplification rules
+## 1. Scope and compatibility rules
 
 - Keep the public API sufficient for all seven contribution kinds. Reducing exposed types does not remove checkpoint/resume, preview, channel mapping, baseline correction, trial feedback, output settlement, or package/configuration management.
-- Pass only the plugin's parameters, its own resource directory, and the signal layout needed by processing roles. Keep module, revision, connection, and generation identities and global configuration in the host.
-- Use ordinary keyword arguments instead of generic construction contexts and single-purpose call wrappers. Retain typed values where their fields and invariants form a meaningful contract.
-- Use normal Python exceptions. The host owns error categories, command receipts, and operational identity; no plugin error hierarchy or SDK error-code registry is needed.
-- Preserve array-based execution and module ownership. Do not add a general plugin lifecycle base, service locator, per-plugin process, or compatibility dispatcher.
-
-`omnibci.sdk` is a thin public export path for canonical domain contracts. Application plans and infrastructure runtime objects stay private. A separate SDK distribution is unnecessary.
+- Pass only a role-scoped context (`PluginContext` or `ProcessingContext`) carrying the plugin's validated parameters, its own verified resource directory, and (for processing roles) the mapped `SignalInfo`. Keep module, revision, connection, and generation identities and global configuration in the host.
+- Invoke constructors and role callbacks with **positional arguments** so authors may choose parameter names freely and future `1.x` hosts can add optional fields to frozen `kw_only=True` context/info records without breaking `1.0` plugins.
+- Use normal Python exceptions (`ValueError`/`TypeError` for invalid values, ordinary exceptions for runtime failures). The host owns error categories, command receipts, and operational identity; no SDK exception hierarchy exists.
+- `omnibci.sdk` is a thin public export path over canonical domain contracts, depending only on the Python standard library and NumPy. The package ships a PEP 561 `py.typed` marker (`omnibci/py.typed`).
 
 ## 2. Public export inventory
 
-The [SDK](../omnibci/sdk/__init__.py) has **18 public names**. Each is required by a role, a structured boundary value, or a narrow injected capability.
+[omnibci.sdk](../omnibci/sdk/__init__.py) exports **29 public names** (`__all__`), each backed directly by its canonical domain definition (or constant/alias):
 
 | Group | Public names | Purpose |
 | --- | --- | --- |
-| Contribution roles | `SignalSource`, `Filter`, `Decoder`, `EpochDetector`, `Paradigm`, `TriggerEmitter`, `Effector` | Implement the seven contribution kinds. |
-| Signal layout | `SignalInfo`, `ChannelDescriptor` | Describe sample rate and ordered channels without host identity. |
-| Acquisition results | `SourceObservation`, `SourceCheckpoint` | Keep metadata inspection and resumable source state complete. |
-| Processing results | `Prediction`, `EpochBoundary` | Return validated predictions and ordered sample boundaries. |
-| Drawing | `RenderSurface`, `Color`, `Rect`, `TextureHandle` | Draw and manage textures without controlling the window or submission loop. |
-| Trigger capability | `TriggerOutput` | Allow a paradigm to send/clear through the selected trigger without owning its lifecycle. |
+| Version | `API_VERSION` (`"1"`) | Exact Plugin API major contract identifier. |
+| Contribution roles (7) | `SignalSource`, `Filter`, `Decoder`, `EpochDetector`, `Paradigm`, `TriggerEmitter`, `Effector` | Base ABCs implemented by the seven contribution kinds. |
+| Construction contexts (2) | `PluginContext`, `ProcessingContext` | Frozen single-argument constructor contexts. |
+| Signal layout & acquisition (5) | `SignalInfo`, `ChannelDescriptor`, `SourceChunk`, `SourceObservation`, `SourceCheckpoint` | Typed layouts, separate signal/event chunks, inspection, and checkpoints. |
+| Processing info & results (6) | `FilterInfo`, `DecodeInfo`, `Prediction`, `Abstention`, `DecodeResult`, `EpochBoundary` | Per-call info, ordered boundaries, and all three decoder outcomes (`Prediction \| Abstention \| None`). |
+| Stimulation & drawing (7) | `ParadigmCapabilities`, `FrameInfo`, `RenderSurface`, `Color`, `Rect`, `TextureHandle`, `TriggerOutput` | Capabilities borrowed during setup, frame clock, drawing primitives, and trigger output. |
+| Actuation (1) | `ActionCommand` | Resolved effector action with optional confidence. |
 
-The SDK exports the same objects the host uses, not duplicate public models. Canonical definitions stay with the corresponding domain ports/values. Standard-library and NumPy types keep their own import paths. Generic contexts, a checkpoint subclass, decode-attempt/frame-phase wrappers, SDK-specific JSON aliases, and an exception hierarchy are omitted.
-
-The following remain private: internal `SignalChunk` timestamps/counters, internal epoch buffers, host-enriched `Classification`, source/connection/generation IDs, configuration revisions, mapping plans, fingerprints, command envelopes, runtime receipts, artifact locks, event buses, workers, and repositories.
-
-`RenderSurface` and `TriggerOutput` are narrower views of capabilities already required by the host. The same adapters/instances implement them directly without a compatibility wrapper, RPC proxy, or additional runtime layer. They specify supported use, not a Python security sandbox.
+The following remain host-private: internal `SignalChunk` timestamps/counters, internal epoch buffers, host-enriched `Classification`, source/connection/generation IDs, configuration revisions, mapping plans, fingerprints, command envelopes, runtime receipts, artifact locks, event buses, workers, repositories, and the full host `Renderer` protocol.
 
 ## 3. Construction and allowed inputs
 
-Construction uses ordinary keyword-only arguments with no `PluginContext` or API-version dispatch. This applies identically to built-ins, marketplace packages, local ZIP installs, and `omnibci-plugin develop` snapshots; package origin does not select an API variant or become a constructor field. See the [developer workflow](plugin-development.md).
-
-Two explicit signatures are selected by the contribution's declared kind:
+The loader constructs every plugin with a single positional `context` argument (`cls(context)`). Every role ABC provides a concrete default `__init__(self, context)` that accepts and ignores the context so stateless subclasses need not override `__init__`.
 
 ```python
-# Acquisition, paradigm, trigger and effector implementations.
-def __init__(self, *, parameters: Mapping[str, object], resource_root: Path):
-    ...
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PluginContext:
+    parameters: Mapping[str, object]
+    resource_root: Path
 
 
-# Filter, decoder and epoch-detector implementations.
-def __init__(
-    self,
-    *,
-    parameters: Mapping[str, object],
-    resource_root: Path,
-    input_signal: SignalInfo,
-):
-    ...
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ProcessingContext(PluginContext):
+    input_signal: SignalInfo
 ```
 
-`Mapping` comes from `collections.abc`; `Path` comes from `pathlib`. These are concrete authoring signatures, not a requirement for domain ports to import application construction types. The loader selects the signature from the kind before calling it and never probes signatures by catching constructor exceptions.
+- **Acquisition, Paradigm, TriggerEmitter, Effector** receive `PluginContext`.
+- **EpochDetector, Filter, Decoder** receive `ProcessingContext` (which adds `input_signal: SignalInfo`).
 
-| Input | Required boundary |
+| Field | Required boundary |
 | --- | --- |
-| `parameters` | Only this contribution's schema-validated JSON object. The host copies it; plugins treat it as a snapshot. Values must be JSON-compatible with finite numbers and bounded size/depth, even though the annotation uses `object`. |
-| `resource_root` | The selected plugin package's own verified resource directory on its execution node. It is not the installation inventory or a writable configuration directory. |
-| `input_signal` | Required only for processing roles. It describes their actual mapped input; rate and channel metadata have one authority. No separate sample-rate field or original acquisition descriptor is supplied. |
-| Runtime capabilities | Drawing and trigger operations enter paradigm `setup`. They are not placed in a constructor context or global service map. |
+| `parameters` | Independent, schema-validated copy of this contribution's JSON parameters after schema defaults and recursive `"format": "path"` resolution on the executing node. |
+| `resource_root` | Verified read-only package root directory on the executing node. Never use the process working directory to locate packaged assets. |
+| `input_signal` | Prepared mapped `SignalInfo` describing the actual signal rows delivered to processing roles. |
+| Runtime capabilities | Drawing (`RenderSurface`) and trigger (`TriggerOutput`) enter `Paradigm.setup(capabilities: ParadigmCapabilities)` — never the constructor. |
 
-The constructor initializes configuration and local state. Source connection, model preparation, GPU/device access, and resource release follow the relevant role lifecycle. Module import has no such side effects. An input-layout change requires a newly prepared binding.
+Constructors initialize local state only; I/O, device claims, model loading, and texture uploads belong in `connect()` / `setup()`. Module import must have no side effects.
 
-Before import, application preparation resolves the exact artifact on its execution node and retains a pending reference. The host consumes that private binding without another catalog search; actual artifact/environment pins, verified source-byte digests, readiness receipts, execution history, and store-mutation guards stay outside the SDK. Code is imported once per artifact/process while each binding receives a fresh instance. Generic loading does not own channel mapping, device readiness, or repository refresh.
-
-The [processing host](../omnibci/infrastructure/signal_processing/signal_processor.py) maps rows before detector/epoch execution, and [signal configuration](../omnibci/infrastructure/signal_processing/signal_configuration.py) passes that mapped `SignalInfo` to all three processing constructors. CCA/FBCCA read `input_signal.sample_rate`; filters receive `pre_trigger_data` at each call. The [logger effector](../omnibci/infrastructure/plugins/effectors/logger/effector.py) does not receive a module revision; host logging and receipts retain that identity.
-
-## 4. Shared values and ownership
+## 4. Shared values and invariants
 
 ### Signal layout
 
 ```python
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ChannelDescriptor:
     index: int
     name: str
@@ -86,162 +71,178 @@ class ChannelDescriptor:
     name_provenance: str | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SignalInfo:
-    sample_rate: int
+    sample_rate: float
     channels: tuple[ChannelDescriptor, ...]
 
     @property
     def signal_channel_count(self) -> int: ...
-
-    @property
-    def trigger_row_index(self) -> int: ...
-
-    @property
-    def output_row_count(self) -> int: ...
 ```
 
-[SignalInfo and ChannelDescriptor](../omnibci/domain/signal_info.py) enforce positive integer sample rates (excluding booleans), nonempty channels, contiguous zero-based indices, unique stable `channel_id` values, normalized lowercase `signal_type` labels, optional `unit`, and `name_provenance` in `(None, "generated")`. Native names can repeat; mapped-name and decoder-requirement checks remain in the host. Counts and final event-row index are derived from `channels`.
+- `sample_rate` is a positive finite `float` (rejecting `bool`; positive `int` values are normalized to `float`).
+- `channels` is nonempty with contiguous zero-based `index` values, unique stable `channel_id`s, normalized lowercase `signal_type`, optional `unit` where Unicode micro-volt spellings `µV` (U+00B5) and `μV` (U+03BC) normalize to ASCII `uV` without altering sample values, and `name_provenance` in `(None, "generated")`.
+- Legacy event-row properties (`trigger_row_index`, `output_row_count`) are not part of `SignalInfo`; events travel in their own vector on `SourceChunk`.
 
-`source_id`, `connection_id`, native-event description, and provenance are excluded from the layout supplied to processing plugins. Source-native descriptions and provenance remain in `SourceObservation`; host identities, fingerprints, stale-connection checks, and mapping plans remain in host records.
-
-### Arrays and predictions
-
-Acquisition and detector matrices have shape `(C + 1, N)` with a final event row. Filters and decoders receive `(C, N)` signal rows. Rank and real numeric dtype are validated; boolean, complex, and object arrays are rejected. Samples can contain NaNs independently of metadata validity. Normalized event values are finite, exact nonnegative integers; zero means no event.
-
-Source reads transfer ownership of returned storage. The host lends read-only views to plugins; a plugin copies anything it needs to retain or mutate. Filters may return the unchanged input or relinquish new storage. No unconditional full-array copy is performed on every call.
+### `SourceChunk`, ownership, and safe-integer IDs
 
 ```python
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SourceChunk:
+    samples: np.ndarray  # shape (C, N), C >= 1, N >= 1
+    events: np.ndarray   # shape (N,), exact integers in [0, 2**53 - 1]
+```
+
+- `samples` must be a plain (non-masked) 2D NumPy array `(C, N)` with `C >= 1, N >= 1` and one of the 11 accepted `<= 8`-byte real numeric dtypes (`float16`, `float32`, `float64`, `int8`, `int16`, `int32`, `int64`, `uint8`, `uint16`, `uint32`, `uint64`). `bool`, `complex`, `> 8`-byte, and object dtypes are rejected. `NaN` in signal rows is permitted.
+- `events` must be a plain (non-masked) 1D NumPy array of length `N` with one of the 8 accepted `<= 8`-byte integer dtypes (`int8`..`int64`, `uint8`..`uint64`), every entry within `0 .. 2**53 - 1` (`MAX_SAFE_INT`, ensuring lossless JSON/JavaScript precision). `0` denotes no event.
+- Within a single `start_stream()` run, `samples.dtype` must remain fixed; changing sample dtype after stream start fails as a source error.
+- Source reads transfer ownership to the host. The host lends **read-only** views to `EpochDetector`, `Filter`, and `Decoder`; plugins must copy any data they retain or mutate.
+- All portable target and event IDs (`Prediction.target_id`, `EpochBoundary.event_id`, `DecoderTarget`, `TargetBinding`, REST/WS IDs) enforce the safe-integer bound `0 .. 2**53 - 1` (`event_id` starts at `1`).
+
+### Predictions, abstentions, and boundaries
+
+```python
+@dataclass(frozen=True, slots=True)
 class Prediction:
-    target_id: int
-    confidence: float | None = None
+    target_id: int               # safe integer in [0, 2**53 - 1]
+    confidence: float | None = None  # finite in [0.0, 1.0] or None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Abstention:
+    detail: str = ""             # str (TypeError otherwise), len <= 256 (ValueError otherwise)
+
+
+DecodeResult: TypeAlias = Prediction | Abstention | None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class EpochBoundary:
-    offset: int
+    offset: int                  # 0 <= offset < N
     kind: Literal["start", "end"]
-    event_id: int | None
+    event_id: int | None         # safe integer in [1, 2**53 - 1] for "start"; None for "end"
 ```
-
-Python/NumPy integer targets are normalized to Python `int`, rejecting booleans and negative/fractional values. A target is an identifier; built-in SSVEP decoders use `1..40` (Classic40) or `1..10` (Command10). Confidence is absent or a finite non-boolean real value in `[0, 1]`. `None` from a decoder means no prediction; target zero is not a universal no-result sentinel. The host adds event, forced, timestamp, and correlation metadata to its internal `Classification` and `TrialOutcome`.
-
-Chunk timestamp/sequence validation and transport boundaries remain inside the host. Detectors receive sample data and positions, not host transport metadata.
 
 ## 5. Role contracts
 
-The following are required method signatures, with `ABC`/`Protocol` from the standard library and `np` denoting NumPy. There is no universal activation base class.
+All role callbacks return `None` unless a return type is specified; returning a non-`None` value (such as `False`) or an unawaited coroutine from a synchronous callback fails the contract.
 
-### 5.1 Acquisition
+### Default hooks summary
+
+| Role | Required abstract methods | Optional hooks with concrete defaults |
+| --- | --- | --- |
+| `SignalSource` | `trigger_mode`, `connect`, `observe`, `start_stream`, `read_chunk`, `stop_stream`, `disconnect` | `resume_mode = "restart-only"`, `checkpoint() -> None`, `restore_checkpoint()` (raises `NotImplementedError`) |
+| `EpochDetector` | `detect(chunk)` | — |
+| `Filter` | `apply(data, info)` | `setup()`, `teardown()` |
+| `Decoder` | `decode(filtered_window, info)` | `setup()`, `begin_epoch()`, `should_decode(raw_window) -> True`, `teardown()` |
+| `Paradigm` | `setup(capabilities)`, `present_trial(parameters)`, `render_frame(frame)`, `is_presenting()` | `required_refresh_rate_hz = None`, `present_result(prediction)` (no-op), `teardown()` |
+| `TriggerEmitter` | `send(event_id)`, `clear()` | `setup()`, `teardown()` |
+| `Effector` | `execute(command)`, `quiesce()` | `setup()`, `teardown()` |
+
+### 5.1 `SignalSource` (Acquisition)
 
 ```python
-@dataclass(frozen=True, kw_only=True)
-class SourceObservation:
-    native_text: str
-    signal_info: SignalInfo | None
-    native_event: str
-    provenance: Literal[
-        "device-reported", "file-reported", "protocol-defined", "user-declared"
-    ]
-    layout_error: str | None = None
-
-
-@dataclass(frozen=True, kw_only=True)
-class SourceCheckpoint:
-    resource_id: str
-    resource_revision: str
-    state: Mapping[str, object]
-
-
 class SignalSource(ABC):
+    def __init__(self, context: PluginContext) -> None: ...
+
     @property
+    @abstractmethod
     def trigger_mode(self) -> Literal["events", "level"]: ...
 
     @property
-    def resume_mode(self) -> Literal["restart-only", "live-current", "checkpoint"]: ...
+    def resume_mode(self) -> Literal["restart-only", "live-current", "checkpoint"]:
+        return "restart-only"
 
+    @abstractmethod
     async def connect(self) -> None: ...
+    @abstractmethod
     async def observe(self) -> SourceObservation: ...
+    @abstractmethod
     async def start_stream(self) -> None: ...
-    async def read_chunk(self) -> np.ndarray | None: ...
+    @abstractmethod
+    async def read_chunk(self) -> SourceChunk | None: ...
+    @abstractmethod
     async def stop_stream(self) -> None: ...
+    @abstractmethod
     async def disconnect(self) -> None: ...
-    def checkpoint(self) -> SourceCheckpoint | None: ...
-    def restore_checkpoint(self, checkpoint: SourceCheckpoint) -> None: ...
+    def checkpoint(self) -> SourceCheckpoint | None: return None
+    def restore_checkpoint(self, checkpoint: SourceCheckpoint) -> None: raise NotImplementedError(...)
 ```
 
-The host owns lifecycle state. Successful transitions return `None`; exceptions report failure. Connect precedes observing or starting; observe/refresh and checkpoint/restore run only while connected and stopped, with no pending read. Observation is not a prerequisite for streaming. `restore_checkpoint` stages the next start without starting reading.
+- `trigger_mode` and `resume_mode` are fixed after construction without I/O. In `"level"` mode, `TriggerEdgePreprocessor` normalizes held levels across chunk boundaries (`7, 7, 8, 8` → `7, 0, 8, 0`) on `events`.
+- `observe()` returns `SourceObservation(native_text=..., signal_info=..., native_event=..., provenance=..., layout_error=...)`. When native metadata is readable without a valid layout, `signal_info=None` with a nonempty `layout_error` (≤ 4096 chars).
+- One `read_chunk()` is active at a time; returning `None` signals clean EOF. Cancellation settles the pending read before `stop_stream()` / `checkpoint()` / `disconnect()`.
+- Checkpoint sources return `SourceCheckpoint(resource_id=..., resource_revision=..., state=...)` (≤ 65536 JSON bytes) while connected and stopped; `restore_checkpoint()` stages resumption at the next undelivered sample.
 
-If native metadata is readable but no usable layout can be produced, `observe()` returns its text with `signal_info=None` and a bounded, nonempty `layout_error` (at most 4096 characters). A valid layout requires `layout_error=None`. This supports [partial-inspection diagnostics](../tests/infrastructure/test_source_metadata.py) without another result wrapper or exception hierarchy. Native text is display information, never a substitute for typed layout. An exception from `observe()` means the observation itself failed.
-
-**Acquisition preview operates without a typed descriptor.** Reads and preview can run with `signal_info=None` while basic array/event validation still applies (see the [preview integration test](../tests/infrastructure/test_acquisition_preview_api_integration.py)). Processing attachment requires a validated layout and input preparation. When a descriptor exists, row count is validated before fan-out.
-
-A failed metadata refresh invalidates the cached descriptor and reports a failed inspection. It does not by itself disconnect an otherwise healthy source or disable preview; processing remains unprepared until a valid observation exists.
-
-One read is active at a time. `read_chunk()` returns a nonempty matrix or clean EOF `None`; waiting for live samples remains an await. Cancellation and bounded read timeouts allow the reader to settle before stop, checkpoint, or disconnect. Cleanup tolerates partial connection and repeated calls; an unresolved read does not authorize concurrent replacement or teardown.
-
-Both mode properties are required, available immediately after construction without I/O, and fixed for that configured instance. The host validates them before connecting; there are no inferred defaults or duplicate capability flags. They stay available when observation is skipped or fails.
-
-`trigger_mode` selects host normalization of held levels versus discrete events. Normalization state persists across chunks and resets at stream start; the detector does not repeat normalization.
-
-`resume_mode` is the single resume declaration. Checkpoint sources must return a `SourceCheckpoint` while connected and stopped after the read has settled; `None` in this mode is a contract failure. Live-current sources resume without replay and may have a gap; restart-only sources cannot satisfy automatic resume. Non-checkpoint sources return `None` from `checkpoint()` and raise `NotImplementedError` from `restore_checkpoint()`.
-
-Checkpoint state is bounded (at most 65536 JSON bytes), copied JSON opaque to the host. Required `resource_id`/`resource_revision` identify the input, not a host connection. The plugin verifies its resource when restoring; the host also verifies contribution and configuration pins. See [FileReader](../omnibci/infrastructure/plugins/acquisition/file/reader.py) and [source checkpoint selection](../omnibci/application/source_checkpoint.py).
-
-### 5.2 Filter
-
-```python
-class Filter(ABC):
-    def apply(self, data: np.ndarray, *, pre_trigger_data: np.ndarray | None) -> np.ndarray: ...
-```
-
-Construction provides the prepared layout/rate. Each call supplies the accumulated post-trigger window and `pre_trigger_data`: the original mapped samples captured before the opening trigger, with the same channel order, rate, and units. `None` or zero width means no usable reference. Capturing these samples does not apply baseline correction automatically. Every filter receives the same original reference, not the preceding filter's output.
-
-Preserve channel count, order, meaning, sample count, rate, and units. Numeric dtype conversion is allowed. Ordered filters are validated stage by stage for rank, shape, and dtype. A v1 filter transforms a whole window; repeated calls are not incremental sample delivery. Immutable coefficients and local caches are sufficient; pure filters have no external-resource lifecycle.
-
-The built-in [baseline filter](../omnibci/infrastructure/plugins/algorithms/filters/baseline_correction.py) receives `pre_trigger_data` directly, and the [epoch pipeline](../omnibci/infrastructure/signal_processing/epoch/pipeline.py) validates every output before the next stage and lends read-only views without copying full matrices. Shape checks cannot prove that an algorithm preserved units or channel meaning; that remains an implementation obligation.
-
-### 5.3 Decoder
-
-```python
-class Decoder(ABC):
-    def setup(self) -> None: ...
-    def begin_epoch(self) -> None: ...
-    def should_decode(self, raw_window: np.ndarray) -> bool: ...
-    def decode(
-        self, filtered_window: np.ndarray, *, latest_raw_segment: np.ndarray
-    ) -> Prediction | None: ...
-    def teardown(self) -> None: ...
-```
-
-One prepared instance owns reusable model resources through `setup`/`teardown`. Calls are serialized on one execution owner: `setup` once, then `begin_epoch` and execution for each epoch, then `teardown` after pending calls settle. Required `begin_epoch()` resets working state for every epoch, even repeated event IDs, while retaining the model. Stateless implementations explicitly do nothing. It receives no ground-truth event label or host identity. One epoch is active at a time, and there is no per-epoch cloning hook.
-
-`setup()` must complete before an input preparation or configuration application is acknowledged. A cancelled or rejected candidate releases partial resources; replacing a model first closes the old binding outside an active epoch. Reset cancels pending configuration before releasing the binding. Stop and exceptional exit release remaining models. `teardown()` is attempted once per instance, including after partial setup failure; a failed attempt blocks reuse and faults the processing owner while other safe releases continue.
-
-`should_decode()` sees the raw accumulated post-trigger window before filters. It returns a Python or NumPy boolean scalar; arrays, integers, `None`, and other truthy values are rejected. `decode()` sees that window after filters plus `latest_raw_segment`: the most recently appended mapped segment before filters (which is not all samples received since the previous decode and may be an empty `(C, 0)` array). Neither input contains the event row or pre-trigger baseline.
-
-The host bypasses `should_decode()` at a closing marker and records a forced attempt. A decoder must handle short windows and may return `None`; the host decides whether to continue collecting or close without a result. Duplicate attempts without new samples are suppressed during normal streaming and drain. A `Prediction` closes collection. No callback runs for an empty accumulated window.
-
-[Decoder](../omnibci/domain/ports/algorithm.py), the built-in CCA/FBCCA decoders, and [EpochProcessor](../omnibci/infrastructure/signal_processing/epoch/epoch_processor.py) follow this contract: CCA templates and FBCCA filter coefficients prepare once in `setup()` and are retained across `begin_epoch()` resets.
-
-### 5.4 EpochDetector
+### 5.2 `EpochDetector` (Processing)
 
 ```python
 class EpochDetector(ABC):
-    def detect(self, raw_data: np.ndarray) -> tuple[EpochBoundary, ...]: ...
+    def __init__(self, context: ProcessingContext) -> None: ...
+
+    @abstractmethod
+    def detect(self, chunk: SourceChunk) -> tuple[EpochBoundary, ...]: ...
 ```
 
-`detect()` receives the mapped matrix including its normalized event row (no `SignalChunk` transport wrapper) and returns all boundaries in that chunk. Offsets are integers in `[0, N)`, excluding booleans. A `"start"` boundary carries a positive `event_id`; an `"end"` boundary carries `None`. Results must be ordered by ascending offset, `"end"` before `"start"` on a tie, with at most one boundary of each kind at an offset and at most `2 * N` entries.
+The host normalizes `chunk.events` to `int64` before calling `detect(chunk)` positionally with read-only views. Returned boundaries must have integer offsets in `[0, N)`, sorted by ascending offset with `"end"` before `"start"` on ties, at most one boundary of each kind per offset, and at most `2 * N` entries.
 
-The host closes any active epoch before opening a new one, includes the start sample, and excludes the closing sample. A repeated start closes the active epoch; an end while idle is ignored. Pre-trigger buffering and state transitions live in the host. Detector state is recreated when an input is replaced so state cannot leak across streams.
+### 5.3 `Filter` (Processing)
 
-[ProcessingState](../omnibci/infrastructure/signal_processing/processing_state.py) invokes `detect()` once per chunk and validates the full returned batch before changing epoch state. The built-in detector scans the event row once and returns every nonzero marker as a `"start"` boundary.
+```python
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FilterInfo:
+    pre_trigger_data: np.ndarray  # always 2D (C, P); P == 0 when absent
 
-### 5.5 Drawing and trigger capabilities
+
+class Filter(ABC):
+    def __init__(self, context: ProcessingContext) -> None: ...
+    def setup(self) -> None: ...
+    @abstractmethod
+    def apply(self, data: np.ndarray, info: FilterInfo) -> np.ndarray: ...
+    def teardown(self) -> None: ...
+```
+
+- Ordered filters run `setup()` once per binding before `Decoder.setup()`, and `teardown()` once per entered instance in reverse order (decoder first, then filters in reverse) on stop, replacement, or partial setup failure (including the failing instance).
+- `apply(data, info)` transforms the whole accumulated post-trigger window `(C, N)` (not incremental samples). `info.pre_trigger_data` is always a 2D read-only `(C, P)` reference (`P == 0` when absent), identical for every filter stage.
+- Returned arrays must match `(C, N)` and one of the 11 accepted sample dtypes.
+
+### 5.4 `Decoder` (Processing)
+
+```python
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DecodeInfo:
+    is_final: bool
+
+
+class Decoder(ABC):
+    def __init__(self, context: ProcessingContext) -> None: ...
+    def setup(self) -> None: ...
+    def begin_epoch(self) -> None: ...
+    def should_decode(self, raw_window: np.ndarray) -> bool: return True
+    @abstractmethod
+    def decode(self, filtered_window: np.ndarray, info: DecodeInfo) -> DecodeResult: ...
+    def teardown(self) -> None: ...
+```
+
+- `should_decode(raw_window)` sees the accumulated post-trigger window before filters and must return a Python or NumPy boolean scalar. A closing boundary bypasses `should_decode()` and calls `decode(filtered_window, DecodeInfo(is_final=True))`.
+- Decision table:
+
+| Call kind | Return value | Host action |
+| --- | --- | --- |
+| Ordinary (`is_final=False`) | `Prediction` | Closes epoch as `decoded` (`reason="prediction"`), emits `TrialCompleted` + feedback + actuation. |
+| Ordinary (`is_final=False`) | `Abstention(detail=...)` | Closes epoch immediately as `no_result` (`reason="decoder_abstained"`, verbatim `detail`), releases buffer, emits zero feedback/actuation; subsequent unmarked chunks do not interrupt it. |
+| Ordinary (`is_final=False`) | `None` | Keeps epoch open for more samples. |
+| Final (`is_final=True`) | `Prediction` | Closes epoch as `decoded` (`reason="prediction"`, `forced=True`), emits `TrialCompleted` + feedback + actuation. |
+| Final (`is_final=True`) | `Abstention(detail=...)` | Closes epoch as `no_result` (`reason="decoder_abstained"`, verbatim `detail`), zero feedback/actuation. |
+| Final (`is_final=True`) | `None` | Closes epoch once as `no_result` with the closing boundary cause (`"end_marker"` or `"next_start"`). |
+
+### 5.5 Drawing, trigger, and `Paradigm` (Stimulation)
 
 ```python
 class RenderSurface(Protocol):
+    @property
+    def viewport_size(self) -> tuple[int, int]: ...  # framebuffer pixels; (0, 0) when minimized
+    def refresh_rate_hz(self) -> float | None: ...   # nominal monitor Hz or None
     def upload_texture(self, image: np.ndarray) -> TextureHandle: ...
     def release_texture(self, handle: TextureHandle) -> None: ...
     def clear(self, color: Color = Color(0.0, 0.0, 0.0)) -> None: ...
@@ -254,66 +255,82 @@ class TriggerOutput(Protocol):
     def clear(self) -> None: ...
 
 
-class TriggerEmitter(ABC):
-    def setup(self) -> None: ...
-    def send(self, event_id: int) -> None: ...
-    def clear(self) -> None: ...
-    def teardown(self) -> None: ...
-```
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ParadigmCapabilities:
+    renderer: RenderSurface
+    trigger: TriggerOutput
 
-`Color` validates finite RGBA components in `[0, 1]`, and `Rect` validates finite normalized-device coordinates with positive width and height. The NDC origin is at the viewport center with `+y` upward; `(Rect.x, Rect.y)` is the lower-left corner and may extend outside the visible viewport. A `TextureHandle` is opaque, surface-owned, and valid until release or shutdown; foreign and stale handles are rejected, while repeated release of an already released owned handle is harmless. `upload_texture()` consumes a positive-size `(H, W, C)` `uint8` array with `C` in `(1, 3, 4)` before returning.
 
-The host alone owns window initialization, event polling, frame submission, and shutdown. All drawing and texture calls run on the renderer owner thread. The full [Renderer](../omnibci/domain/ports/renderer.py) protocol stays private to the host.
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FrameInfo:
+    elapsed_seconds: float
 
-The trigger plugin owns device I/O; Stimulation owns `setup`/`clear`/`teardown` ordering. Paradigms receive only `TriggerOutput` (`send`/`clear`). A returning `send()` means the driver call returned, not that hardware delivery was optically or electrically verified. Explicitly configured no-trigger mode is supported and is never a silent fallback for failed hardware. [Curry8Trigger](../omnibci/infrastructure/plugins/acquisition/neuroscan/curry8/trigger.py) acquires its InpOut driver during `setup()`, releases it during `teardown()`, and preserves its blocking 20 ms clear behavior.
 
-### 5.6 Paradigm
-
-`render_frame()` receives `elapsed_seconds` from a monotonic clock relative to the start of the rendering session, while the host owns event polling and VSync frame submission. Paradigms that require a fixed monitor refresh rate may declare `required_refresh_rate_hz: float | None = None` for startup nominal display-rate validation, while the host logs both the reported and measured refresh rates.
-
-```python
 class Paradigm(ABC):
     required_refresh_rate_hz: float | None = None
 
-    def setup(self, *, renderer: RenderSurface, trigger: TriggerOutput) -> None: ...
+    def __init__(self, context: PluginContext) -> None: ...
+    @abstractmethod
+    def setup(self, capabilities: ParadigmCapabilities) -> None: ...
+    @abstractmethod
     def present_trial(self, parameters: Mapping[str, object]) -> None: ...
-    def present_result(self, result: Mapping[str, object]) -> None: ...
-    def render_frame(self, elapsed_seconds: float) -> None: ...
+    def present_result(self, prediction: Prediction) -> None: ...  # default no-op for open-loop paradigms
+    @abstractmethod
+    def render_frame(self, frame: FrameInfo) -> None: ...
+    @abstractmethod
     def is_presenting(self) -> bool: ...
     def teardown(self) -> None: ...
 ```
 
-All methods run serially on the renderer owner thread. `setup()` receives both required capabilities together; `teardown()` uses retained references and tolerates partial initialization. The host validates separate constructor, trial, and result schemas declared in the [manifest guide](plugin-manifest.md#manifest-version-1), retains operation/trial correlation, and rejects stale work before calling the plugin.
+- All paradigm and trigger methods run serially on the renderer owner thread. `render_frame()` must be synchronous and return `None`; async overrides or non-`None` returns fail before frame submission.
+- `required_refresh_rate_hz` validates nominal monitor refresh rate at startup (requiring positive window-monitor overlap) before `trigger.setup()` or `paradigm.setup()`.
+- `present_trial(parameters)` receives a validated copy matching `trial_schema` without default insertion.
+- `present_result(prediction)` receives a validated `Prediction(target_id=..., confidence=...)` forwarded across local or external peer transport. Malformed feedback payloads are logged and discarded; if a plugin's `present_result()` raises, the rendering window stays open while the error is logged and reported via `StimulationAck(command="PresentResult", status="error", message=...)`.
 
-[Classic40SSVEP](../omnibci/infrastructure/plugins/paradigms/classic40SSVEP/ssvep.py) uses `{"event_id": 1..40}` for cued trials, `{"event_id": 0}` for explicit free run, and `{"target_id": 1..40}` for result feedback. Host validation copies the declared JSON object without applying defaults; missing or malformed payloads never silently select a different operation. REST/IPC batches retain `n_trials` and require an equally sized `trial_params` object list (1–10000 trials, aggregate JSON at most 1 MiB). Numeric frontend controls declare `payload_key`; acknowledgements return `trial_params`, while operation identity stays host-owned.
-
-`is_presenting()` returns a Python `bool`: `True` while a trial or feedback is active, `False` when another trial may be admitted. An exception or invalid return faults the instance.
-
-### 5.7 Effector
+### 5.6 `Effector` (Actuation)
 
 ```python
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ActionCommand:
+    action_id: str
+    confidence: float | None = None
+
+
 class Effector(ABC):
+    def __init__(self, context: PluginContext) -> None: ...
     def setup(self) -> None: ...
-    def execute(self, command: Mapping[str, object]) -> None: ...
+    @abstractmethod
+    def execute(self, command: ActionCommand) -> None: ...
+    @abstractmethod
     def quiesce(self) -> None: ...
     def teardown(self) -> None: ...
 ```
 
-The host validates its internal command envelope, then checks the device payload against the plugin's [manifest command schema](plugin-manifest.md#manifest-version-1). It retains correlation and identity and passes only the device payload to `execute()`. [Actuator](../omnibci/infrastructure/actuation/actuator.py) serializes `setup`, `execute`, `quiesce`, and `teardown` on one execution owner. Device operations must settle within their declared bounds.
-
-`execute()` returning does not imply physical stop. Required `quiesce()` confirms that prior output has finished or been cancelled. Shutdown stops admission, settles pending/active calls, then calls `quiesce()` and `teardown()`. Cancelling an await or observing a timeout or process exit does not establish physical completion. Failed setup still receives partial cleanup, and failed quiescence remains visible even if resource release succeeds.
+- The actuation host validates incoming intents (`target_id` in `0 .. 2**53 - 1`), preserves latest-wins queue superseding before target mapping (`superseded` → `unmapped`), translates bound targets through the operator's `TargetMapping` into `ActionCommand(action_id=..., confidence=...)`, and passes `command` positionally to `execute(command)`.
+- Unbound targets acknowledge `"unmapped"` with zero `execute()` calls and unchanged settlement state.
+- `Actuator` serializes `setup`, `execute`, `quiesce`, and `teardown` on one worker thread. Required `quiesce()` must confirm prior physical work has finished or been safely cancelled; failed quiescence stays visible after teardown.
 
 ## 6. Failures and resource ownership
-
-No SDK exception hierarchy is required. Use `ValueError`/`TypeError` for invalid construction values and ordinary implementation exceptions for failures. The host supplies structured errors based on the operation and admission stage. Before invocation it can report schema or admission rejection; after an execution call begins, an exception is a failure with potentially uncertain effects, not proof that nothing happened.
-
-Contribution, configuration revision, and operation IDs stay in host records and are never injected into plugins merely for logging. Invalid returns at role boundaries (including non-boolean readiness/presenting values) fault the instance. Cleanup attempts all safe, applicable steps while preserving the original cause; it tolerates partial initialization and repeated release, and failed/unresolved cleanup is never reported as success. Teardown must not emit new work or race an unsettled call that still owns the resource.
 
 | Owner | Required execution discipline |
 | --- | --- |
 | Acquisition | One asynchronous read at a time; join it before stop, checkpoint, or disconnect. |
-| Processing | Ordered detector/filter/decoder calls; one active epoch; model setup/reset/teardown with one resource owner. |
-| Stimulation | Marshal trial/result input, readiness, drawing, and trigger operations to the renderer owner thread. |
-| Actuation | One execution owner for setup, commands, quiescence, and teardown; keep transport/heartbeat work responsive. |
+| Processing | Ordered detector/filter/decoder calls; one active epoch; `Filter.setup()` then `Decoder.setup()`, reverse-order `teardown()` once per entered instance. |
+| Stimulation | Marshal trial/result input, readiness, drawing, and trigger operations to the renderer owner thread; `paradigm.teardown()` → `trigger.clear()` → `trigger.teardown()` → `renderer.shutdown()`. |
+| Actuation | One execution owner for `setup`, `execute`, `quiesce`, and `teardown`; keep transport/heartbeat responsive. |
 
-Stimulation preparation initializes the renderer, sets up and clears the selected trigger, then sets up the paradigm with both capabilities. Shutdown stops admission and settles callbacks before paradigm teardown, trigger clear/teardown, and renderer shutdown, in that order. Failed partial setup gets matching cleanup: only clear a trigger whose setup completed, while its teardown handles any partial acquisition. A cleanup exception never skips other safe releases, and one host owns the full cleanup sequence.
+## 7. Compatibility guarantees across 1.x
+
+`omnibci.sdk` uses an unversioned import path for the `1.x` major line (`API_VERSION = "1"`). An unchanged `1.0` plugin whose declared `platforms`, `package.engines.omnibci`, and `[package.requires]` constraints are met must continue to load and preserve its observable behavior on every `1.x` host:
+
+| Evolution surface | 1.x compatibility rule |
+| --- | --- |
+| New host inputs | Added only as defaulted `kw_only=True` fields on existing context/info dataclasses (`PluginContext`, `ProcessingContext`, `FilterInfo`, `DecodeInfo`, `ParadigmCapabilities`, `FrameInfo`, `ActionCommand`). Existing callbacks never gain positional or keyword parameters. |
+| New hooks | Added only as concrete base methods whose default reproduces `1.0` behavior exactly. |
+| New plugin outputs | Plugin-returned dataclasses (`Prediction`, `Abstention`, `SourceChunk`, `SourceObservation`) gain only defaulted fields; omitted fields retain `1.0` meaning for the entire major. |
+| Value ranges & dtypes | ID bounds (`0 .. 2**53 - 1`), accepted dtypes, and validation limits start strict; widening within `1.x` is compatible, narrowing is breaking. |
+| New roles | Introduced as a new `contributions[*].kind`; packages using a new kind declare the first supporting host in `package.engines.omnibci` so older hosts reject them before import. |
+
+Within a compatible release line, `target_id` and `action_id` keep their behavioral meaning: display labels may change, whereas a different physical action requires a new `action_id`. When a Profile upgrades to a package version that removes an `action_id`, saved bindings referencing that ID require explicit operator rebinding or removal before activation. Any future per-action arguments require explicit opt-in from the selected action declaration, and unsupported binding arguments are rejected before activation.
+
+See [plugin-manifest.md](plugin-manifest.md#identity-and-version-grammar) for the distinct roles of `manifest_version`, `package.api_version`, `package.engines.omnibci`, `package.version`, and `configuration.schema_version`.

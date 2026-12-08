@@ -100,7 +100,7 @@ flowchart TB
 | **2. Desktop — Owned Local Server** | Electron App (**Start local service**) -> [server.py](../omnibci/presentation/server.py) `--desktop` | Electron spawns bundled CPython 3.14 on `127.0.0.1:0` with a per-launch random token over a private `stdin`/`stdout` JSONL control pipe and OS process-tree containment. |
 | **3. Shared Multi-Client Server** | Independent Server + concurrent Web and Desktop (**Connect to existing service**) clients | Multiple clients share live Engine/output state and WebSocket results while optimistic `expected_revision` checks prevent silent config overwrites; one-click cross-module Session macro-orchestration targets single active operator control on the client ([session-runner.ts](../web/src/domain/session-runner.ts)), and closing any client leaves the Server running. |
 | **4. Distributed Output Nodes** | Server (`auto_spawn = false`) + [run_stimulation.py](../scripts/run_stimulation.py) / [run_actuation.py](../scripts/run_actuation.py) | Remote display/device machines on a controlled laboratory LAN poll `/api/v1/config/nodes/{role}`, validate local plugins, complete a `PeerHello`/`PeerAccepted` TCP handshake with `IpcRuntime`, and operate with or without `NeuroEngine` running. |
-| **5. Isolated Plugin Development** | `omnibci-plugin develop` ([plugin_development.py](../omnibci/plugin_development.py)) | Packages a source plugin into a temporary directory with isolated `plugins/`, `configuration/`, and normal managed module hosts without touching user profiles or installed packages; relative `x-widget: "file-path"` parameters in `--configuration` resolve against the configuration file's directory when snapshotted. |
+| **5. Isolated Plugin Development** | `omnibci-plugin develop` ([plugin_development.py](../omnibci/plugin_development.py)) | Packages a source plugin into a temporary directory with isolated `plugins/`, `configuration/`, and normal managed module hosts without touching user profiles or installed packages; relative `"format": "path"` parameters in `--configuration` resolve against the configuration file's directory when snapshotted. |
 
 ---
 
@@ -111,7 +111,7 @@ flowchart TB
 | Layer / Package | Directory / File | Responsibility |
 | --- | --- | --- |
 | **Domain** | [omnibci/domain/](../omnibci/domain/) | Pure domain value objects (`SignalChunk`, `SignalInfo`, `ChannelDescriptor`, `ChannelBinding`, `ProcessingInput`, `ResolvedSignalPlan`, `Classification`, `Rect`, `Color`, `TextureHandle`) and core plugin/renderer ports (`SignalSource`, `TriggerEmitter`, `EpochDetector`, `Filter`, `Decoder`, `Paradigm`, `RenderSurface`, `Effector`). Zero infrastructure or framework dependencies. |
-| **Public Plugin SDK** | [omnibci/sdk/__init__.py](../omnibci/sdk/__init__.py) | Re-exports the exact **18 canonical symbols** comprising Plugin API v1 for third-party plugin authors. |
+| **Public Plugin SDK** | [omnibci/sdk/__init__.py](../omnibci/sdk/__init__.py) | Re-exports the exact **29 canonical symbols** (with PEP 561 `py.typed`) comprising Plugin API v1 for third-party plugin authors. |
 | **Shared Kernel** | [omnibci/shared/](../omnibci/shared/) | Cross-process `EventType` integer enum and lightweight slotted `Event` envelope with zero internal package dependencies. |
 | **Application** | [omnibci/application/](../omnibci/application/) | Use-case services (`services/`), command/query DTOs (`commands/`, `queries/`), command payload/receipt contracts (`command_contracts.py`), runtime admission (`runtime_admission.py`), configuration models & validation (`configuration/`), plugin catalog/package/market services (`plugin_management/`), and outbound ports (`ports/`). |
 | **Infrastructure** | [omnibci/infrastructure/](../omnibci/infrastructure/) | Concrete implementations: `acquisition/`, `signal_processing/`, `neuroengine/`, `ipc/`, `stimulation/`, `actuation/`, `plugin_management/`, `repositories/` (TOML storage), built-in `plugins/`, OS `process_lifecycle.py` & `process_tree.py`, and `server_logging.py`. |
@@ -202,8 +202,8 @@ sequenceDiagram
     participant Out as Results / WS / Outputs
 
     Acq->>Src: read_chunk()
-    Src-->>Acq: SignalChunk (rows = signal + trigger, seq_id, ts_ns)
-    Acq->>Acq: TriggerEdgePreprocessor (if trigger_mode == "level")
+    Src-->>Acq: SourceChunk (samples (C, N), events (N,))
+    Acq->>Acq: TriggerEdgePreprocessor (if trigger_mode == "level") + wrap SignalChunk
     Acq--)Acq: PreviewCapture.offer() (bounded side-channel)
     Acq->>DM: put_data(SignalChunk) (if processing_active is set)
     DM-->>Proc: get_data() -> ResolvedSignalPlan.apply(chunk)
@@ -211,20 +211,20 @@ sequenceDiagram
     alt Start Marker Detected
         Proc->>EP: initialize_epoch(chunk, start_idx, event_id, pre_trigger)
     end
-    EP->>EP: append samples -> Filters -> Decoder.decode_window()
-    alt Classification Produced (or End/Barrier Forced)
+    EP->>EP: append samples -> Filters -> Decoder.decode(window, DecodeInfo)
+    alt Prediction Produced (or End/Barrier Forced)
         Proc->>Bus: TrialCompleted(TrialOutcome) + EpochProcessed
         Bus-->>Out: ResultsService + WS Broadcaster + Stimulation/Actuation Bridge
-    else Non-Decoded Close (interrupted / no_result / error)
+    else Non-Decoded Close (decoder_abstained / no_result / interrupted / error)
         Proc->>Bus: EpochProcessed (inspection record only)
     end
 ```
 
 ### 5.2 Key Data-Plane Mechanisms
 
-1. **Normalized `SignalChunk` & Trigger Modes ([signal.py](../omnibci/domain/signal.py), [preprocessing.py](../omnibci/infrastructure/acquisition/preprocessing.py)):**
-   - Every source outputs 2D arrays shaped `(N_signal_channels + 1, N_samples)` where the final row holds integer event triggers, paired with a monotonically increasing `sequence_id` and nanosecond timestamp.
-   - Sources declaring `trigger_mode = "level"` automatically pass through `TriggerEdgePreprocessor` to convert sustained TTL level high states into single-sample rising-edge pulses (`0 -> event_id`).
+1. **Normalized `SourceChunk` / `SignalChunk` & Trigger Modes ([signal.py](../omnibci/domain/signal.py), [preprocessing.py](../omnibci/infrastructure/acquisition/preprocessing.py)):**
+   - Every `SignalSource.read_chunk()` returns a `SourceChunk(samples=(C, N), events=(N,))` with separated signal samples (fixed dtype per stream run) and safe-integer event codes (`0 .. 2**53 - 1`), which `AcquisitionRuntime` wraps into an internal `SignalChunk` carrying a monotonically increasing `sequence_id` and nanosecond timestamp.
+   - Sources declaring `trigger_mode = "level"` automatically pass through `TriggerEdgePreprocessor` to convert sustained TTL level high states into single-sample rising-edge pulses (`0 -> event_id`) on `events`.
 2. **Ordered Stream Attachment & Lossless Drain Barriers ([data_manager.py](../omnibci/infrastructure/ipc/data_manager.py), [signal_setup_service.py](../omnibci/application/services/signal_setup_service.py)):**
    - `Acquisition` can stream and serve waveform previews while `Processing` is stopped (`processing_active` event cleared -> `DataManager.put_data()` drops chunks in O(1) without blocking the device).
    - Attaching `Processing` validates observed `SignalInfo` against `ProcessingInput` channel bindings ([channel_mapping.py](../omnibci/domain/channel_mapping.py)), prepares `SignalProcessor`, sets `processing_active`, and injects `ProcessingInputStart(receipt, last_sequence)` directly into the same FIFO `mp.Queue` before new chunks.
@@ -232,7 +232,7 @@ sequenceDiagram
    - If `DataManager`'s bounded `mp.Queue(queue_size)` fills up, `Acquisition` emits `ProcessingInputFault` and detaches delivery while continuing source reading and previewing without dropping the hardware connection.
 3. **Epoch State Machine, Pre-Trigger Capture & Read-Only Safety ([signal_processor.py](../omnibci/infrastructure/signal_processing/signal_processor.py), [epoch_processor.py](../omnibci/infrastructure/signal_processing/epoch/epoch_processor.py)):**
    - `SignalProcessor` alternates between `AwaitingEpochState` and `AssemblingEpochState`, maintaining a rolling `PreTriggerBuffer` sized to `round(ALGORITHM.baseline_duration * sample_rate)`.
-   - Each start marker creates a fresh `EpochProcessor` with geometric buffer growth (`_append_samples`) so incremental `decode_window()` calls run without quadratic reallocation.
+   - Each start marker creates a fresh `EpochProcessor` with geometric buffer growth (`_append_samples`) so incremental `decode()` calls run without quadratic reallocation.
    - Post-trigger and pre-trigger `numpy.ndarray` views passed to plugins are marked `writeable = False` (`arrays.readonly`), preventing buggy filters or decoders from mutating shared history in place.
 4. **Monotonic Generation Counters & Bounded Results ([builder.py](../omnibci/infrastructure/neuroengine/builder.py), [results_service.py](../omnibci/application/services/results_service.py)):**
    - `NeuroEngineBuilder` allocates `mp.Array("q", (0, 0, -1))` shared between workers so `trial_number`, `epoch_number`, and `last_sequence` stay strictly monotonic across individual worker restarts within the same Engine `generation`.
@@ -284,8 +284,8 @@ All `IpcRuntime <-> Output Host` links use [protocol.py](../omnibci/infrastructu
 
 1. **Pre-Allocation Header Validation:** Readers validate the 8-byte header (`version == 1`, `body_size <= 1,048,576`) before reading the body, preventing peer-controlled memory exhaustion.
 2. **Pinned Execution Handshake (External Nodes):**
-   - External nodes ([node_client.py](../omnibci/infrastructure/node_client.py)) poll `GET /api/v1/config/nodes/{role}` until the role is prepared (`state == "running"`), receiving a role-scoped `NodeConfiguration` with `generation`, `module_revisions`, and `operation_id`.
-   - After initializing local plugins and hardware/display, the node dials TCP and sends `EventType.PeerHello` carrying its local `PluginExecutionReceipt` (artifact, bindings, content, and environment SHA-256 digests).
+   - External nodes ([node_client.py](../omnibci/infrastructure/node_client.py)) poll `GET /api/v1/config/nodes/{role}` until the role is prepared (`state == "running"`), receiving a role-scoped `NodeConfiguration` with `generation`, `module_revisions`, `operation_id`, and controller-pinned per-slot `content_sha256` digests.
+   - After verifying local plugin digests and execution requirements (`platforms`, `engines.omnibci`, `[package.requires]`) before import and initializing local hardware/display, the node dials TCP and sends `EventType.PeerHello` carrying its local `PluginExecutionReceipt` (artifact, bindings, content, and environment SHA-256 digests).
    - `NetworkServer` verifies `PeerIdentity.accepts(receipt)`, pins the receipt for single-connection exclusivity (`_one_connection`), records it in `PluginExecutionHistory`, and replies `EventType.PeerAccepted` before admitting business events.
 3. **Bounded Non-Blocking Sender, Cooperative Burst Yield & Anti-Replay:**
    - Each `PeerChannel` owns a bounded `asyncio.Queue` (default 64 items) tagged with the active socket's `connection_token`. EventBus callbacks enqueue without awaiting socket I/O; queue overflow or write timeout closes the socket, publishes `PeerDeliveryFault` (listing `unsent_command_ids`), and never replays queued messages onto a subsequent reconnection.
@@ -297,7 +297,7 @@ All `IpcRuntime <-> Output Host` links use [protocol.py](../omnibci/infrastructu
 
 ### 7.1 User Configuration & State Directory Layout
 
-Located at `OMNIBCI_CONFIG_DIR` or platform default (`~/Library/Application Support/OmniBCI` on macOS, `~/.config/OmniBCI` on Linux, `%LOCALAPPDATA%/OmniBCI` on Windows; see [config_paths.py](../omnibci/infrastructure/config_paths.py)). Both `resolve_config_path()` and the built-in `FileReader` plugin ([reader.py](../omnibci/infrastructure/plugins/acquisition/file/reader.py)) resolve relative recording paths against this active `config_root` rather than the process working directory (`cwd`), while preserving absolute and `~`-expanded paths directly:
+Located at `OMNIBCI_CONFIG_DIR` or platform default (`~/Library/Application Support/OmniBCI` on macOS, `~/.config/OmniBCI` on Linux, `%LOCALAPPDATA%/OmniBCI` on Windows; see [config_paths.py](../omnibci/infrastructure/config_paths.py)). Saved Profiles, snapshots, and node projections retain portable strings; on the executing node, `resolve_config_path()` and the plugin loader's recursive `"format": "path"` resolution resolve relative paths against this active `config_root` before constructing plugins (such as the built-in `FileReader`), while preserving absolute and `~`-expanded paths directly:
 
 ```text
 <config_root>/
@@ -349,12 +349,12 @@ At lifespan startup, `AppContainer.start()` / `start_async()` claims the process
 
 | Subsystem | Contribution Kind | Base Contract in `omnibci.sdk` | Execution Process |
 | --- | --- | --- | --- |
-| **Acquisition** | `acquisition` | `SignalSource` (+ `SignalInfo`, `ChannelDescriptor`, `SourceObservation`, `SourceCheckpoint`) | `AcquisitionWorker` |
-| **Processing** | `epoch_detector`<br>`filter`<br>`decoder` | `EpochDetector` (`EpochBoundary`)<br>`Filter`<br>`Decoder` (`Prediction`) | `SignalProcessingWorker` |
-| **Stimulation** | `paradigm`<br>`trigger` | `Paradigm` (borrows `RenderSurface`, `Rect`, `Color`, `TextureHandle`, `TriggerOutput`)<br>`TriggerEmitter` | `Stimulation` process / external node |
-| **Actuation** | `effector` | `Effector` | `Actuation` process / external node |
+| **Acquisition** | `acquisition` | `SignalSource` (+ `PluginContext`, `SignalInfo`, `ChannelDescriptor`, `SourceChunk`, `SourceObservation`, `SourceCheckpoint`) | `AcquisitionWorker` |
+| **Processing** | `epoch_detector`<br>`filter`<br>`decoder` | `EpochDetector` (`ProcessingContext`, `EpochBoundary`)<br>`Filter` (`FilterInfo`)<br>`Decoder` (`DecodeInfo`, `Prediction`, `Abstention`, `DecodeResult`) | `SignalProcessingWorker` |
+| **Stimulation** | `paradigm`<br>`trigger` | `Paradigm` (`PluginContext`, `ParadigmCapabilities`, `FrameInfo`, `RenderSurface`, `Rect`, `Color`, `TextureHandle`, `TriggerOutput`)<br>`TriggerEmitter` | `Stimulation` process / external node |
+| **Actuation** | `effector` | `Effector` (`PluginContext`, `ActionCommand`) | `Actuation` process / external node |
 
-Constructors follow one strict signature rule across API v1: keyword-only `parameters` (validated and defaulted against the contribution's JSON Schema) and `resource_root: Path`, plus `input_signal: SignalInfo` for the three Processing kinds.
+Constructors follow one strict signature rule across API v1: the loader builds a keyword-only context dataclass—`ProcessingContext(parameters=params, resource_root=root, input_signal=signal)` for the three Processing kinds or `PluginContext(parameters=params, resource_root=root)` for all other kinds (with schema defaults and `"format": "path"` resolution applied on the executing node)—and passes that context as a single positional argument (`cls(context)`). Every role ABC provides a concrete default `__init__(self, context)` and positional callbacks so third-party plugins stay forward-compatible across `1.x` hosts; see [plugin-api-v1.md](plugin-api-v1.md#3-construction-and-allowed-inputs).
 
 ### 8.2 Four-Stage Plugin Pipeline
 
@@ -366,10 +366,10 @@ flowchart LR
     Prep -->|"4. SHA-256 Verified Import"| Load["PluginLoader (_ArtifactFinder / _ArtifactSourceLoader)"]
 ```
 
-1. **Built-in & Managed Package Discovery ([catalog.py](../omnibci/infrastructure/plugin_management/catalog.py), [manifest.py](../omnibci/infrastructure/plugin_management/manifest.py)):** Scans built-in plugins (`omnibci/infrastructure/plugins/`) and enabled user packages (`OMNIBCI_PLUGIN_DIR`, `PLUGINS.user_dir`, or the platform default `<user_data>/plugins/`—on Windows, `%LOCALAPPDATA%\OmniBCI\plugins` with automatic upgrade fallback to legacy `%LOCALAPPDATA%\OmniBCI\OmniBCI\plugins` when only the legacy directory contains installed packages or `state/enabled.json`, and an explicit `PluginPackageStorageError` if both directories hold installed plugin state), validating `manifest.toml` v1, platform/Python/OmniBCI compatibility, channel requirements, and JSON Schemas without executing plugin code.
+1. **Built-in & Managed Package Discovery ([catalog.py](../omnibci/infrastructure/plugin_management/catalog.py), [manifest.py](../omnibci/infrastructure/plugin_management/manifest.py)):** Scans built-in plugins (`omnibci/infrastructure/plugins/`) and enabled user packages (`OMNIBCI_PLUGIN_DIR`, `PLUGINS.user_dir`, or the platform default `<user_data>/plugins/`—on Windows, `%LOCALAPPDATA%\OmniBCI\plugins` with automatic upgrade fallback to legacy `%LOCALAPPDATA%\OmniBCI\OmniBCI\plugins` when only the legacy directory contains installed packages or `state/enabled.json`, and an explicit `PluginPackageStorageError` if both directories hold installed plugin state), validating `manifest.toml` v1, JSON Schemas, and AST import rules without executing plugin code. Cross-OS `platforms`, `engines.omnibci`, and `[package.requires]` checks are deferred to executing-node preparation before import.
 2. **Package Store, Marketplace & Reference Protection ([store.py](../omnibci/infrastructure/plugin_management/store.py), [execution_history.py](../omnibci/infrastructure/plugin_management/execution_history.py), [package_service.py](../omnibci/application/plugin_management/package_service.py)):** Manages `.zip` archive installation, enable/disable state, marketplace downloads ([market.py](../omnibci/infrastructure/plugin_management/market.py)), and execution-receipt audit history with zero persistent runtime state files. A shared in-memory `threading.RLock` wired in [bootstrap.py](../omnibci/bootstrap.py) serializes configuration writes, artifact preparation, and package mutations: additive operations (`install`, `enable`) stay non-blocking while modules run, and `PluginPackageService` inspects saved profiles, accepted configurations, pending operations, and live runtime snapshots across `Engine`, `Stimulation`, and `Actuation` to block disabling or uninstalling in-use packages.
-3. **Artifact Preparation & Execution Receipts ([preparation.py](../omnibci/infrastructure/plugin_management/preparation.py)):** Before spawning a local host, `PluginArtifactPreparer` inventories every file in each selected plugin directory, embedding verified file maps (`PLUGINS.artifacts`) into the child's snapshot and generating a `PluginExecutionReceipt` recorded on startup confirmation.
-4. **Verified On-Demand Loading & Operator-Trusted Integrity Model ([loader.py](../omnibci/infrastructure/plugin_management/loader.py)):** Installs a custom `sys.meta_path` finder (`_ArtifactFinder`) that loads each plugin under an isolated synthetic package root `_omnibci_plugin_<sha256>`, forbids bytecode-only `.pyc` imports, refuses symlink/path escapes, and re-verifies every `.py` and native extension file's SHA-256 against the prepared inventory at load time. Third-party plugins follow an **operator-trusted code model** (provenance and SHA-256 integrity verification without OS sandboxing), and distributed output nodes target controlled laboratory LAN environments.
+3. **Artifact Preparation & Execution Receipts ([preparation.py](../omnibci/infrastructure/plugin_management/preparation.py)):** Before spawning a local host (or activating on an external node), `PluginArtifactPreparer` checks executing-node `platforms`, `engines.omnibci`, and PEP 440 `[package.requires]`, inventories every file in each selected plugin directory, embeds verified file maps (`PLUGINS.artifacts`) and `content_sha256` digests into the snapshot, and generates a `PluginExecutionReceipt` recorded on startup confirmation.
+4. **Verified On-Demand Loading & Operator-Trusted Integrity Model ([loader.py](../omnibci/infrastructure/plugin_management/loader.py)):** Installs a custom `sys.meta_path` finder (`_ArtifactFinder`) that loads each plugin under an isolated synthetic package root `_omnibci_plugin_<sha256>` (formatted in executing-node logs as readable `package_id@version` labels), resolves `"format": "path"` parameters on the executing node, forbids bytecode-only `.pyc` imports, refuses symlink/path escapes, and re-verifies every `.py` and native extension file's SHA-256 against the prepared inventory at load time. Third-party plugins follow an **operator-trusted code model** (provenance and SHA-256 integrity verification without OS sandboxing), and distributed output nodes target controlled laboratory LAN environments.
 
 ---
 
@@ -454,7 +454,7 @@ sequenceDiagram
 | Topic | Document |
 | --- | --- |
 | Plugin API v1 (`omnibci.sdk`) contracts & lifecycles | [plugin-api-v1.md](plugin-api-v1.md) |
-| `manifest.toml` v1 & parameter/payload JSON schemas | [plugin-manifest.md](plugin-manifest.md) |
+| `manifest.toml` v1, parameter & trial JSON schemas | [plugin-manifest.md](plugin-manifest.md) |
 | Plugin CLI workflow (`validate`, `package`, `develop`) | [plugin-development.md](plugin-development.md) |
 | Authoring a third-party Decoder plugin | [decoder-plugin-development.md](decoder-plugin-development.md) |
 | Web/Server REST, auth & WebSocket contracts | [frontend-separation.md](frontend-separation.md), [openapi.json](openapi.json) |
