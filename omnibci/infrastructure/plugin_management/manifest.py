@@ -17,7 +17,7 @@ from omnibci.infrastructure.plugin_management.descriptors import (
     PluginDescriptor, PluginEntrypoint, PluginPackageDescriptor,
 )
 from omnibci.infrastructure.plugin_management.compatibility import (
-    check_host_compatibility, validate_dependency_declarations,
+    validate_dependency_declarations, validate_engines,
 )
 from omnibci.infrastructure.plugin_management.inventory import is_bytecode_path
 from omnibci.infrastructure.storage import strict_json_loads
@@ -164,7 +164,7 @@ def _parse_contributions(
             f"{manifest_path}: unsupported api_version {api_version!r}"
         )
     try:
-        check_host_compatibility(package, host_version)
+        engines = validate_engines(package)
     except ValueError as exc:
         raise PluginManifestError(f"{manifest_path}: {exc}") from exc
     version = _raw_required_string(package, "version", manifest_path)
@@ -181,7 +181,7 @@ def _parse_contributions(
         location=package_dir.resolve(),
         api_version=api_version,
         version=version,
-        engines=dict(package.get("engines", {})),
+        engines=engines,
         requires=requires,
         manifest_version=1,
         platforms=_platforms(package, manifest_path),

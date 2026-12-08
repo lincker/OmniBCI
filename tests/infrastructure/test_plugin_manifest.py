@@ -251,8 +251,8 @@ def test_engine_ranges_match_in_installer_and_catalog(tmp_path, requirement):
     assert catalog.resolve_selection("acquisition", _selection()).package.engines == {"omnibci": requirement}
 
 
-@pytest.mark.parametrize("requirement", [">1", ">=2", "<1", "<=0.9", "==2", "^1", "~1", "1.*", "1.0.0", ">=1 || <2", ">=1,", ""])
-def test_mismatched_and_unsupported_engines_are_rejected_consistently(tmp_path, requirement):
+@pytest.mark.parametrize("requirement", ["^1", "~1", "1.*", "1.0.0", ">=1 || <2", ">=1,", ""])
+def test_unsupported_engines_syntax_is_rejected_consistently(tmp_path, requirement):
     with pytest.raises(PackageInstallError, match="engines"):
         _installer(tmp_path).install(_archive(tmp_path, manifest=_manifest(engines={"omnibci": requirement})))
     _write_package(tmp_path / "catalog", package_fields={"engines": {"omnibci": requirement}})
@@ -261,11 +261,43 @@ def test_mismatched_and_unsupported_engines_are_rejected_consistently(tmp_path, 
         catalog.resolve_selection("acquisition", _selection())
 
 
-def test_catalog_rechecks_host_compatibility_after_host_changes(tmp_path):
+@pytest.mark.parametrize("requirement", [">1", ">=2", "<1", "<=0.9", "==2", ">=1.1,<2"])
+def test_mismatched_engines_are_admitted_statically_and_blocked_before_import(tmp_path, monkeypatch, requirement):
+    from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter
+    from omnibci.infrastructure.plugin_management.loader import PluginLoadError, PluginLoader
+
+    sentinel = tmp_path / "imported.flag"
+    source = _write_package(tmp_path / "src", package_fields={"engines": {"omnibci": requirement}})
+    (source / "driver.py").write_text(
+        f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('imported')\nclass Driver: pass\n",
+        encoding="utf-8",
+    )
+    from omnibci.infrastructure.plugin_management.project_tools import package_project
+    archive = tmp_path / "pkg.zip"
+    package_project(source, archive)
+    installed = _installer(tmp_path).install(archive)
+    catalog = PluginCatalog({"acquisition": lambda: [PluginRoot(installed.location, "user", 0)]}, host_version="1.0.0")
+    descriptor = catalog.resolve_selection("acquisition", _selection())
+    assert descriptor.package.engines == {"omnibci": requirement}
+    adapter = CatalogConfigurationAdapter(catalog, platform_name="linux")
+    assert adapter.get("acquisition", _selection()).available is False
+
+    monkeypatch.setattr("omnibci.infrastructure.plugin_management.loader.installed_host_version", lambda: "1.0.0")
+    monkeypatch.setattr("sys.platform", "linux")
+    with pytest.raises(PluginLoadError, match="engines|requires OmniBCI"):
+        PluginLoader.load_entrypoint(descriptor, object)
+    assert not sentinel.exists()
+
+
+def test_catalog_adapter_rechecks_host_compatibility_after_host_changes(tmp_path):
+    from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter
+
     installed = _installer(tmp_path).install(_archive(tmp_path, manifest=_manifest(engines={"omnibci": ">=1,<2"})))
-    catalog = PluginCatalog({"acquisition": lambda: [PluginRoot(installed.location, "user", 0)]}, host_version="2.0.0")
-    with pytest.raises(PluginManifestError, match="engines"):
-        catalog.resolve_selection("acquisition", _selection())
+    catalog_v1 = PluginCatalog({"acquisition": lambda: [PluginRoot(installed.location, "user", 0)]}, host_version="1.0.0")
+    catalog_v2 = PluginCatalog({"acquisition": lambda: [PluginRoot(installed.location, "user", 0)]}, host_version="2.0.0")
+    assert catalog_v2.resolve_selection("acquisition", _selection()).package.engines == {"omnibci": ">=1,<2"}
+    assert CatalogConfigurationAdapter(catalog_v1, platform_name="linux").get("acquisition", _selection()).available is True
+    assert CatalogConfigurationAdapter(catalog_v2, platform_name="linux").get("acquisition", _selection()).available is False
 
 
 def test_installed_and_concurrent_versions_may_have_different_contributions(tmp_path):

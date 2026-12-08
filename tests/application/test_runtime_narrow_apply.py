@@ -767,12 +767,22 @@ async def test_output_address_change_is_local_and_failed_bind_restores_previous_
     port = blocker.sockets[0].getsockname()[1] if blocker else unused_tcp_port_factory()
     from omnibci.infrastructure.ipc.runtime import IpcRuntime
     from omnibci.application.services.stimulation_service import StimulationAppService
+    def pin_external(snap, modules):
+        return {
+            **snap,
+            "PLUGINS.expected_content_sha256": {
+                item["slot"]: "e" * 64
+                for item in snap.get("PLUGINS.bindings", ())
+                if item["slot"].split(".", 1)[0] in modules
+            },
+        }
+
     ipc = IpcRuntime()
     ipc.start()
-    stimulation = StimulationAppService(ipc, admission=h.engine.admission)
+    stimulation = StimulationAppService(ipc, admission=h.engine.admission, external_content_pinner=pin_external)
     h.runtime.stimulation = h.runtime.executor.stimulation = stimulation
     from omnibci.application.services.actuation_service import ActuationAppService
-    actuation = ActuationAppService(ipc, admission=h.engine.admission)
+    actuation = ActuationAppService(ipc, admission=h.engine.admission, external_content_pinner=pin_external)
     h.runtime.actuation = h.runtime.executor.actuation = actuation
     for output in (actuation, stimulation):
         output.prepare_external(original)

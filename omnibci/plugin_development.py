@@ -17,8 +17,11 @@ from omnibci.application.configuration.definitions import MODULES, validate_serv
 from omnibci.application.configuration.models import MODULE_KINDS
 from omnibci.application.configuration.service import ConfigurationService
 from omnibci.application.plugin_management.packages import PluginPackageConflictError
-from omnibci.infrastructure.config_paths import resolve_config_path
 from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter
+from omnibci.infrastructure.plugin_management.compatibility import (
+    check_dependencies,
+    check_engines,
+)
 from omnibci.infrastructure.plugin_management.installer import PackageInstallError
 from omnibci.infrastructure.plugin_management.store import ManagedPluginPackageStore
 from omnibci.infrastructure.plugin_management.project_tools import package_project
@@ -76,22 +79,10 @@ def _prepare_run(project, configuration, contribution, companions, workspace, *,
         for name, current in modules.items():
             candidate = profiles.propose(name, current["bindings"], settings=current["settings"])
             profiles.validate_module(candidate, active_kinds=MODULE_KINDS[name])
-            bindings_by_slot = {binding.slot: binding for binding in candidate.bindings}
-            for raw_binding in current["bindings"]:
-                binding = bindings_by_slot.get(raw_binding["slot"])
-                if binding is None:
-                    continue
+            for binding in candidate.bindings:
                 descriptor = store.catalog.resolve_selection(binding.kind, binding.selection)
-                properties = (descriptor.configuration_schema or {}).get("properties", {})
-                raw_params = raw_binding.get("parameters")
-                if not isinstance(raw_params, dict):
-                    continue
-                for param_key, prop_schema in properties.items():
-                    if not (isinstance(prop_schema, dict) and prop_schema.get("format") == "path"):
-                        continue
-                    raw_value = raw_params.get(param_key)
-                    if isinstance(raw_value, str) and raw_value.strip() and not Path(raw_value).expanduser().is_absolute():
-                        raw_params[param_key] = str(resolve_config_path(raw_value, base_dir=config_dir))
+                check_engines(descriptor.package.engines, store.installer.host_version)
+                check_dependencies(dict(descriptor.package.requires))
             selected_binding |= name == module and any(binding.selection == selected.selection for binding in candidate.bindings)
         if not selected_binding:
             raise ValueError("Development configuration must select the requested contribution in its owning module")
@@ -102,7 +93,7 @@ def _prepare_run(project, configuration, contribution, companions, workspace, *,
         (repository.root / "settings.toml").write_text(tomlkit.dumps(settings), encoding="utf-8")
         (run / "run.json").write_text(json.dumps({
             "module": module, "selection": selected.selection.to_dict(), "sha256": summary["sha256"],
-            "modules": modules,
+            "modules": modules, "path_base_dir": str(config_dir),
         }, sort_keys=True, allow_nan=False), encoding="utf-8")
         return run
     except BaseException:
@@ -117,6 +108,11 @@ def _child_environment(run):
         OMNIBCI_MARKET_CACHE_DIR=str(run / "market-cache"), MPLCONFIGDIR=str(run / "matplotlib"),
         PYTHONDONTWRITEBYTECODE="1",
     )
+    run_file = Path(run) / "run.json"
+    if run_file.is_file():
+        record = json.loads(run_file.read_text(encoding="utf-8"))
+        if isinstance(record.get("path_base_dir"), str) and record["path_base_dir"]:
+            environment["OMNIBCI_PATH_BASE_DIR"] = record["path_base_dir"]
     return environment
 
 

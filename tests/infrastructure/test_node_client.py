@@ -19,6 +19,7 @@ def configuration(*, generation="run-1"):
         (ProfileBinding("actuation.effector", "effector", None,
                         PluginSelection("test.effector", "logger", "1.0.0"), {}),),
         operation_id="prepare-1" if generation is not None else None,
+        expected_content_sha256={"actuation.effector": "e" * 64} if generation is not None else None,
     )
 
 
@@ -295,3 +296,110 @@ def test_supervisor_keeps_its_store_when_a_clean_restart_changes_the_environment
     node_client.run_configured_node("actuation", construct, server_url="http://server")
     assert len(starts) == 2
     assert seen_stores == [root.resolve(), root.resolve()]
+
+
+@pytest.mark.parametrize("case", ["missing", "null", "empty", "partial", "extra", "malformed", "mismatched"])
+def test_running_node_rejects_missing_or_mismatched_digests_before_import_or_setup(monkeypatch, tmp_path, case):
+    from omnibci.application.plugin_management.schema import PluginSchemaError
+    from omnibci.infrastructure.plugin_management.loader import PluginLoadError
+    from omnibci.infrastructure.plugin_management.preparation import PluginArtifactPreparer
+    from omnibci.infrastructure.plugin_management.project_tools import package_project
+    from omnibci.infrastructure.plugin_management.store import ManagedPluginPackageStore
+    from tests.infrastructure.test_plugin_contributions import _contribution, _write_package
+
+    sentinel = tmp_path / "imported.flag"
+    src = _write_package(
+        tmp_path / "src",
+        publisher="acme",
+        package_fields={"id": "arm"},
+        contributions=[_contribution("out", "effector", entrypoint="driver:Arm", configuration={
+            "schema": "configuration.schema.json", "schema_version": 1,
+        })],
+    )
+    (src / "configuration.schema.json").write_text(json.dumps({
+        "type": "object", "properties": {}, "additionalProperties": False,
+    }), encoding="utf-8")
+    (src / "driver.py").write_text(
+        f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('imported')\n"
+        "from omnibci.sdk import Effector\n"
+        "class Arm(Effector):\n"
+        "    def __init__(self, *, parameters, resource_root): pass\n"
+        "    def setup(self): pass\n"
+        "    def execute(self, command): pass\n"
+        "    def quiesce(self): pass\n"
+        "    def teardown(self): pass\n",
+        encoding="utf-8",
+    )
+    archive = tmp_path / "arm.zip"
+    package_project(src, archive)
+    plugin_dir = tmp_path / "node-plugins"
+    monkeypatch.setenv("OMNIBCI_PLUGIN_DIR", str(plugin_dir))
+    store = ManagedPluginPackageStore(plugin_dir)
+    pkg = store.install_archive(archive).package
+    store.set_enabled(pkg.package_id, pkg.version, True)
+    selection = pkg.contributions[0].selection
+    binding = ProfileBinding("actuation.effector", "effector", None, selection, {})
+    actual_digest = PluginArtifactPreparer(store).prepare(binding)["content_sha256"]
+
+    # Selected configuration without pins keeps the node waiting.
+    selected_payload = {
+        "success": True,
+        "data": {
+            "state": "selected",
+            "configuration": NodeConfiguration(
+                "actuation", {"actuation": "a" * 64}, None, None, {}, (binding,),
+                operation_id=None, expected_content_sha256=None,
+            ).to_dict(),
+        },
+    }
+    install_response(monkeypatch, selected_payload)
+    with pytest.raises(node_client.NodeConfigurationUnavailable):
+        node_client.fetch_node_configuration("http://localhost:8000", "actuation")
+    assert not sentinel.exists()
+
+    # Running configuration with any bad digest map fails before construct/import/setup.
+    running_config = NodeConfiguration(
+        "actuation", {"actuation": "a" * 64}, None, "run-1", {}, (binding,),
+        operation_id="prepare-1", expected_content_sha256={"actuation.effector": actual_digest},
+    ).to_dict()
+    if case == "missing":
+        running_config.pop("expected_content_sha256")
+    elif case == "null":
+        running_config["expected_content_sha256"] = None
+    elif case == "empty":
+        running_config["expected_content_sha256"] = {}
+    elif case == "partial":
+        running_config["expected_content_sha256"] = {"stimulation.paradigm": actual_digest}
+    elif case == "extra":
+        running_config["expected_content_sha256"] = {
+            "actuation.effector": actual_digest, "stimulation.paradigm": actual_digest,
+        }
+    elif case == "malformed":
+        running_config["expected_content_sha256"] = {"actuation.effector": "not-a-sha"}
+    elif case == "mismatched":
+        running_config["expected_content_sha256"] = {"actuation.effector": "0" * 64}
+
+    install_response(monkeypatch, {"success": True, "data": {"state": "running", "configuration": running_config}})
+    setup_calls = []
+    factory = Mock(side_effect=lambda **kw: setup_calls.append(kw))
+    with pytest.raises((PluginSchemaError, PluginLoadError, ValueError)):
+        node_client.run_configured_node("actuation", factory, server_url="http://localhost:8000")
+    factory.assert_not_called()
+    assert setup_calls == []
+    assert not sentinel.exists()
+
+    # Matching content_sha256 starts cleanly without prior import during preparation.
+    good_config = NodeConfiguration(
+        "actuation", {"actuation": "a" * 64}, None, "run-1", {}, (binding,),
+        operation_id="prepare-1", expected_content_sha256={"actuation.effector": actual_digest},
+    ).to_dict()
+    install_response(monkeypatch, {"success": True, "data": {"state": "running", "configuration": good_config}})
+    started = []
+    node_client.run_configured_node(
+        "actuation",
+        lambda **kw: (started.append(kw["settings_snapshot"]), Mock(run=Mock(return_value=False)))[1],
+        server_url="http://localhost:8000",
+    )
+    assert len(started) == 1
+    assert started[0]["PLUGINS.artifacts"]["actuation.effector"]["content_sha256"] == actual_digest
+    assert not sentinel.exists()

@@ -21,8 +21,8 @@ from omnibci.infrastructure.plugin_management.installer import PackageInstallErr
 from omnibci.infrastructure.plugin_management.paths import managed_package_path
 from omnibci.infrastructure.plugin_management.compatibility import (
     BASELINE_DISTRIBUTIONS, RESERVED_DISTRIBUTIONS, check_dependencies,
-    installed_host_libraries, installed_host_version, is_valid_distribution_name,
-    normalize_dependency,
+    check_engines, installed_host_libraries, installed_host_version,
+    is_valid_distribution_name, normalize_dependency,
 )
 from omnibci.infrastructure.plugin_management.catalog import vendor_plugins_dir
 
@@ -145,6 +145,7 @@ def _verify_prepared_declarations(binding: ProfileBinding, record: dict, *,
         raise ValueError('Prepared artifact declaration changed')
     if not descriptor.supports_platform(sys.platform):
         raise ValueError(f'Selected contribution is not supported on {sys.platform}')
+    check_engines(descriptor.package.engines, environment['host_version'])
     if descriptor.configuration_version != binding.configuration_version:
         raise ValueError('Configuration schema migration required')
     requires = dict(descriptor.package.requires)
@@ -192,6 +193,38 @@ class PluginArtifactPreparer:
     def __init__(self, store):
         self.store = store
 
+    def pin_external_contents(self, snapshot: dict, modules) -> dict:
+        """Pin per-slot package content_sha256 statically for external-node execution.
+
+        Verifies local package presence and file inventory without checking
+        controller OS, host version, or installed Python dependencies.
+        """
+        modules = tuple(modules)
+        if any(module not in MODULES for module in modules):
+            raise PluginLoadError('Unknown plugin preparation module')
+        result = deepcopy(snapshot)
+        bindings = configured_bindings(result, modules=modules)
+        raw_existing = result.get('PLUGINS.expected_content_sha256')
+        if raw_existing is not None and not isinstance(raw_existing, dict):
+            raise PluginLoadError('PLUGINS.expected_content_sha256 must map slots to SHA-256 digests')
+        expected = {
+            slot: digest for slot, digest in (raw_existing or {}).items()
+            if isinstance(slot, str) and slot.split('.', 1)[0] not in modules
+        }
+        for binding in bindings:
+            try:
+                descriptor = self.store.catalog.resolve_selection(binding.kind, binding.selection)
+                directory = None if descriptor.source == 'builtin' else self.store.plugin_dir
+                _, _, digest, _, _ = _artifact_state(
+                    descriptor.location, binding, directory,
+                    {'host_version': None, 'libraries': None},
+                )
+                expected[binding.slot] = digest
+            except _FAILURES as exc:
+                raise PluginLoadError(f'{binding.slot}: {exc}') from exc
+        result['PLUGINS.expected_content_sha256'] = expected
+        return result
+
     def prepare_snapshot(self, snapshot: dict, modules) -> dict:
         """Pin only this node's requested modules; retained pins are never refreshed."""
         modules = tuple(modules)
@@ -202,15 +235,46 @@ class PluginArtifactPreparer:
         existing = result.get('PLUGINS.artifacts', {})
         if not isinstance(existing, dict) or any(not isinstance(slot, str) for slot in existing):
             raise PluginLoadError('PLUGINS.artifacts must map slots to prepared artifacts')
+        expected_digests = result.get('PLUGINS.expected_content_sha256')
+        if expected_digests is not None and (
+            not isinstance(expected_digests, dict)
+            or any(not isinstance(slot, str) or not is_valid_sha256(digest)
+                   for slot, digest in expected_digests.items())
+        ):
+            raise PluginLoadError('PLUGINS.expected_content_sha256 must map slots to valid SHA-256 digests')
         artifacts = {slot: record for slot, record in existing.items() if slot.split('.', 1)[0] not in modules}
         by_module: dict[str, list[ProfileBinding]] = {}
         for binding in bindings:
             by_module.setdefault(binding.slot.split('.', 1)[0], []).append(binding)
-        for module_bindings in by_module.values():
+        for module, module_bindings in by_module.items():
+            if result.get('CONFIG.node_role') == module:
+                if expected_digests is None:
+                    raise PluginLoadError(
+                        f"{module_bindings[0].slot}: missing expected content_sha256 from controller"
+                    )
+                selected_slots = {b.slot for b in module_bindings}
+                missing = [b.slot for b in module_bindings if b.slot not in expected_digests]
+                if missing:
+                    raise PluginLoadError(
+                        f"{missing[0]}: missing expected content_sha256 from controller"
+                    )
+                extra = [
+                    slot for slot in expected_digests
+                    if slot.split('.', 1)[0] == module and slot not in selected_slots
+                ]
+                if extra:
+                    raise PluginLoadError(
+                        f"{extra[0]}: unexpected expected_content_sha256 slot from controller"
+                    )
             if all(binding.slot in existing for binding in module_bindings):
                 env_digests = set()
                 for binding in module_bindings:
                     read_prepared_plugin(binding, existing[binding.slot])
+                    if expected_digests is not None and binding.slot in expected_digests:
+                        if existing[binding.slot]['content_sha256'] != expected_digests[binding.slot]:
+                            raise PluginLoadError(
+                                f"{binding.slot}: installed package content_sha256 does not match controller expectation"
+                            )
                     artifacts[binding.slot] = existing[binding.slot]
                     env_digests.add(existing[binding.slot]['environment_sha256'])
                 if len(env_digests) > 1:
@@ -221,6 +285,11 @@ class PluginArtifactPreparer:
             for binding in module_bindings:
                 if binding.slot in existing:
                     retained[binding.slot] = read_prepared_plugin(binding, existing[binding.slot])
+                    if expected_digests is not None and binding.slot in expected_digests:
+                        if existing[binding.slot]['content_sha256'] != expected_digests[binding.slot]:
+                            raise PluginLoadError(
+                                f"{binding.slot}: installed package content_sha256 does not match controller expectation"
+                            )
                     descriptors[binding.slot] = retained[binding.slot]
                 else:
                     try:
@@ -241,23 +310,33 @@ class PluginArtifactPreparer:
                         )
                     artifacts[binding.slot] = record
                 else:
+                    expected_digest = (
+                        expected_digests.get(binding.slot) if expected_digests is not None else None
+                    )
                     artifacts[binding.slot] = self._prepare_descriptor(
-                        binding, descriptors[binding.slot], dependencies=dependencies, environment=environment,
+                        binding, descriptors[binding.slot], dependencies=dependencies,
+                        environment=environment, expected_content_sha256=expected_digest,
                     )
         result['PLUGINS.artifacts'] = artifacts
         return result
 
     def _prepare_descriptor(self, binding: ProfileBinding, descriptor, *,
-                            dependencies: tuple[str, ...], environment: dict) -> dict:
+                            dependencies: tuple[str, ...], environment: dict,
+                            expected_content_sha256: str | None = None) -> dict:
         try:
             if not descriptor.supports_platform(sys.platform):
                 raise ValueError(f'Selected contribution is not supported on {sys.platform}')
+            check_engines(descriptor.package.engines, environment['host_version'])
             requires = dict(descriptor.package.requires)
             check_dependencies(requires, environment['libraries'])
             directory = None if descriptor.source == 'builtin' else self.store.plugin_dir
             files, stats, digest, origin, repository = _artifact_state(
                 descriptor.location, binding, directory, environment,
             )
+            if expected_content_sha256 is not None and digest != expected_content_sha256:
+                raise ValueError(
+                    f'Installed package content_sha256 {digest} does not match expected {expected_content_sha256}'
+                )
             record = {
                 'location': str(descriptor.location), 'plugin_dir': str(directory) if directory is not None else None,
                 'content_sha256': digest, 'environment_sha256': fingerprint(environment),

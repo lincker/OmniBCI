@@ -18,6 +18,7 @@ StimulationProcessManager.
 """
 from __future__ import annotations
 
+import logging
 import multiprocessing
 from pathlib import Path
 from typing import Any
@@ -48,6 +49,11 @@ def _run_actuation(
     controller_roots: tuple[Path, ...] = (),
 ) -> None:
     """Actuation subprocess entry point.  Runs in the spawned child process."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+
     def _create_app(**kwargs):
         from omnibci.infrastructure.actuation.application import Actuation
         return Actuation(**kwargs)

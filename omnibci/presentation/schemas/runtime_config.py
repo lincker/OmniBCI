@@ -110,6 +110,7 @@ class NodeConfigurationResponse(BaseModel):
     operation_id: str | None
     settings: dict[str, Any]
     bindings: list[ProfileBindingResponse]
+    expected_content_sha256: dict[str, str] | None = None
 
 
     @model_validator(mode="after")

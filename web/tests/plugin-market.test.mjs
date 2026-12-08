@@ -250,3 +250,118 @@ test("domain tabs filter exact package versions in installed and repository view
     assert.match(content(h.tree), /Showing 0 of 1 repository versions/);
   });
 });
+
+test("valid remote-only packages can be enabled and version-profiled while broken packages stay blocked", async () => {
+  const originalMarket = { ...pluginMarketApi }, originalConfig = { ...pluginConfigApi };
+  const contributions = [{ kind: "effector", selection: { package_id: "acme.win_arm", version: "2.0.0", contribution_id: "arm" } }];
+  const brokenContributions = [{ kind: "effector", selection: { package_id: "acme.broken", version: "1.0.0", contribution_id: "arm" } }];
+  let remoteEnabled = false;
+  const setEnabledCalls = [];
+  const createCalls = [];
+
+  pluginMarketApi.installed = async () => [
+    {
+      package_id: "acme.win_arm", version: "2.0.0", label: "Win Arm",
+      description: "Windows effector", enabled: remoteEnabled, available: false, error: null,
+      references: [], contributions,
+    },
+    {
+      package_id: "acme.broken", version: "1.0.0", label: "Broken Arm",
+      description: "Invalid manifest", enabled: false, available: false, error: "Invalid manifest",
+      references: [], contributions: brokenContributions,
+    },
+  ];
+  pluginMarketApi.catalog = async () => [];
+  pluginConfigApi.profiles = async () => [
+    {
+      profile_id: "p1", name: "Win Arm v1", kind: "effector", revision: 2,
+      selection: { package_id: "acme.win_arm", version: "1.0.0", contribution_id: "arm" },
+      parameters: {}, configuration_version: 1,
+    },
+    {
+      profile_id: "p2", name: "Broken v0", kind: "effector", revision: 1,
+      selection: { package_id: "acme.broken", version: "0.9.0", contribution_id: "arm" },
+      parameters: {}, configuration_version: 1,
+    },
+  ];
+  pluginMarketApi.setEnabled = async (pkg, enabled) => {
+    setEnabledCalls.push([pkg.package_id, pkg.version, enabled]);
+    remoteEnabled = enabled;
+    return {};
+  };
+  pluginMarketApi.propose = async (request) => ({
+    name: request.name,
+    selection: { package_id: "acme.win_arm", version: request.target_version, contribution_id: "arm" },
+    parameters: {},
+    configuration_version: 1,
+    source_revision: 2,
+    target_enabled: remoteEnabled,
+  });
+  pluginMarketApi.createVersionProfile = async (request) => {
+    createCalls.push(request);
+    return {};
+  };
+
+  const hooks = []; let cursor = 0, dirty = true, tree, effects = [];
+  const dispatcher = {
+    useContext: () => english,
+    useState(initial) {
+      const i = cursor++; if (!hooks[i]) hooks[i] = { value: typeof initial === "function" ? initial() : initial };
+      return [hooks[i].value, (next) => { const value = typeof next === "function" ? next(hooks[i].value) : next;
+        if (!Object.is(value, hooks[i].value)) { hooks[i].value = value; dirty = true; } }];
+    },
+    useRef(initial) { const i = cursor++; return hooks[i] ??= { current: initial }; },
+    useCallback(fn, deps) { const i = cursor++; if (!sameDependencies(hooks[i]?.deps, deps)) hooks[i] = { value: fn, deps }; return hooks[i].value; },
+    useEffect(fn, deps) { const i = cursor++; if (!sameDependencies(hooks[i]?.deps, deps)) {
+      const cleanup = hooks[i]?.cleanup; hooks[i] = { deps }; effects.push(() => { cleanup?.(); hooks[i].cleanup = fn(); });
+    } },
+  };
+  const settle = async () => {
+    for (let round = 0; round < 24; round += 1) {
+      if (dirty) {
+        const internal = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
+        const previous = internal.current; internal.current = dispatcher; cursor = 0; dirty = false;
+        try { tree = PluginMarket({}); } finally { internal.current = previous; }
+        const pending = effects; effects = []; pending.forEach((fn) => fn());
+      }
+      await Promise.resolve();
+    }
+    assert.equal(dirty, false);
+  };
+  const card = (name) => elements(tree).find((el) => el.type === "article" && content(el).includes(name));
+  const buttonIn = (node, label) => elements(node).find((el) => el.type === "button" && content(el) === label);
+
+  try {
+    await settle();
+    const remoteCard = card("Win Arm");
+    const brokenCard = card("Broken Arm");
+    assert.match(content(remoteCard), /compatible external nodes/);
+    assert.equal(buttonIn(remoteCard, "Enable").props.disabled, false);
+    assert.equal(buttonIn(remoteCard, "Create version profile…").props.disabled, false);
+    assert.equal(buttonIn(brokenCard, "Enable").props.disabled, true);
+    assert.equal(buttonIn(brokenCard, "Create version profile…").props.disabled, true);
+
+    // Previewing before enablement keeps Create new profile disabled.
+    buttonIn(remoteCard, "Create version profile…").props.onClick();
+    await settle();
+    buttonIn(tree, "Preview version change").props.onClick();
+    await settle();
+    assert.equal(buttonIn(tree, "Create new profile").props.disabled, true);
+
+    // Enable the remote-only package, re-preview, and save the version profile.
+    buttonIn(card("Win Arm"), "Enable").props.onClick();
+    await settle();
+    assert.deepEqual(setEnabledCalls, [["acme.win_arm", "2.0.0", true]]);
+    buttonIn(tree, "Preview version change").props.onClick();
+    await settle();
+    assert.equal(buttonIn(tree, "Create new profile").props.disabled, false);
+    buttonIn(tree, "Create new profile").props.onClick();
+    await settle();
+    assert.equal(createCalls.length, 1);
+    assert.equal(createCalls[0].target_version, "2.0.0");
+  } finally {
+    hooks.forEach((hook) => hook?.cleanup?.());
+    Object.assign(pluginMarketApi, originalMarket);
+    Object.assign(pluginConfigApi, originalConfig);
+  }
+});

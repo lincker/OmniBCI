@@ -144,3 +144,10 @@ def check_host_compatibility(package: Mapping, host_version: str | None) -> None
         raise ValueError(
             f"Package engines requirement {engines['omnibci']!r} does not match OmniBCI {host_version}"
         )
+
+
+def check_engines(engines: Mapping[str, str], host_version: str | None) -> None:
+    """Enforce declared [package.engines] constraints against *host_version* at execution time."""
+    if not engines:
+        return
+    check_host_compatibility({"engines": dict(engines)}, host_version)

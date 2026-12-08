@@ -316,12 +316,11 @@ def test_copy_pins_input_bytes_even_if_original_is_changed(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("fields", [
-    {"api_version": "999"}, {"platforms": ["win32"]},
+    {"api_version": "999"},
     {"domain": "acquisition"},
     {"host_version": "1.0.0"}, {"host_version": "2.0.0"}, {"host_version": 1},
-    {"engines": {"omnibci": "1.0.0"}}, {"engines": {"omnibci": ">=2.0.0"}},
-    {"requires": {"numpy": "2.4.4"}}, {"requires": {"numpy": ">=99.0"}},
-    {"requires": {"uninstalled-library": ">=1.0"}},
+    {"engines": {"omnibci": "1.0.0"}},
+    {"requires": {"numpy": "2.4.4"}},
     {"requires": {"fastapi": ">=0.100"}}, {"requires": {"omnibci": ">=0.1"}},
     {"requires": {"numpy": "~=2.0"}}, {"requires": {"numpy": 2}},
     {"requires": {"scikit-learn": "==1.8.0", "scikit_learn": "==1.8.0"}},
@@ -339,6 +338,21 @@ def test_incompatible_or_nonportable_metadata_is_rejected(tmp_path, fields):
         installer.install(_archive(tmp_path, manifest=_manifest(**fields)))
 
     _assert_no_package(installer.root)
+
+
+@pytest.mark.parametrize("fields", [
+    {"platforms": ["win32"]},
+    {"engines": {"omnibci": ">=2.0.0"}},
+    {"requires": {"numpy": ">=99.0"}},
+    {"requires": {"uninstalled-library": ">=1.0"}},
+])
+def test_static_install_admits_cross_os_engine_and_dependency_constraints(tmp_path, fields):
+    installer = _installer(tmp_path)
+
+    installed = installer.install(_archive(tmp_path, manifest=_manifest(**fields)))
+
+    assert installed.package_id == "acme.device"
+    assert installed.version == "1.0.0"
 
 
 def test_exact_host_dependency_constraints_and_partial_platform_support(tmp_path):

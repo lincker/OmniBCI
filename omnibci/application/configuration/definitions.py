@@ -316,4 +316,11 @@ def module_runtime_settings(snapshot: RuntimeSnapshot, module: str) -> RuntimeSn
     if "PLUGINS.artifacts" in snapshot:
         result["PLUGINS.artifacts"] = {slot: deepcopy(record) for slot, record in snapshot["PLUGINS.artifacts"].items()
                                       if slot.startswith(module + ".")}
+    if "PLUGINS.expected_content_sha256" in snapshot:
+        raw_expected = snapshot["PLUGINS.expected_content_sha256"]
+        if isinstance(raw_expected, Mapping):
+            result["PLUGINS.expected_content_sha256"] = {
+                slot: deepcopy(digest) for slot, digest in raw_expected.items()
+                if isinstance(slot, str) and slot.startswith(module + ".")
+            }
     return result

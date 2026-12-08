@@ -45,6 +45,10 @@ class SignalProcessingWorker(mp.Process):
         self.execution_history_root = execution_history_root.resolve() if execution_history_root is not None else None
 
     def run(self) -> None:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        )
         with ignore_console_interrupts():
             try:
                 self._startup_stage = "processor"

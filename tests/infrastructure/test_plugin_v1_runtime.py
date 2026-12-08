@@ -409,3 +409,177 @@ async def test_curry_unknown_types_require_processing_declaration_before_builtin
     decoder.teardown()
     assert all(channel.signal_type == "unknown" for channel in source.channels)
     assert "channel_types" not in raw_metadata
+
+
+def test_instantiate_resolves_default_and_nested_paths_without_mutating_binding(tmp_path, monkeypatch):
+    from omnibci.application.plugin_management.execution import bindings_fingerprint
+    from tests.infrastructure.test_plugin_contributions import _contribution, _write_package
+
+    sentinel = tmp_path / "imported.flag"
+    pkg_dir = _write_package(
+        tmp_path / "pkg",
+        publisher="acme",
+        package_fields={"id": "path_demo"},
+        contributions=[_contribution("out", "effector", entrypoint="driver:PathEffector", configuration={
+            "schema": "configuration.schema.json", "schema_version": 1,
+        })],
+    )
+    schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "default_path": {"type": "string", "format": "path", "default": "defaults/model.bin"},
+            "explicit_path": {"type": "string", "format": "path"},
+            "empty_path": {"type": "string", "format": "path", "minLength": 0, "default": ""},
+            "omitted_path": {"type": "string", "format": "path"},
+            "nested": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "items": {"type": "array", "items": {"type": "string", "format": "path"}},
+                },
+            },
+        },
+        "required": ["explicit_path"],
+    }
+    (pkg_dir / "configuration.schema.json").write_text(json.dumps(schema), encoding="utf-8")
+    (pkg_dir / "driver.py").write_text(dedent(f"""\
+        from pathlib import Path
+        from omnibci.sdk import Effector
+
+        Path({str(sentinel)!r}).write_text("imported")
+
+        class PathEffector(Effector):
+            def __init__(self, *, parameters, resource_root):
+                self.parameters = parameters
+                self.resource_root = resource_root
+            def setup(self): pass
+            def execute(self, command): pass
+            def quiesce(self): pass
+            def teardown(self): pass
+    """), encoding="utf-8")
+
+    catalog = PluginCatalog({"effector": lambda: [PluginRoot(pkg_dir, "user", 0)]})
+    selection = PluginSelection("acme.path_demo", "out", "1.0.0")
+    descriptor = catalog.resolve_selection("effector", selection)
+
+    # Whitespace-only path must fail before any plugin import.
+    with pytest.raises(PluginLoadError, match="whitespace-only"):
+        PluginLoader.instantiate(descriptor, Effector, parameters={"explicit_path": "   "})
+    assert not sentinel.exists()
+
+    config_dir = tmp_path / "node-config"
+    dev_dir = tmp_path / "dev-config"
+    raw_params = {"explicit_path": "runs/out.log", "nested": {"items": ["a/1.bin", ""]}}
+    binding = ProfileBinding("actuation.effector", "effector", None, selection, dict(raw_params))
+    digest_before = bindings_fingerprint([binding.to_dict()], "actuation")
+
+    monkeypatch.setenv("OMNIBCI_CONFIG_DIR", str(config_dir))
+    monkeypatch.delenv("OMNIBCI_PATH_BASE_DIR", raising=False)
+    runtime_instance = PluginLoader.instantiate(descriptor, Effector, parameters=raw_params)
+    assert sentinel.exists()
+    assert raw_params == {"explicit_path": "runs/out.log", "nested": {"items": ["a/1.bin", ""]}}
+    assert bindings_fingerprint([binding.to_dict()], "actuation") == digest_before
+    assert runtime_instance.parameters == {
+        "default_path": str((config_dir / "defaults" / "model.bin").resolve()),
+        "explicit_path": str((config_dir / "runs" / "out.log").resolve()),
+        "empty_path": "",
+        "nested": {"items": [str((config_dir / "a" / "1.bin").resolve()), ""]},
+    }
+    assert "omitted_path" not in runtime_instance.parameters
+
+    # develop overrides base directory via OMNIBCI_PATH_BASE_DIR while keeping portable binding digest identical.
+    monkeypatch.setenv("OMNIBCI_PATH_BASE_DIR", str(dev_dir))
+    dev_instance = PluginLoader.instantiate(descriptor, Effector, parameters=raw_params)
+    assert bindings_fingerprint([binding.to_dict()], "actuation") == digest_before
+    assert dev_instance.parameters["default_path"] == str((dev_dir / "defaults" / "model.bin").resolve())
+    assert dev_instance.parameters["explicit_path"] == str((dev_dir / "runs" / "out.log").resolve())
+
+
+def test_plugin_logging_maps_synthetic_prefix_to_readable_package_version_and_host(tmp_path, caplog):
+    import logging
+    from queue import Queue
+    import threading
+    from omnibci.infrastructure.acquisition.logging import AcquisitionLogForwarder
+    from omnibci.infrastructure.server_logging import ServerLogging
+    from tests.infrastructure.test_plugin_contributions import _contribution, _write_package
+
+    pkg_dir = _write_package(
+        tmp_path / "log_pkg",
+        publisher="acme",
+        version="2.3.4",
+        package_fields={"id": "noisy"},
+        contributions=[
+            _contribution("source", "acquisition", entrypoint="driver:LoggingSource", configuration={
+                "schema": "configuration.schema.json", "schema_version": 1,
+            }),
+        ],
+    )
+    (pkg_dir / "configuration.schema.json").write_text(json.dumps({
+        "type": "object", "properties": {}, "additionalProperties": False,
+    }), encoding="utf-8")
+    (pkg_dir / "helper.py").write_text(dedent("""\
+        import logging
+        import threading
+
+        logger = logging.getLogger(__name__)
+
+        def emit_from_helper_and_thread():
+            logger.info("submodule-ready")
+            thread = threading.Thread(target=lambda: logger.warning("background-note"))
+            thread.start()
+            thread.join(timeout=5)
+    """), encoding="utf-8")
+    (pkg_dir / "driver.py").write_text(dedent("""\
+        import logging
+        from omnibci.sdk import SignalSource
+        from .helper import emit_from_helper_and_thread
+
+        logger = logging.getLogger(__name__)
+
+        class LoggingSource(SignalSource):
+            trigger_mode = "events"
+            resume_mode = "restart-only"
+            def __init__(self, *, parameters, resource_root):
+                logger.info("main-init")
+                emit_from_helper_and_thread()
+            async def connect(self): pass
+            async def observe(self): pass
+            async def start_stream(self): pass
+            async def read_chunk(self): return None
+            async def stop_stream(self): pass
+            async def disconnect(self): pass
+    """), encoding="utf-8")
+
+    catalog = PluginCatalog({"acquisition": lambda: [PluginRoot(pkg_dir, "user", 0)]})
+    descriptor = catalog.resolve_selection("acquisition", PluginSelection("acme.noisy", "source", "2.3.4"))
+
+    # 1. Verify caplog + ServerLogging capture readable host + package_id@version names with no internal hash.
+    with caplog.at_level(logging.INFO):
+        with ServerLogging({"LOGGING.file_path": str(tmp_path / "server.log")}) as server_log:
+            PluginLoader.instantiate(descriptor, SignalSource, parameters={})
+
+    captured = [(rec.name, rec.getMessage()) for rec in caplog.records
+                if rec.getMessage() in {"main-init", "submodule-ready", "background-note"}]
+    assert captured == [
+        ("omnibci.infrastructure.acquisition.plugin.acme.noisy@2.3.4.driver", "main-init"),
+        ("omnibci.infrastructure.acquisition.plugin.acme.noisy@2.3.4.helper", "submodule-ready"),
+        ("omnibci.infrastructure.acquisition.plugin.acme.noisy@2.3.4.helper", "background-note"),
+    ]
+    assert not any("_omnibci_plugin_" in rec.name for rec in caplog.records)
+    log_text = server_log.file_path.read_text(encoding="utf-8")
+    assert "omnibci.infrastructure.acquisition.plugin.acme.noisy@2.3.4.driver" in log_text
+    assert "omnibci.infrastructure.acquisition.plugin.acme.noisy@2.3.4.helper" in log_text
+    assert "_omnibci_plugin_" not in log_text
+
+    # 2. Verify AcquisitionLogForwarder forwards bridged plugin records from the acquisition worker logger subtree.
+    queue = Queue(maxsize=16)
+    with AcquisitionLogForwarder(queue, source_id="acme.noisy", generation="gen-1"):
+        PluginLoader.instantiate(descriptor, SignalSource, parameters={})
+    forwarded = []
+    while not queue.empty():
+        forwarded.append(queue.get_nowait())
+    forwarded_names = [item["name"] for item in forwarded]
+    assert "omnibci.infrastructure.acquisition.plugin.acme.noisy@2.3.4.driver" in forwarded_names
+    assert "omnibci.infrastructure.acquisition.plugin.acme.noisy@2.3.4.helper" in forwarded_names
+    assert not any("_omnibci_plugin_" in name for name in forwarded_names)

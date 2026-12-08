@@ -207,10 +207,10 @@ class ConfigurationService:
         if selection == source.selection:
             raise PluginPackageError("Choose a different exact package version")
         package = self._profile_versions.get_package(selection.package_id, target_version)
-        if package.error or not package.available:
-            raise PluginPackageError(package.error or "Target package is unavailable")
+        if package.error:
+            raise PluginPackageError(package.error)
         definition = self._profile_versions.configuration(source.kind, selection)
-        if not definition.available or definition.schema is None:
+        if definition.schema is None:
             raise PluginSchemaError("Target contribution requires an available configuration schema")
         values = validate_parameters(definition.schema, source.parameters if parameters is None else parameters)
         # Reuse profile validation for names and portable JSON values without saving anything.
@@ -378,7 +378,9 @@ class ConfigurationService:
                 raise PluginSchemaError(f"{binding.slot}: snapshot must include resolved defaults")
             _checked_target_mapping(definition, binding.target_mapping)
             if binding.kind in available and not definition.available:
-                raise PluginSchemaError(f"{binding.slot}: unavailable on this platform")
+                raise PluginSchemaError(
+                    f"{binding.slot}: {definition.availability_error or 'unavailable on this platform'}"
+                )
 
     def materialize(self, activation_set: ActivationSet, generation: str | None = None) -> dict:
         """Publish pinned sections; only Acquisition supplies shared source facts."""

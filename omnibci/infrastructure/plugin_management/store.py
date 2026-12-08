@@ -83,7 +83,10 @@ class ManagedPluginPackageStore:
             receipt = self.installer.read_receipt(location, package_id, version)
             descriptors = self._descriptors(package_id, version)
             first = descriptors[0]
-            definitions = [adapt_descriptor(item, self.installer.platform_name) for item in descriptors]
+            definitions = [
+                adapt_descriptor(item, self.installer.platform_name, host_version=self.installer.host_version)
+                for item in descriptors
+            ]
             return PackageVersion(
                 package_id,
                 version,
@@ -216,8 +219,8 @@ class ManagedPluginPackageStore:
                 )
             package = self._read_package(package_id, version, enabled=was_enabled)
             if enabled:
-                if package.error is not None or not package.available:
-                    raise PluginPackageError(package.error or "Package is not compatible with this host")
+                if package.error is not None:
+                    raise PluginPackageError(package.error)
                 self.verify_integrity(package_id, version)
                 expected_location = self._path(package_id, version)
                 for existing in self.catalog.scan_all():

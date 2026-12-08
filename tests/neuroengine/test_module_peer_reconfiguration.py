@@ -70,9 +70,11 @@ async def test_failed_candidate_cleanup_stays_owned_until_gateway_stop():
 
 
 def snapshot(**changes):
+    bindings = output_bindings()
     return {"CONFIG.module_revisions": {"stimulation": "a" * 64, "actuation": "b" * 64},
             "CONFIG.engine_revision": "c" * 64, "CONFIG.generation": "run",
-            "STIMULATION.auto_spawn": False, "PLUGINS.bindings": output_bindings(),
+            "STIMULATION.auto_spawn": False, "PLUGINS.bindings": bindings,
+            "PLUGINS.expected_content_sha256": {item["slot"]: "e" * 64 for item in bindings},
             "ACTUATION.auto_spawn": False, **changes}
 
 

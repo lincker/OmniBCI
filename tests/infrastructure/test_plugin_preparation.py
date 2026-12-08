@@ -581,3 +581,274 @@ def test_module_environment_fingerprint_pins_union_of_declared_dependencies(tmp_
     simulated["mne"] = None
     with pytest.raises(PluginLoadError, match="dependency"):
         preparer.prepare_snapshot(snapshot, ("processing",))
+
+
+def test_cross_os_workflow_static_on_controller_and_enforced_pre_import_on_executing_node(tmp_path, monkeypatch):
+    from omnibci.application.configuration.service import ConfigurationService
+    from omnibci.application.node_configuration import (
+        NodeConfiguration, materialize_node_configuration, project_node_configuration,
+    )
+    from omnibci.infrastructure.plugin_management import compatibility, preparation
+    from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter
+    from omnibci.infrastructure.plugin_management.preparation import PluginArtifactPreparer, execution_receipt
+    from omnibci.infrastructure.plugin_management.project_tools import (
+        package_project, validate_project,
+    )
+    from omnibci.infrastructure.repositories.configuration_repository import TomlConfigurationRepository
+    from tests.infrastructure.test_plugin_contributions import _contribution, _write_package
+
+    sentinel = tmp_path / "effector_imported.flag"
+    source_dir = _write_package(
+        tmp_path / "win_effector_src",
+        publisher="acme",
+        version="1.0.0",
+        package_fields={
+            "id": "win_arm",
+            "platforms": ["win32"],
+            "engines": {"omnibci": ">=1.0.0,<2.0.0"},
+            "requires": {"pywin32": ">=300"},
+        },
+        contributions=[_contribution("arm", "effector", entrypoint="driver:ArmEffector", configuration={
+            "schema": "configuration.schema.json", "schema_version": 1,
+        })],
+    )
+    (source_dir / "configuration.schema.json").write_text(json.dumps({
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {"calibration_path": {"type": "string", "format": "path"}},
+        "required": ["calibration_path"],
+    }), encoding="utf-8")
+    (source_dir / "driver.py").write_text(
+        f"from pathlib import Path\n"
+        f"Path({str(sentinel)!r}).write_text('imported')\n"
+        f"from omnibci.sdk import Effector\n"
+        f"class ArmEffector(Effector):\n"
+        f"    def __init__(self, *, parameters, resource_root): self.parameters = parameters\n"
+        f"    def setup(self): pass\n"
+        f"    def execute(self, command): pass\n"
+        f"    def quiesce(self): pass\n"
+        f"    def teardown(self): pass\n",
+        encoding="utf-8",
+    )
+
+    # --- Controller on macOS (darwin): validate, package, install, enable, profile, pin external digest ---
+    monkeypatch.setattr("sys.platform", "darwin")
+    monkeypatch.setattr(preparation, "installed_host_version", lambda: "1.0.0")
+
+    summary = validate_project(source_dir)
+    assert summary["package_id"] == "acme.win_arm"
+    archive = tmp_path / "win_arm.zip"
+    package_project(source_dir, archive)
+
+    controller_store = ManagedPluginPackageStore(tmp_path / "controller-plugins")
+    installed_pkg = controller_store.install_archive(archive).package
+    assert installed_pkg.available is False
+    assert installed_pkg.error is None
+    enabled_pkg = controller_store.set_enabled("acme.win_arm", "1.0.0", True)
+    assert enabled_pkg.enabled is True
+
+    config_service = ConfigurationService(
+        TomlConfigurationRepository(tmp_path / "controller-config"),
+        CatalogConfigurationAdapter(controller_store.catalog, platform_name="darwin"),
+    )
+    selection = installed_pkg.contributions[0].selection
+    profile = config_service.create("effector", selection, "Win Arm", {"calibration_path": "cal/arm.json"})
+    assert profile.parameters == {"calibration_path": "cal/arm.json"}
+
+    binding = ProfileBinding(
+        "actuation.effector", "effector", profile.profile_id, selection, dict(profile.parameters),
+        profile_revision=profile.revision,
+    )
+    controller_snapshot = {
+        "CONFIG.module_revisions": {"actuation": "a" * 64},
+        "CONFIG.engine_revision": None,
+        "CONFIG.generation": "gen-win-1",
+        "CONFIG.operation_id": "op-win-1",
+        "ACTUATION.auto_spawn": False,
+        "ACTUATION.server_ip": "127.0.0.1",
+        "ACTUATION.server_port": 8001,
+        "PLUGINS.bindings": [binding.to_dict()],
+    }
+
+    controller_preparer = PluginArtifactPreparer(controller_store)
+    # Local Start on macOS fails pre-import on platform check.
+    with pytest.raises(PluginLoadError, match="not supported on darwin"):
+        controller_preparer.prepare_snapshot(controller_snapshot, ("actuation",))
+    assert not sentinel.exists()
+
+    # External preparation pins content_sha256 without requiring Windows or pywin32 on the controller.
+    pinned = controller_preparer.pin_external_contents(controller_snapshot, ("actuation",))
+    expected_digest = pinned["PLUGINS.expected_content_sha256"]["actuation.effector"]
+    assert len(expected_digest) == 64
+    dto = project_node_configuration(pinned, "actuation")
+    assert dto.expected_content_sha256 == {"actuation.effector": expected_digest}
+    assert not sentinel.exists()
+
+    # --- Simulated Windows executing node ---
+    monkeypatch.setattr("sys.platform", "win32")
+    node_store = ManagedPluginPackageStore(tmp_path / "win-node-plugins")
+    node_store.install_archive(archive)
+    node_store.set_enabled("acme.win_arm", "1.0.0", True)
+
+    base_libs = compatibility.installed_host_libraries()
+    simulated_pywin32 = {"value": None}
+
+    def fake_libraries(extra=()):
+        libs = dict(base_libs)
+        for name in extra:
+            norm = compatibility.normalize_dependency(name)
+            if norm == "pywin32" and simulated_pywin32["value"] is not None:
+                libs[norm] = simulated_pywin32["value"]
+        return libs
+
+    monkeypatch.setattr(preparation, "installed_host_libraries", fake_libraries)
+    node_snapshot = materialize_node_configuration(
+        NodeConfiguration.from_dict(dto.to_dict()),
+        CatalogConfigurationAdapter(node_store.catalog, platform_name="win32"),
+    )
+    node_preparer = PluginArtifactPreparer(node_store)
+
+    # 1. Missing pywin32 fails pre-import.
+    with pytest.raises(PluginLoadError, match="pywin32|dependency"):
+        node_preparer.prepare_snapshot(node_snapshot, ("actuation",))
+    assert not sentinel.exists()
+
+    # 2. Incompatible engines.omnibci fails pre-import.
+    simulated_pywin32["value"] = "306+local1"
+    monkeypatch.setattr(preparation, "installed_host_version", lambda: "2.0.0")
+    with pytest.raises(PluginLoadError, match="engines|requires OmniBCI"):
+        node_preparer.prepare_snapshot(node_snapshot, ("actuation",))
+    assert not sentinel.exists()
+
+    # 3. Different package bytes under the same (package_id, version) fails pre-import against controller pin.
+    monkeypatch.setattr(preparation, "installed_host_version", lambda: "1.0.0")
+    mismatched_snapshot = {**node_snapshot, "PLUGINS.expected_content_sha256": {"actuation.effector": "0" * 64}}
+    with pytest.raises(PluginLoadError, match="content_sha256"):
+        node_preparer.prepare_snapshot(mismatched_snapshot, ("actuation",))
+    assert not sentinel.exists()
+
+    # 4. Matching bytes, compatible host version, and PEP 440 local-tagged dependency succeed pre-import.
+    prepared = node_preparer.prepare_snapshot(node_snapshot, ("actuation",))
+    receipt = execution_receipt(prepared, "actuation", "op-win-1")
+    assert receipt.artifacts["actuation.effector"]["content_sha256"] == expected_digest
+    assert not sentinel.exists()
+
+
+def test_node_prepare_snapshot_fails_closed_without_expected_content_sha256(installed):
+    from omnibci.infrastructure.plugin_management.preparation import PluginArtifactPreparer
+
+    store, binding, _ = installed
+    preparer = PluginArtifactPreparer(store)
+    prepared_record = preparer.prepare(binding)
+    actual_digest = prepared_record["content_sha256"]
+    base_snapshot = {
+        "CONFIG.node_role": "actuation",
+        "PLUGINS.bindings": [binding.to_dict()],
+    }
+
+    # Fresh preparation fails closed when expected_content_sha256 is missing, null, partial, or extra.
+    for bad in ("missing", None, {}, {"stimulation.paradigm": actual_digest},
+                {"actuation.effector": actual_digest, "actuation.extra": "0" * 64}):
+        snapshot = dict(base_snapshot)
+        if bad != "missing":
+            snapshot["PLUGINS.expected_content_sha256"] = bad
+        with pytest.raises(PluginLoadError, match="expected content_sha256|expected_content_sha256"):
+            preparer.prepare_snapshot(snapshot, ("actuation",))
+
+    # Retained prepared artifacts also fail closed when controller digests are missing or changed.
+    with pytest.raises(PluginLoadError, match="expected content_sha256"):
+        preparer.prepare_snapshot({**base_snapshot, "PLUGINS.artifacts": {"actuation.effector": prepared_record}},
+                                  ("actuation",))
+    with pytest.raises(PluginLoadError, match="does not match controller expectation"):
+        preparer.prepare_snapshot({
+            **base_snapshot,
+            "PLUGINS.artifacts": {"actuation.effector": prepared_record},
+            "PLUGINS.expected_content_sha256": {"actuation.effector": "0" * 64},
+        }, ("actuation",))
+
+
+def test_execution_diagnostics_distinguish_platform_host_version_and_dependency_failures(tmp_path, monkeypatch):
+    from omnibci.application.configuration.models import ModuleActivation
+    from omnibci.application.configuration.service import ConfigurationService
+    from omnibci.application.node_configuration import NodeConfiguration, materialize_node_configuration
+    from omnibci.application.plugin_management.schema import PluginSchemaError
+    from omnibci.domain.target_mapping import TargetMapping
+    from omnibci.infrastructure.plugin_management import preparation
+    from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter, PluginCatalog, PluginRoot
+    from omnibci.infrastructure.plugin_management.preparation import PluginArtifactPreparer
+    from omnibci.infrastructure.plugin_management.project_tools import package_project
+    from omnibci.infrastructure.repositories.configuration_repository import TomlConfigurationRepository
+    from tests.infrastructure.test_plugin_contributions import _contribution, _write_package
+
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr(preparation, "installed_host_version", lambda: "1.0.0")
+
+    def build_and_install(name, **package_fields):
+        sentinel = tmp_path / f"{name}.imported"
+        src = _write_package(
+            tmp_path / f"{name}_src",
+            publisher="acme",
+            package_fields={"id": name, **package_fields},
+            contributions=[_contribution("out", "effector", entrypoint="driver:EffectorImpl", configuration={
+                "schema": "configuration.schema.json", "schema_version": 1,
+            })],
+        )
+        (src / "configuration.schema.json").write_text(json.dumps({
+            "type": "object", "properties": {}, "additionalProperties": False,
+        }), encoding="utf-8")
+        (src / "driver.py").write_text(
+            f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('imported')\nclass EffectorImpl: pass\n",
+            encoding="utf-8",
+        )
+        archive = tmp_path / f"{name}.zip"
+        package_project(src, archive)
+        store = ManagedPluginPackageStore(tmp_path / f"{name}_store")
+        pkg = store.install_archive(archive).package
+        store.set_enabled(pkg.package_id, pkg.version, True)
+        catalog = PluginCatalog({"effector": lambda: [PluginRoot(store.packages_dir, "user", 0)]}, host_version="1.0.0")
+        adapter = CatalogConfigurationAdapter(catalog, platform_name="linux")
+        binding = ProfileBinding("actuation.effector", "effector", None, pkg.contributions[0].selection, {},
+                                 target_mapping=TargetMapping())
+        return store, adapter, binding, sentinel
+
+    # 1. Unsupported OS reports platform cause and required platform.
+    os_store, os_adapter, os_binding, os_sentinel = build_and_install("win_only", platforms=["win32"])
+    cfg_os = ConfigurationService(TomlConfigurationRepository(tmp_path / "cfg_os"), os_adapter)
+    with pytest.raises(PluginSchemaError, match=r"actuation\.effector:.*platform linux.*win32"):
+        cfg_os.validate_module(ModuleActivation("actuation", {}, (os_binding,)), active_kinds={"effector"})
+    node_os = NodeConfiguration("actuation", {"actuation": "a" * 64}, None, "g1", {}, (os_binding,),
+                                operation_id="op1", expected_content_sha256={"actuation.effector": "e" * 64})
+    with pytest.raises(PluginSchemaError, match=r"actuation\.effector:.*platform linux.*win32"):
+        materialize_node_configuration(node_os, os_adapter)
+    assert not os_sentinel.exists()
+
+    # 2. Incompatible engines.omnibci on supported OS reports engines constraint and host version, not platform.
+    eng_store, eng_adapter, eng_binding, eng_sentinel = build_and_install(
+        "future_host", platforms=["linux"], engines={"omnibci": ">=9999"},
+    )
+    cfg_eng = ConfigurationService(TomlConfigurationRepository(tmp_path / "cfg_eng"), eng_adapter)
+    with pytest.raises(PluginSchemaError) as exc_local:
+        cfg_eng.validate_module(ModuleActivation("actuation", {}, (eng_binding,)), active_kinds={"effector"})
+    assert "actuation.effector:" in str(exc_local.value)
+    assert ">=9999" in str(exc_local.value) and "1.0.0" in str(exc_local.value)
+    assert "on this platform" not in str(exc_local.value)
+
+    node_eng = NodeConfiguration("actuation", {"actuation": "a" * 64}, None, "g1", {}, (eng_binding,),
+                                 operation_id="op1", expected_content_sha256={"actuation.effector": "e" * 64})
+    with pytest.raises(PluginSchemaError) as exc_node:
+        materialize_node_configuration(node_eng, eng_adapter)
+    assert "actuation.effector:" in str(exc_node.value)
+    assert ">=9999" in str(exc_node.value) and "1.0.0" in str(exc_node.value)
+    assert "on this platform" not in str(exc_node.value)
+    assert not eng_sentinel.exists()
+
+    # 3. Missing dependency passes static admission/profile edit and fails preparation naming the dependency.
+    dep_store, dep_adapter, dep_binding, dep_sentinel = build_and_install(
+        "missing_dep", platforms=["linux"], requires={"missing-sensor-sdk": ">=2.0"},
+    )
+    cfg_dep = ConfigurationService(TomlConfigurationRepository(tmp_path / "cfg_dep"), dep_adapter)
+    profile = cfg_dep.create("effector", dep_binding.selection, "Dep Profile", {})
+    assert profile.selection == dep_binding.selection
+    with pytest.raises(PluginLoadError, match=r"actuation\.effector:.*missing-sensor-sdk.*>=2\.0"):
+        PluginArtifactPreparer(dep_store).prepare_snapshot({"PLUGINS.bindings": [dep_binding.to_dict()]}, ("actuation",))
+    assert not dep_sentinel.exists()

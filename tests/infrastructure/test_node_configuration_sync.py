@@ -104,8 +104,13 @@ async def wait_for(predicate):
 
 
 def identity(snapshot):
-    return PeerIdentity(snapshot["CONFIG.node_role"], snapshot["CONFIG.module_revisions"][snapshot["CONFIG.node_role"]], snapshot["CONFIG.engine_revision"], snapshot["CONFIG.generation"],
-                        snapshot["CONFIG.operation_id"], bindings_fingerprint(snapshot["PLUGINS.bindings"], snapshot["CONFIG.node_role"]))
+    role = snapshot["CONFIG.node_role"]
+    return PeerIdentity(
+        role, snapshot["CONFIG.module_revisions"][role], snapshot["CONFIG.engine_revision"],
+        snapshot["CONFIG.generation"], snapshot["CONFIG.operation_id"],
+        bindings_fingerprint(snapshot["PLUGINS.bindings"], role),
+        expected_content_sha256=snapshot.get("PLUGINS.expected_content_sha256"),
+    )
 
 
 @pytest.mark.parametrize(("role", "kinds", "editable_kind", "event_type"), [
@@ -136,14 +141,23 @@ def test_restarted_owner_rejects_cached_node_configuration_and_accepts_fresh_fet
 
     async def scenario():
         engine = NeuroEngineService(HardwareFreeGraph, snapshot_provider=lambda: profiles.materialize(profiles.selected_configuration()))
+        def pin_external(snap, modules):
+            return {
+                **snap,
+                "PLUGINS.expected_content_sha256": {
+                    item["slot"]: "e" * 64
+                    for item in snap.get("PLUGINS.bindings", ())
+                    if item["slot"].split(".", 1)[0] in modules
+                },
+            }
+
         from omnibci.application.services.stimulation_service import StimulationAppService
         stimulation = StimulationAppService(stimulation_host, admission=engine.admission,
+            external_content_pinner=pin_external,
             snapshot_provider=lambda: profiles.materialize(profiles.selected_configuration(("stimulation",))))
         from omnibci.application.services.actuation_service import ActuationAppService
         actuation = ActuationAppService(stimulation_host, admission=engine.admission,
-            snapshot_provider=lambda: profiles.materialize(profiles.selected_configuration(("actuation",))))
-        from omnibci.application.services.actuation_service import ActuationAppService
-        actuation = ActuationAppService(stimulation_host, admission=engine.admission,
+            external_content_pinner=pin_external,
             snapshot_provider=lambda: profiles.materialize(profiles.selected_configuration(("actuation",))))
         publication = NodeConfigurationService(profiles, stimulation=stimulation, actuation=actuation)
         owner = actuation if role == "actuation" else stimulation

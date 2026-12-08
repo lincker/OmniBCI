@@ -2,8 +2,9 @@
 
 Archives contain a v1 ``manifest.toml`` at their root. Optional
 ``[package.engines].omnibci`` and ``[package.requires]`` declare host and
-host-library compatibility requirements. Dependencies are checked against the
-host allowlist; installation never invokes pip or adds a package to ``sys.path``.
+host-library compatibility requirements validated statically at install time
+and enforced on the executing node before import; installation never invokes
+pip or adds a package to ``sys.path``.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from omnibci.application.plugin_management.packages import MarketVerification, P
 from omnibci.infrastructure.plugin_management.descriptors import PluginDescriptor
 from omnibci.infrastructure.plugin_management.inventory import artifact_inventory, is_bytecode_path
 from omnibci.infrastructure.plugin_management.compatibility import (
-    check_dependencies, installed_host_libraries, installed_host_version, normalize_dependency,
+    installed_host_version, normalize_dependency,
 )
 
 from omnibci.infrastructure.plugin_management.manifest import (
@@ -339,22 +340,13 @@ class PluginPackageInstaller:
                                          host_version=self.host_version)
         except PluginManifestError as exc:
             raise PackageInstallError(f"Cannot install invalid package manifest: {exc}") from exc
-        self._check_requirements(document["package"])
         for descriptor in descriptors:
             self._check_entrypoint(descriptor)
         try:
             validate_package_imports(location)
         except PluginManifestError as exc:
             raise PackageInstallError(f"Invalid plugin Python imports: {exc}") from exc
-        if not any(item.supports_platform(self.platform_name) for item in descriptors):
-            raise PackageInstallError(f"Package has no contributions compatible with {self.platform_name}")
         return tuple(descriptors)
-
-    def _check_requirements(self, package: dict) -> None:
-        try:
-            check_dependencies(package.get("requires", {}), self.host_dependencies)
-        except ValueError as exc:
-            raise PackageInstallError(str(exc)) from exc
 
     @staticmethod
     def _check_entrypoint(descriptor: PluginDescriptor) -> None:

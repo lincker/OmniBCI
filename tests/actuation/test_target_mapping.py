@@ -318,6 +318,7 @@ def test_runtime_configuration_and_node_projection_track_target_mapping_changes(
         "CONFIG.operation_id": "op-1",
         "CONFIG.module_revisions": {"actuation": first.revision},
         "CONFIG.engine_revision": None,
+        "PLUGINS.expected_content_sha256": {"actuation.effector": "e" * 64},
     }
     projected = project_node_configuration(snapshot, "actuation")
     restored = materialize_node_configuration(projected, catalog=service.catalog)
@@ -509,6 +510,7 @@ def test_reordered_target_mapping_is_no_change_and_legacy_unsorted_snapshot_veri
         "CONFIG.operation_id": "op-1",
         "CONFIG.module_revisions": {"actuation": forward.revision},
         "CONFIG.engine_revision": None,
+        "PLUGINS.expected_content_sha256": {"actuation.effector": "e" * 64},
     }
     proj_a = project_node_configuration({**service.materialize(service.selected_configuration(("actuation",))), **base}, "actuation")
     assert proj_a.to_dict()["bindings"][0]["target_mapping"]["bindings"] == [

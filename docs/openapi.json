@@ -9608,6 +9608,20 @@
             },
             "type": "array",
             "title": "Bindings"
+          },
+          "expected_content_sha256": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Content Sha256"
           }
         },
         "additionalProperties": false,

@@ -2122,6 +2122,10 @@ export interface components {
             };
             /** Bindings */
             bindings: components["schemas"]["ProfileBindingResponse"][];
+            /** Expected Content Sha256 */
+            expected_content_sha256?: {
+                [key: string]: string;
+            } | null;
         };
         /** PackageContributionResponse */
         PackageContributionResponse: {

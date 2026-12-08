@@ -120,3 +120,52 @@ def test_stop_handles_closed_loop_race_and_joins_thread():
     runtime._finished.set_result(None)
     runtime.stop()
     thread.join.assert_called_once_with(runtime._TIMEOUT)
+
+
+def _external_binding(slot: str, kind: str) -> dict:
+    from omnibci.application.configuration.models import ProfileBinding
+    from omnibci.application.plugin_management.identity import PluginSelection
+
+    return ProfileBinding(
+        slot, kind, None, PluginSelection(f"test.{kind}", "default", "1.0.0"), {},
+    ).to_dict()
+
+
+@pytest.mark.parametrize("role,bindings,expected_digests", [
+    ("actuation", [_external_binding("actuation.effector", "effector")], "missing"),
+    ("actuation", [_external_binding("actuation.effector", "effector")], None),
+    ("actuation", [_external_binding("actuation.effector", "effector")], {}),
+    ("actuation", [_external_binding("actuation.effector", "effector")], {"stimulation.paradigm": "e" * 64}),
+    ("stimulation", [
+        _external_binding("stimulation.paradigm", "paradigm"),
+        _external_binding("stimulation.trigger", "trigger"),
+    ], {"stimulation.paradigm": "e" * 64}),
+    ("actuation", [_external_binding("actuation.effector", "effector")], {"actuation.effector": "bad-digest"}),
+])
+def test_external_listener_rejects_missing_or_incomplete_digests_before_listening(
+    monkeypatch, role, bindings, expected_digests,
+):
+    from unittest.mock import AsyncMock
+    from omnibci.infrastructure.ipc.peer_transport import ListenTransport
+
+    start_mock = AsyncMock()
+    monkeypatch.setattr(ListenTransport, "start", start_mock)
+    runtime = IpcRuntime()
+    runtime.start()
+    try:
+        snapshot = {
+            f"{role.upper()}.auto_spawn": False,
+            "CONFIG.module_revisions": {role: "a" * 64},
+            "CONFIG.engine_revision": None,
+            "CONFIG.generation": "gen-1",
+            "CONFIG.operation_id": "op-1",
+            "PLUGINS.bindings": bindings,
+        }
+        if expected_digests != "missing":
+            snapshot["PLUGINS.expected_content_sha256"] = expected_digests
+        with pytest.raises(ValueError, match="expected_content_sha256"):
+            runtime.ensure_peer_ready_sync(role, snapshot)
+        start_mock.assert_not_called()
+        assert not runtime.is_peer_ready(role)
+    finally:
+        runtime.stop()

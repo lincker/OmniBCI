@@ -46,6 +46,11 @@ def runtime():
         "ACTUATION.server_port": 8001, "ACTUATION.watchdog_timeout_s": 1.0,
         "ACTUATION.max_command_age_s": 0.25,
         "PLUGINS.bindings": [item.to_dict() for item in bindings],
+        "PLUGINS.expected_content_sha256": {
+            "stimulation.paradigm": "1" * 64,
+            "stimulation.trigger": "2" * 64,
+            "actuation.effector": "3" * 64,
+        },
         "LOGGING.file_path": "private/log", "custom.private_key": "never send",
         "ACQUISITION.signal_source": "incorrect-alias", "STIMULATION.paradigm": "incorrect-alias",
     }
@@ -126,6 +131,7 @@ def test_stimulation_node_transport_settings_are_validated(runtime, key, value):
 
 def test_stimulation_node_preserves_an_explicit_absent_trigger(runtime):
     runtime["PLUGINS.bindings"] = [item for item in runtime["PLUGINS.bindings"] if item["kind"] != "trigger"]
+    runtime["PLUGINS.expected_content_sha256"].pop("stimulation.trigger", None)
     runtime["ACQUISITION.trigger"] = "stale-hardware-alias"
     catalog = LocalCatalog({"paradigm"})
     dto = project_node_configuration(runtime, "stimulation")
@@ -159,6 +165,7 @@ def test_projection_requires_no_installed_catalog_and_preserves_parent_identity(
     assert dto.settings["STIMULATION.auto_spawn"] is False
     runtime.pop("CONFIG.generation")
     runtime.pop("CONFIG.operation_id")
+    runtime.pop("PLUGINS.expected_content_sha256")
     assert project_node_configuration(runtime, "stimulation").generation is None
 
 
@@ -392,3 +399,52 @@ def test_external_publication_requires_the_pinned_operation(actuation_service, a
     with pytest.raises(ConfigProfileConflictError, match="Prepare"):
         actuation_service.node_configuration_snapshot(lambda: {})
     assert actuation_service.applied_snapshot == snapshot
+
+
+def test_node_configuration_projects_and_materializes_expected_content_sha256(runtime):
+    stim_dto = project_node_configuration(runtime, "stimulation")
+    assert stim_dto.expected_content_sha256 == {
+        "stimulation.paradigm": "1" * 64,
+        "stimulation.trigger": "2" * 64,
+    }
+    stim_materialized = materialize_node_configuration(
+        NodeConfiguration.from_dict(stim_dto.to_dict()),
+        LocalCatalog({"paradigm", "trigger"}),
+    )
+    assert stim_materialized["PLUGINS.expected_content_sha256"] == {
+        "stimulation.paradigm": "1" * 64,
+        "stimulation.trigger": "2" * 64,
+    }
+
+    # A running external node fails closed when only another role has pinned digests.
+    runtime["PLUGINS.expected_content_sha256"] = {
+        "stimulation.paradigm": "1" * 64,
+        "stimulation.trigger": "2" * 64,
+    }
+    with pytest.raises(PluginSchemaError, match="expected_content_sha256"):
+        project_node_configuration(runtime, "actuation")
+
+    # Selected (not yet running) projections accept null digests and reject non-null digests.
+    selected_runtime = {k: v for k, v in runtime.items()
+                        if k not in {"CONFIG.generation", "CONFIG.operation_id", "PLUGINS.expected_content_sha256"}}
+    act_selected = project_node_configuration(selected_runtime, "actuation")
+    assert act_selected.generation is None and act_selected.expected_content_sha256 is None
+    bad_selected = act_selected.to_dict()
+    bad_selected["expected_content_sha256"] = {"actuation.effector": "3" * 64}
+    with pytest.raises(PluginSchemaError, match="expected_content_sha256"):
+        NodeConfiguration.from_dict(bad_selected)
+
+
+@pytest.mark.parametrize("bad_value", [
+    None,
+    {},
+    {"stimulation.paradigm": "1" * 64},  # missing stimulation.trigger
+    {"stimulation.paradigm": "1" * 64, "stimulation.trigger": "2" * 64, "actuation.effector": "3" * 64},  # foreign slot
+    {"stimulation.paradigm": "not-a-sha", "stimulation.trigger": "2" * 64},
+    "not-a-dict",
+])
+def test_node_configuration_rejects_invalid_expected_content_sha256(runtime, bad_value):
+    data = project_node_configuration(runtime, "stimulation").to_dict()
+    data["expected_content_sha256"] = bad_value
+    with pytest.raises(PluginSchemaError, match="expected_content_sha256"):
+        NodeConfiguration.from_dict(data)

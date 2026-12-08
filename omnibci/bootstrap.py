@@ -222,6 +222,7 @@ def assemble(
     admission=None,
     ipc_runtime=None,
     plugin_preparer=None,
+    external_content_pinner=None,
     stimulation_snapshot=None,
     actuation_snapshot=None,
 ) -> AppContainer:
@@ -248,10 +249,16 @@ def assemble(
     ipc_runtime = ipc_runtime or IpcRuntime()
     output_results = CommandResultBroker(ipc_runtime, timeout_s=command_timeout_s, admission=admission,
                                          dispatcher_name="IPC")
-    stimulation = StimulationAppService(ipc_runtime, process_manager, output_results, admission,
-                                        plugin_preparer=plugin_preparer, snapshot_provider=stimulation_snapshot)
-    actuation = ActuationAppService(ipc_runtime, actuation_process_manager, output_results, admission,
-                                    plugin_preparer=plugin_preparer, snapshot_provider=actuation_snapshot)
+    stimulation = StimulationAppService(
+        ipc_runtime, process_manager, output_results, admission,
+        plugin_preparer=plugin_preparer, external_content_pinner=external_content_pinner,
+        snapshot_provider=stimulation_snapshot,
+    )
+    actuation = ActuationAppService(
+        ipc_runtime, actuation_process_manager, output_results, admission,
+        plugin_preparer=plugin_preparer, external_content_pinner=external_content_pinner,
+        snapshot_provider=actuation_snapshot,
+    )
     ipc_runtime.subscribe(EventType.CommandResult, output_results.on_result)
     add_state_listener = getattr(ipc_runtime, "add_state_listener", None)
     if callable(add_state_listener):
@@ -300,6 +307,10 @@ async def _build_container_services(host_settings, allow_process_termination, pa
     def prepare_plugins(snapshot, modules):
         with package_references_lock:
             return artifact_preparer.prepare_snapshot(snapshot, modules)
+
+    def pin_external_plugins(snapshot, modules):
+        with package_references_lock:
+            return artifact_preparer.pin_external_contents(snapshot, modules)
     configuration = ConfigurationService(
         repository,
         CatalogConfigurationAdapter(package_store.catalog, platform_name=package_store.installer.platform_name),
@@ -341,6 +352,7 @@ async def _build_container_services(host_settings, allow_process_termination, pa
                          stimulation_process_manager=stimulation_manager,
                          ipc_runtime=IpcRuntime(record_execution=execution_history.record),
                          plugin_preparer=prepare_plugins,
+                         external_content_pinner=pin_external_plugins,
                          stimulation_snapshot=lambda: configuration.materialize(configuration.selected_configuration(("stimulation",))),
                          actuation_snapshot=lambda: configuration.materialize(configuration.selected_configuration(("actuation",))),
                          admission=engine_service.admission)

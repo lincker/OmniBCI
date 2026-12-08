@@ -212,17 +212,19 @@ export function PluginMarket({ runtimeBusy = false, onBusyChange, onDirtyChange,
           {displayedInstalled.map((item) => {
             const references = item.references ?? [];
             const blocked = references.length > 0;
+            const broken = Boolean(item.error);
             return <article className="market-package" key={identity(item)}><div className="market-package-icon"><Icon name="plug" /></div><div className="market-package-detail">
               <div className="market-package-heading"><h2>{item.label}</h2><span className="market-version">{item.version}</span><span className={`market-state ${item.enabled ? "enabled" : ""}`}>{item.enabled ? t("market.enabled") : t("market.disabled")}</span></div>
               <p className="market-identity">{item.package_id}</p><p>{item.description || t("market.defaultDescription")}</p>
               <div className="market-capabilities">{item.contributions.map((part) => <span key={part.selection.contribution_id}>{kindLabel(part.kind)} · {part.selection.contribution_id}</span>)}</div>
               {item.error && <p className="error" role="alert">{item.error}</p>}
+              {!broken && !item.available && <p className="meta">{t("market.localIncompatibleHint")}</p>}
               {blocked && <details className="market-references"><summary>{t(references.length === 1 ? "market.oneReference" : "market.references", { count: references.length })}</summary><ul>
                 {references.map((reference, index) => <li key={`${reference.scope}-${reference.identifier}-${index}`}><strong>{referenceScope(reference.scope)}</strong> · {profiles.find((profile) => profile.profile_id === reference.identifier)?.name ?? reference.identifier}</li>)}</ul>
                 <p className="meta">{t("market.referencesHint")}</p></details>}
-              <div className="actions"><button disabled={unavailable || (item.enabled ? blocked : !item.available)} title={item.enabled && blocked ? t("market.referencedTitle") : undefined}
+              <div className="actions"><button disabled={unavailable || (item.enabled ? blocked : broken)} title={item.enabled && blocked ? t("market.referencedTitle") : undefined}
                 onClick={() => void run(item.enabled ? "market.disabling" : "market.enabling", () => api.setEnabled(item, !item.enabled), item.enabled ? "market.disabledNotice" : "market.enabledNotice")}>{item.enabled ? t("market.disable") : t("market.enable")}</button>
-                <button disabled={unavailable || sourcesFor(item).length === 0 || !item.available} onClick={() => openVersion(item)}><Icon name="copy" />{t("market.createVersionProfile")}</button>
+                <button disabled={unavailable || sourcesFor(item).length === 0 || broken} onClick={() => openVersion(item)}><Icon name="copy" />{t("market.createVersionProfile")}</button>
                 <button className="text-button danger" disabled={unavailable || item.enabled || blocked} title={item.enabled ? t("market.disableFirst") : undefined}
                   onClick={() => setDialog(item)}>{t("market.remove")}</button></div>
             </div></article>;

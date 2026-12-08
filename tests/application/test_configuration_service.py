@@ -450,22 +450,33 @@ def test_decoder_version_copy_preserves_input(version_services, monkeypatch, cha
     assert profiles.repository.get_profile(source.profile_id) == source
 
 
-@pytest.mark.parametrize("problem", ["package_error", "package_unavailable", "contribution_unavailable", "schema_missing"])
-def test_version_proposal_rejects_unavailable_target_without_saving(version_services, monkeypatch, problem):
+@pytest.mark.parametrize("problem", ["package_error", "schema_missing"])
+def test_version_proposal_rejects_invalid_target_without_saving(version_services, monkeypatch, problem):
     profiles, store = version_services
     source = version_source_profile(profiles, store)
-    if problem.startswith("package_"):
+    if problem == "package_error":
         package = store.get_package("acme.device", "2.0.0")
-        invalid = replace(package, error="Invalid target" if problem == "package_error" else None, available=False)
-        monkeypatch.setattr(store, "get_package", lambda *_: invalid)
+        monkeypatch.setattr(store, "get_package", lambda *_: replace(package, error="Invalid target", available=False))
     else:
         selection = replace(source.selection, version="2.0.0")
         definition = store.configuration(source.kind, selection)
-        invalid = (replace(definition, available=False) if problem == "contribution_unavailable"
-                   else replace(definition, schema=None))
-        monkeypatch.setattr(store, "configuration", lambda *_: invalid)
+        monkeypatch.setattr(store, "configuration", lambda *_: replace(definition, schema=None))
     with pytest.raises((PluginPackageError, PluginSchemaError)):
         profiles.propose_profile(source.profile_id, "2.0.0")
+    assert profiles.repository.list_profiles() == [source]
+
+
+def test_version_proposal_allows_cross_os_target_without_error(version_services, monkeypatch):
+    profiles, store = version_services
+    source = version_source_profile(profiles, store)
+    package = store.get_package("acme.device", "2.0.0")
+    monkeypatch.setattr(store, "get_package", lambda *_: replace(package, error=None, available=False))
+    selection = replace(source.selection, version="2.0.0")
+    definition = store.configuration(source.kind, selection)
+    monkeypatch.setattr(store, "configuration", lambda *_: replace(definition, available=False))
+
+    proposal = profiles.propose_profile(source.profile_id, "2.0.0")
+    assert proposal.selection == selection
     assert profiles.repository.list_profiles() == [source]
 
 
