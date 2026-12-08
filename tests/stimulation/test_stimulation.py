@@ -17,6 +17,8 @@ import logging
 import numpy as np
 import pytest
 
+from omnibci.domain.ports.algorithm import Prediction
+from omnibci.domain.ports.paradigm import FrameInfo, Paradigm, ParadigmCapabilities
 from omnibci.infrastructure.stimulation.stimulator import Stimulator
 
 
@@ -86,7 +88,9 @@ class TestStimulatorStart:
             return_value=mock_loop,
         ):
             asyncio.run(s.start_async())
-        mock_paradigm.setup.assert_called_once_with(renderer=mock_renderer, trigger=mock_trigger)
+        mock_paradigm.setup.assert_called_once_with(
+            ParadigmCapabilities(renderer=mock_renderer, trigger=mock_trigger)
+        )
 
     def test_render_loop_started(self):
         s, mock_renderer, mock_paradigm, _, mock_loop = _make_stimulator()
@@ -202,8 +206,37 @@ class TestStimulatorPresent:
 
     def test_present_result_delegates(self):
         s, mock_paradigm = self._started()
-        s.present_result({"target_id": 3})
-        mock_paradigm.present_result.assert_called_once_with({"target_id": 3})
+        pred = Prediction(3, confidence=0.85)
+        s.present_result(pred)
+        mock_paradigm.present_result.assert_called_once_with(pred)
+
+    def test_present_result_rejects_non_prediction(self):
+        s, mock_paradigm = self._started()
+        with pytest.raises(TypeError, match="Prediction"):
+            s.present_result({"target_id": 3})
+        mock_paradigm.present_result.assert_not_called()
+
+    def test_open_loop_paradigm_inherits_noop_present_result(self):
+        from pathlib import Path
+        from omnibci.sdk import PluginContext
+
+        class OpenLoopParadigm(Paradigm):
+            def setup(self, capabilities: ParadigmCapabilities) -> None:
+                self.capabilities = capabilities
+
+            def present_trial(self, parameters) -> None:
+                self.last_trial = parameters
+
+            def render_frame(self, frame: FrameInfo) -> None:
+                self.last_frame = frame
+
+            def is_presenting(self) -> bool:
+                return False
+
+        s = Stimulator(settings_snapshot={})
+        s.paradigm = OpenLoopParadigm(PluginContext(parameters={}, resource_root=Path(".")))
+        s.present_result(Prediction(1, confidence=0.9))
+        assert s.is_presenting is False
 
     def test_present_trial_requires_paradigm(self):
         s = Stimulator(settings_snapshot={})
@@ -213,7 +246,7 @@ class TestStimulatorPresent:
     def test_present_result_requires_paradigm(self):
         s = Stimulator(settings_snapshot={})
         with pytest.raises(RuntimeError, match="not been initialized"):
-            s.present_result(0)
+            s.present_result(Prediction(0))
 
 
 class TestStimulatorReadiness:
@@ -305,9 +338,10 @@ def make_owner(monkeypatch, failures=()):
     paradigm = SimpleNamespace(**{name: operation('paradigm.' + name) for name in
         ('teardown', 'render_frame', 'present_trial', 'present_result')})
 
-    def setup(*, renderer, trigger):
-        assert renderer is owner._renderer
-        assert trigger is owner.trigger
+    def setup(capabilities):
+        assert isinstance(capabilities, ParadigmCapabilities)
+        assert capabilities.renderer is owner._renderer
+        assert capabilities.trigger is owner.trigger
         operation('paradigm.setup')()
 
     paradigm.setup = setup
@@ -407,7 +441,8 @@ def test_blocked_callback_retains_resources_until_it_returns(monkeypatch):
     entered, release = threading.Event(), threading.Event()
     failures = []
 
-    def blocked_frame(elapsed_seconds):
+    def blocked_frame(frame):
+        assert isinstance(frame, FrameInfo)
         entered.set()
         assert release.wait(2)
 
@@ -506,3 +541,24 @@ def test_false_lifecycle_result_cannot_claim_success(monkeypatch, operation):
     with pytest.raises(TypeError, match='must return None'):
         asyncio.run(owner.start_async())
     assert calls[-1] == 'renderer.shutdown'
+
+
+def test_async_render_frame_fails_setup_before_opening_renderer(monkeypatch):
+    owner, calls, _, _, _, paradigm = make_owner(monkeypatch)
+
+    async def async_frame(frame):
+        return None
+
+    paradigm.render_frame = async_frame
+    with pytest.raises(TypeError, match='synchronous'):
+        asyncio.run(owner.start_async())
+    assert calls == []
+
+
+def test_non_none_render_frame_return_cleans_up_owned_resources(monkeypatch):
+    owner, calls, _, _, _, paradigm = make_owner(monkeypatch)
+    paradigm.render_frame = lambda frame: False
+    with pytest.raises(TypeError, match='must return None'):
+        asyncio.run(owner.start_async())
+    assert 'renderer.end_frame' not in calls
+    assert calls[-4:] == ['paradigm.teardown', 'trigger.clear', 'trigger.teardown', 'renderer.shutdown']

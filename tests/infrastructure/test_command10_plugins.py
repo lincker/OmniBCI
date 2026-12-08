@@ -471,16 +471,17 @@ def test_installed_zip_is_complete_and_executes_without_source_resources(tmp_pat
     descriptor = catalog.resolve_selection("paradigm", PARADIGM_SELECTION)
     instance = PluginLoader.instantiate(descriptor, Paradigm, parameters={})
     assert instance._resource_root == installed.location
+    from omnibci.sdk import FrameInfo, ParadigmCapabilities, Prediction
     renderer, trigger = MagicMock(spec=RenderSurface), MagicMock(spec=TriggerOutput)
     renderer.upload_texture.side_effect = lambda pixels: TextureHandle()
     try:
-        instance.setup(renderer=renderer, trigger=trigger)
+        instance.setup(ParadigmCapabilities(renderer=renderer, trigger=trigger))
         assert renderer.upload_texture.call_count == 11
         instance.present_trial({"cue_target_id": 0})
-        instance.render_frame(0.0)
+        instance.render_frame(FrameInfo(elapsed_seconds=0.0))
         trigger.send.assert_called_once_with(11)
-        instance.present_result({"target_id": 10})
-        instance.render_frame(4.0)
+        instance.present_result(Prediction(10))
+        instance.render_frame(FrameInfo(elapsed_seconds=4.0))
         assert trigger.clear.call_count == 2
     finally:
         instance.teardown()

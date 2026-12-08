@@ -65,11 +65,11 @@ class Detector(Input, EpochDetector):
     def detect(self, chunk): return ()
 
 class Stimulus(Base, Paradigm):
-    def setup(self, *, renderer, trigger): pass
+    def setup(self, capabilities): pass
     def teardown(self): pass
     def present_trial(self, parameters): pass
-    def present_result(self, result): pass
-    def render_frame(self, elapsed_seconds): pass
+    def present_result(self, prediction): pass
+    def render_frame(self, frame): pass
     def is_presenting(self): return False
 
 class Trigger(Base, TriggerEmitter):

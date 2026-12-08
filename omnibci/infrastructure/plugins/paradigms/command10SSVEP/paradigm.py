@@ -13,7 +13,10 @@ import math
 import numpy as np
 from PIL import Image
 
-from omnibci.sdk import Color, Paradigm, PluginContext, Rect, RenderSurface, TextureHandle, TriggerOutput
+from omnibci.sdk import (
+    Color, FrameInfo, Paradigm, ParadigmCapabilities, PluginContext, Prediction,
+    Rect, RenderSurface, TextureHandle, TriggerOutput,
+)
 from .targets import CUE_FRAMES, FREE_CHOICE_EVENT_ID, REFRESH_RATE_HZ, RESULT_FRAMES, STIM_FRAMES, TARGETS
 
 
@@ -71,9 +74,12 @@ class Command10SSVEP(Paradigm):
         self._marker_sent = False
         self._last_scene: tuple[_State, int, int, int | None] = (_State.IDLE, 0, 0, None)
 
-    def setup(self, *, renderer: RenderSurface, trigger: TriggerOutput) -> None:
+    def setup(self, capabilities: ParadigmCapabilities) -> None:
+        if not isinstance(capabilities, ParadigmCapabilities):
+            raise TypeError("setup requires a ParadigmCapabilities instance")
         if self._renderer is not None:
             raise RuntimeError("Command10 is already initialized; finish teardown before setup")
+        renderer, trigger = capabilities.renderer, capabilities.trigger
         self._renderer, self._trigger = renderer, trigger
         for target_id in range(11):
             name = 'feedback.png' if target_id == 0 else f'target-{target_id:02}.png'
@@ -131,8 +137,12 @@ class Command10SSVEP(Paradigm):
         self._missed_frames = 0
         self._state = _State.CUE if target_id else _State.STIM
 
-    def present_result(self, result: Mapping[str, object]) -> None:
-        target_id = _payload_id(result, 'target_id', 1)
+    def present_result(self, prediction: Prediction) -> None:
+        if not isinstance(prediction, Prediction):
+            raise TypeError("Result requires a Prediction instance")
+        target_id = prediction.target_id
+        if not 1 <= target_id <= 10:
+            raise ValueError("Expected target_id as an integer in 1..10")
         self._require_ready()
         if self._state not in (_State.STIM, _State.RESULT) or not self._marker_sent:
             raise ValueError("Result requires an active trial whose stimulation has started")
@@ -149,14 +159,12 @@ class Command10SSVEP(Paradigm):
     def is_presenting(self) -> bool:
         return self._state is not _State.IDLE
 
-    def render_frame(self, t: float = 0.0) -> None:
+    def render_frame(self, frame: FrameInfo) -> None:
         if not self._ready:
             return
-        if isinstance(t, bool) or not isinstance(t, (int, float)):
-            raise TypeError("elapsed_seconds must be a real number")
-        t = float(t)
-        if not math.isfinite(t) or t < 0:
-            raise ValueError("elapsed_seconds must be finite and nonnegative")
+        if not isinstance(frame, FrameInfo):
+            raise TypeError("render_frame requires a FrameInfo instance")
+        t = frame.elapsed_seconds
 
         if self._state is _State.IDLE:
             self._last_scene = (_State.IDLE, 0, 0, self._result_target_id)

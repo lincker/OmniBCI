@@ -6,9 +6,8 @@ closed loop (TrialCompleted → ActuationCommand → execute → ActuationAck)
 without any device attached: each command is simply logged.
 """
 import logging
-from typing import Mapping
 
-from omnibci.sdk import Effector, PluginContext
+from omnibci.sdk import ActionCommand, Effector, PluginContext
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +27,8 @@ class LogEffector(Effector):
         """Logging is synchronous and has no continuing physical output."""
         return None
 
-    def execute(self, command: Mapping[str, object]) -> None:
+    def execute(self, command: ActionCommand) -> None:
+        if not isinstance(command, ActionCommand):
+            raise TypeError("command must be an ActionCommand")
         logger.info("[LogEffector] execute: action=%s confidence=%s",
-                    command.get("action"), command.get("confidence"))
+                    command.action_id, command.confidence)

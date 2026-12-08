@@ -121,8 +121,11 @@ def test_stimulation_without_selected_trigger_starts_and_clears_without_hardware
     asyncio.run(stimulator.start_async())
     create_renderer.assert_called_once_with("moderngl")
     loop.run_async.assert_awaited_once()
-    assert paradigm.setup.call_args.kwargs["renderer"] is renderer
-    assert isinstance(paradigm.setup.call_args.kwargs["trigger"], TriggerEmitter)
+    from omnibci.sdk import ParadigmCapabilities
+    capabilities = paradigm.setup.call_args.args[0]
+    assert isinstance(capabilities, ParadigmCapabilities)
+    assert capabilities.renderer is renderer
+    assert isinstance(capabilities.trigger, TriggerEmitter)
     renderer.shutdown.assert_called_once()
     assert stimulator.trigger is None
 
@@ -157,7 +160,8 @@ def test_selected_effector_keeps_host_revision_private():
     actuator.setup()
     assert not hasattr(actuator.effector, "module_revision")
     assert actuator._settings_snapshot["CONFIG.module_revisions"]["actuation"] == "selected-revision"
-    actuator.execute({"action": "move_up"})
+    from omnibci.domain.ports.effector import ActionCommand
+    actuator.execute(ActionCommand(action_id="move_up"))
     actuator.teardown()
     assert actuator.effector is None
 

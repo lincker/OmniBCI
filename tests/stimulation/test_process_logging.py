@@ -16,6 +16,7 @@ def _run_logging_probe(log_path, existing_level):
 
     def render():
         renderer, paradigm = MagicMock(), MagicMock()
+        paradigm.render_frame.return_value = None
         paradigm.required_refresh_rate_hz = 60.0
         renderer.refresh_rate_hz.return_value = 60.0
         frame_count = 1831

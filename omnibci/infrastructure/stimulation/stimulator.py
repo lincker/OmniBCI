@@ -5,13 +5,15 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import threading
 from copy import deepcopy
 
 from omnibci.application.configuration.definitions import MODULE_SETTING_DEFAULTS
 from omnibci.application.plugin_management.schema import validate_parameters
 from omnibci.domain.ports.acquisition import TriggerEmitter
-from omnibci.domain.ports.paradigm import Paradigm
+from omnibci.domain.ports.algorithm import Prediction
+from omnibci.domain.ports.paradigm import Paradigm, ParadigmCapabilities
 from omnibci.infrastructure.stimulation.render_loop import (
     RenderLoop,
     validate_display_refresh_rate,
@@ -113,6 +115,8 @@ class Stimulator:
     def _setup(self) -> None:
         self.trigger = self._load_trigger()
         self.paradigm = self._load_paradigm()
+        if inspect.iscoroutinefunction(getattr(self.paradigm, "render_frame", None)):
+            raise TypeError("Paradigm.render_frame must be a synchronous method returning None")
         renderer_name = self._snapshot.get(
             "STIMULATION.renderer", MODULE_SETTING_DEFAULTS["stimulation"]["STIMULATION.renderer"],
         )
@@ -126,7 +130,8 @@ class Stimulator:
         self._trigger_ready = True
         self._require_none(self.trigger.clear(), "TriggerEmitter.clear")
         self._paradigm_started = True
-        self._require_none(self.paradigm.setup(renderer=self._renderer, trigger=self.trigger), "Paradigm.setup")
+        capabilities = ParadigmCapabilities(renderer=self._renderer, trigger=self.trigger)
+        self._require_none(self.paradigm.setup(capabilities), "Paradigm.setup")
         self._loop = RenderLoop(self._renderer, self.paradigm)
         if self._stop_requested:
             self._loop.request_stop()
@@ -218,23 +223,10 @@ class Stimulator:
             raise TypeError("Paradigm.is_presenting() must return a bool")
         return presenting
 
-    def present_result(self, result) -> None:
+    def present_result(self, prediction: Prediction) -> None:
         self._check_owner()
         if self.paradigm is None:
             raise RuntimeError("Stimulation paradigm has not been initialized")
-        from collections.abc import Mapping
-        from omnibci.domain.classification import MAX_SAFE_TARGET_ID, _normalize_confidence
-        if not isinstance(result, Mapping):
-            raise ValueError("Feedback payload must be a mapping")
-        unknown = sorted(set(result) - {"target_id", "confidence"})
-        if unknown:
-            raise ValueError(f"Unknown feedback fields: {', '.join(map(str, unknown))}")
-        target_id = result.get("target_id")
-        if type(target_id) is not int or not 0 <= target_id <= MAX_SAFE_TARGET_ID:
-            raise ValueError(f"target_id must be an integer between 0 and {MAX_SAFE_TARGET_ID}")
-        payload: dict[str, object] = {"target_id": target_id}
-        if "confidence" in result:
-            confidence = _normalize_confidence(result["confidence"])
-            if confidence is not None:
-                payload["confidence"] = confidence
-        self._require_none(self.paradigm.present_result(payload), "Paradigm.present_result")
+        if not isinstance(prediction, Prediction):
+            raise TypeError(f"Feedback prediction must be a Prediction, got {type(prediction).__name__}")
+        self._require_none(self.paradigm.present_result(prediction), "Paradigm.present_result")

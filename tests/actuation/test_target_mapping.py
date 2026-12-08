@@ -10,7 +10,7 @@ from omnibci.application.configuration.service import ConfigurationService
 from omnibci.application.plugin_management.identity import PluginSelection
 from omnibci.application.plugin_management.schema import PluginSchemaError
 from omnibci.application.services.actuation_service import ActuationAppService
-from omnibci.domain.ports.effector import Effector
+from omnibci.domain.ports.effector import ActionCommand, Effector
 from omnibci.domain.target_mapping import TargetBinding, TargetMapping
 from omnibci.infrastructure.actuation.actuator import Actuator
 from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter, PluginCatalog
@@ -200,7 +200,7 @@ class _SpyEffector(Effector):
     def quiesce(self): pass
 
     def execute(self, command):
-        self.commands.append(dict(command))
+        self.commands.append(command)
 
 
 def test_actuator_and_actuation_node_map_targets_and_ack_unmapped():
@@ -233,21 +233,34 @@ def test_actuator_and_actuation_node_map_targets_and_ack_unmapped():
     assert unmapped_acks[0].data["command_id"] == "cmd-unbound"
     assert unmapped_acks[0].data["target_id"] == 9
 
-    # Bound target with confidence -> translated to {action, confidence} without target_id/event_id.
+    # Bound target with confidence -> translated to ActionCommand without target_id/event_id.
     app._enqueue_command(Event(EventType.ActuationCommand, actuation_payload(
         {"target_id": 1, "event_id": 1, "confidence": 0.85}, command_id="cmd-up",
     )))
     asyncio.run(app.execute_command())
-    assert spy.commands == [{"action": "move_up", "confidence": 0.85}]
+    assert spy.commands == [ActionCommand(action_id="move_up", confidence=0.85)]
     assert _typed(app.event_bus, EventType.ActuationAck)[-1].data["status"] == "ok"
 
-    # Bound target without confidence -> omits confidence key.
+    # Bound target without confidence -> ActionCommand carries confidence=None.
     app._enqueue_command(Event(EventType.ActuationCommand, actuation_payload(
         {"target_id": 3}, command_id="cmd-left",
     )))
     asyncio.run(app.execute_command())
-    assert spy.commands[-1] == {"action": "move_left"}
+    assert spy.commands[-1] == ActionCommand(action_id="move_left", confidence=None)
     assert _typed(app.event_bus, EventType.ActuationAck)[-1].data["status"] == "ok"
+
+    # Queue superseding happens before mapping: a newer unbound command supersedes
+    # the older pending bound command and then acks itself as unmapped.
+    app._enqueue_command(Event(EventType.ActuationCommand, actuation_payload(
+        {"target_id": 1, "confidence": 0.9}, command_id="cmd-superseded",
+    )))
+    app._enqueue_command(Event(EventType.ActuationCommand, actuation_payload(
+        {"target_id": 99}, command_id="cmd-newer-unmapped",
+    )))
+    asyncio.run(app.execute_command())
+    recent_acks = [(a.data["command_id"], a.data["status"]) for a in _typed(app.event_bus, EventType.ActuationAck)[-2:]]
+    assert recent_acks == [("cmd-superseded", "superseded"), ("cmd-newer-unmapped", "unmapped")]
+    assert len(spy.commands) == 2
 
     actuator.teardown()
 

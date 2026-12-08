@@ -12,7 +12,7 @@ from omnibci.infrastructure.plugin_management.catalog import (
     PluginCatalog, PluginRoot, vendor_plugins_dir,
 )
 from omnibci.infrastructure.plugin_management.manifest import PluginManifestError
-from omnibci.sdk import Effector
+from omnibci.sdk import ActionCommand, Effector, Prediction
 
 
 SCHEMA = {
@@ -242,30 +242,34 @@ def _stimulator():
     return owner
 
 
-@pytest.mark.parametrize("method,valid", [("present_trial", {"event_id": 0}), ("present_result", {"target_id": 3})])
-def test_stimulation_dispatches_copied_objects_to_only_the_v1_method(method, valid):
+def test_stimulation_dispatches_copied_trial_and_frozen_prediction():
     owner = _stimulator()
-    getattr(owner, method)(valid)
-    callback = getattr(owner.paradigm, method)
-    callback.assert_called_once_with(valid)
-    assert callback.call_args.args[0] is not valid
+    trial = {"event_id": 0}
+    owner.present_trial(trial)
+    owner.paradigm.present_trial.assert_called_once_with(trial)
+    assert owner.paradigm.present_trial.call_args.args[0] is not trial
+
+    prediction = Prediction(3, confidence=0.75)
+    owner.present_result(prediction)
+    owner.paradigm.present_result.assert_called_once_with(prediction)
 
 
-@pytest.mark.parametrize("method,value", [
-    ("present_trial", None), ("present_trial", 1), ("present_trial", {}),
-    ("present_trial", {"event_id": True}), ("present_trial", {"event_id": -1}),
-    ("present_trial", {"event_id": 41}), ("present_trial", {"event_id": 1, "revision": "private"}),
-    ("present_result", 3), ("present_result", {"target_id": -1}),
-    ("present_result", {"target_id": 1.5}), ("present_result", {"target_id": True}),
+@pytest.mark.parametrize("method,value,exc_type", [
+    ("present_trial", None, ValueError), ("present_trial", 1, ValueError),
+    ("present_trial", {}, ValueError), ("present_trial", {"event_id": True}, ValueError),
+    ("present_trial", {"event_id": -1}, ValueError), ("present_trial", {"event_id": 41}, ValueError),
+    ("present_trial", {"event_id": 1, "revision": "private"}, ValueError),
+    ("present_result", 3, TypeError), ("present_result", None, TypeError),
+    ("present_result", {"target_id": 3}, TypeError), ("present_result", {"target_id": -1}, TypeError),
 ])
-def test_stimulation_rejects_bad_payloads_before_the_plugin_callback(method, value):
+def test_stimulation_rejects_bad_payloads_before_the_plugin_callback(method, value, exc_type):
     owner = _stimulator()
-    with pytest.raises(ValueError):
+    with pytest.raises(exc_type):
         getattr(owner, method)(value)
     assert not owner.paradigm.mock_calls
 
 
-@pytest.mark.parametrize("method,value", [("present_trial", {"event_id": 1}), ("present_result", {"target_id": 2})])
+@pytest.mark.parametrize("method,value", [("present_trial", {"event_id": 1}), ("present_result", Prediction(2))])
 def test_stimulation_callbacks_must_return_none(method, value):
     owner = _stimulator()
     getattr(owner.paradigm, method).return_value = False
@@ -273,9 +277,11 @@ def test_stimulation_callbacks_must_return_none(method, value):
         getattr(owner, method)(value)
 
 
-@pytest.mark.parametrize("command", [None, {}, {"action": ""}, {"action": True}, {"action": "move_up", "target_id": 1},
-                                     {"action": "move_up", "unknown": 1}])
-def test_effector_schema_rejects_bad_payloads_before_execute(command):
+@pytest.mark.parametrize("command,exc_type", [
+    (None, TypeError), ({}, TypeError), ({"action": "move_up"}, TypeError),
+    (ActionCommand(action_id="undeclared"), ValueError),
+])
+def test_effector_rejects_bad_commands_before_execute(command, exc_type):
     from unittest.mock import Mock
     from omnibci.infrastructure.actuation.actuator import Actuator
     from tests.plugin_configuration_helpers import prepared_snapshot
@@ -284,7 +290,7 @@ def test_effector_schema_rejects_bad_payloads_before_execute(command):
     owner.setup()
     callback = owner.effector.execute = Mock(return_value=None)
     try:
-        with pytest.raises(ValueError):
+        with pytest.raises(exc_type):
             owner.execute(command)
         callback.assert_not_called()
     finally:

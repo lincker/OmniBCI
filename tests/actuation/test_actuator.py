@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from omnibci.domain.ports.effector import Effector
+from omnibci.domain.ports.effector import ActionCommand, Effector
 from omnibci.infrastructure.actuation.actuator import Actuator
 
 
@@ -25,7 +25,7 @@ class _FakeEffector(Effector):
         self.calls.append("teardown")
 
     def execute(self, command):
-        self.calls.append(("execute", dict(command)))
+        self.calls.append(("execute", command))
 
     def quiesce(self):
         self.calls.append("quiesce")
@@ -66,7 +66,7 @@ def test_void_lifecycle_results_do_not_accept_false_as_success(monkeypatch, oper
     monkeypatch.setattr(actuator, "_load_effector", lambda: effector)
     if operation != "setup":
         actuator.setup()
-    arguments = ({"action": "move_up"},) if operation == "execute" else ()
+    arguments = (ActionCommand(action_id="move_up"),) if operation == "execute" else ()
     with pytest.raises(TypeError, match=operation):
         getattr(actuator, operation)(*arguments)
 
@@ -75,17 +75,18 @@ class TestExecute:
     def test_execute_passes_command_through(self):
         eff = _FakeEffector()
         a = _actuator_with(eff)
-        a.execute({"action": "move_left", "confidence": 0.9})
-        assert ("execute", {"action": "move_left", "confidence": 0.9}) in eff.calls
+        cmd = ActionCommand(action_id="move_left", confidence=0.9)
+        a.execute(cmd)
+        assert ("execute", cmd) in eff.calls
 
     def test_execute_before_setup_raises(self):
         with pytest.raises(RuntimeError):
-            Actuator(settings_snapshot={}).execute({"action": "move_up"})
+            Actuator(settings_snapshot={}).execute(ActionCommand(action_id="move_up"))
 
     def test_execute_exception_propagates(self):
         a = _actuator_with(_ExplodingEffector())
         with pytest.raises(RuntimeError, match="device jam"):
-            a.execute({"action": "move_up"})
+            a.execute(ActionCommand(action_id="move_up"))
 
 
 class TestLifecycle:
@@ -131,7 +132,7 @@ class TestLifecycle:
                         self.calls.append("setup")
 
                     def execute(self, command):
-                        self.calls.append(("execute", dict(command)))
+                        self.calls.append(("execute", command))
 
                     def quiesce(self):
                         self.calls.append("quiesce")
@@ -158,13 +159,13 @@ class TestLifecycle:
         actuator.setup()
         loaded = actuator.effector
         device_cmd = actuator.device_command({"target_id": 7, "event_id": 7, "confidence": 0.9})
-        assert device_cmd == {"action": "grip", "confidence": 0.9}
+        assert device_cmd == ActionCommand(action_id="grip", confidence=0.9)
         assert actuator.device_command({"target_id": 8}) is None
         actuator.execute(device_cmd)
         actuator.teardown()
 
         assert loaded is not None
-        assert loaded.calls == ["setup", ("execute", {"action": "grip", "confidence": 0.9}), "teardown"]
+        assert loaded.calls == ["setup", ("execute", ActionCommand(action_id="grip", confidence=0.9)), "teardown"]
         assert actuator.effector is None
 
     def test_setup_without_configured_effector_raises(self, monkeypatch):
@@ -246,31 +247,34 @@ class TestLifecycle:
         assert a.effector is None
 
 
-@pytest.mark.parametrize("payload,expected", [
-    ({"action": "move_up"}, {"action": "move_up"}),
-    ({"action": "move_up", "confidence": 0.0}, {"action": "move_up", "confidence": 0.0}),
-    ({"action": "move_up", "confidence": 0.7}, {"action": "move_up", "confidence": 0.7}),
-    ({"action": "move_up", "confidence": 1.0}, {"action": "move_up", "confidence": 1.0}),
+@pytest.mark.parametrize("command", [
+    ActionCommand(action_id="move_up"),
+    ActionCommand(action_id="move_up", confidence=0.0),
+    ActionCommand(action_id="move_up", confidence=0.7),
+    ActionCommand(action_id="move_up", confidence=1.0),
 ])
-def test_actuator_executes_declared_actions_with_optional_confidence(payload, expected):
+def test_actuator_executes_declared_actions_with_optional_confidence(command):
     eff = _FakeEffector()
     a = _actuator_with(eff)
-    a.execute(payload)
-    assert eff.calls == [("execute", expected)]
+    a.execute(command)
+    assert eff.calls == [("execute", command)]
 
 
 @pytest.mark.parametrize("bad_payload", [
-    {"action": "undeclared"},
-    {"action": "move_up", "confidence": None},
-    {"action": "move_up", "confidence": -0.1},
-    {"action": "move_up", "confidence": 1.1},
-    {"action": "move_up", "confidence": float("nan")},
-    {"action": "move_up", "confidence": True},
-    {"action": "move_up", "extra": 1},
+    ActionCommand(action_id="undeclared"),
+    {"action": "move_up"},
+    "move_up",
+    None,
 ])
-def test_actuator_rejects_undeclared_actions_and_invalid_confidence(bad_payload):
+def test_actuator_rejects_undeclared_actions_and_non_action_commands(bad_payload):
     eff = _FakeEffector()
     a = _actuator_with(eff)
     with pytest.raises((TypeError, ValueError)):
         a.execute(bad_payload)
     assert eff.calls == []
+
+
+@pytest.mark.parametrize("bad_confidence", [-0.1, 1.1, float("nan"), float("inf"), True, "0.5"])
+def test_action_command_rejects_invalid_confidence(bad_confidence):
+    with pytest.raises((TypeError, ValueError)):
+        ActionCommand(action_id="move_up", confidence=bad_confidence)

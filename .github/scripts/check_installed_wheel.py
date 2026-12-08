@@ -116,10 +116,10 @@ def main():
     renderer, trigger = MagicMock(spec=sdk.RenderSurface), MagicMock(spec=sdk.TriggerOutput)
     renderer.upload_texture.side_effect = lambda pixels: sdk.TextureHandle()
     try:
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(sdk.ParadigmCapabilities(renderer=renderer, trigger=trigger))
         assert renderer.upload_texture.call_count == 11
         paradigm.present_trial({"cue_target_id": 0})
-        assert paradigm.render_frame(0.0) is None
+        assert paradigm.render_frame(sdk.FrameInfo(elapsed_seconds=0.0)) is None
         trigger.send.assert_called_once_with(11)
     finally:
         paradigm.teardown()

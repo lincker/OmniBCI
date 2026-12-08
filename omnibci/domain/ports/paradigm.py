@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from omnibci.domain.ports.acquisition import TriggerOutput
+from omnibci.domain.ports.algorithm import Prediction
 from omnibci.domain.ports.context import PluginContext
 from omnibci.domain.ports.renderer import RenderSurface, _finite
 
@@ -47,7 +48,7 @@ class Paradigm(ABC):
         """Accept host-provided PluginContext; stateless paradigms may omit overriding this."""
 
     @abstractmethod
-    def setup(self, *, renderer: RenderSurface, trigger: TriggerOutput) -> None:
+    def setup(self, capabilities: ParadigmCapabilities) -> None:
         """Borrow drawing/output capabilities and prepare stimulus resources."""
 
     def teardown(self) -> None:
@@ -57,14 +58,14 @@ class Paradigm(ABC):
     def present_trial(self, parameters: Mapping[str, object]) -> None:
         """Present one trial using the declared, host-validated JSON object."""
 
-    def present_result(self, result: Mapping[str, object]) -> None:
+    def present_result(self, prediction: Prediction) -> None:
         """Present feedback for a published prediction; open-loop paradigms inherit this no-op."""
 
     @abstractmethod
-    def render_frame(self, elapsed_seconds: float) -> None:
+    def render_frame(self, frame: FrameInfo) -> None:
         """Draw on the renderer owner thread; the host submits the frame.
 
-        Elapsed seconds use a monotonic clock since this rendering session began.
+        ``frame.elapsed_seconds`` uses a monotonic clock since this rendering session began.
         """
 
     @abstractmethod

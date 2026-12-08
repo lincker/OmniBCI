@@ -11,7 +11,6 @@ Effector, receives them over the actuation peer
 channel and drives the concrete device through this interface.
 """
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
 from dataclasses import dataclass
 
 from omnibci.domain.classification import _normalize_confidence
@@ -53,15 +52,13 @@ class Effector(ABC):
         """Release resources, including after partial setup; emit no new output."""
 
     @abstractmethod
-    def execute(self, command: Mapping[str, object]) -> None:
-        """Carry out one actuation command.
+    def execute(self, command: ActionCommand) -> None:
+        """Carry out one resolved actuation command.
 
-        *command* is the device payload, without host correlation/freshness:
-        ``{"action": str, "confidence": float}`` (``confidence`` omitted when
-        unknown). ``action`` is one of the ``[[contributions.actions]]``
-        declared in the manifest; the host resolves it from the decoded
-        target through the operator's target mapping, so the driver never
-        sees target IDs.
+        *command* carries the manifest-declared ``action_id`` resolved from the
+        decoded target through the operator's target mapping and the optional
+        validated ``confidence`` (``None`` when absent), without host
+        correlation or target IDs.
 
         May block for the duration of the device action — the actuation
         subsystem serializes setup, execute, quiesce and teardown on one device

@@ -5,8 +5,9 @@ import math
 import numpy as np
 import pytest
 
-from omnibci.domain.ports.effector import Effector
-from omnibci.domain.ports.paradigm import Paradigm
+from omnibci.domain.ports.algorithm import Prediction
+from omnibci.domain.ports.effector import ActionCommand, Effector
+from omnibci.domain.ports.paradigm import FrameInfo, Paradigm, ParadigmCapabilities
 from omnibci.domain.ports.renderer import Color, Rect
 
 
@@ -52,7 +53,7 @@ class _PresentationOnlyParadigm(Paradigm):
     def __init__(self):
         pass
 
-    def setup(self, *, renderer, trigger):
+    def setup(self, capabilities: ParadigmCapabilities):
         pass
 
     def teardown(self):
@@ -61,7 +62,7 @@ class _PresentationOnlyParadigm(Paradigm):
     def present_trial(self, params):
         pass
 
-    def present_result(self, result):
+    def present_result(self, prediction: Prediction):
         pass
 
 
@@ -71,7 +72,7 @@ def test_incomplete_paradigm_cannot_be_constructed(missing):
     if missing == "render_frame":
         methods["is_presenting"] = lambda self: False
     elif missing == "is_presenting":
-        methods["render_frame"] = lambda self, elapsed_seconds: None
+        methods["render_frame"] = lambda self, frame: None
     implementation = type("IncompleteParadigm", (_PresentationOnlyParadigm,), methods)
 
     with pytest.raises(TypeError, match="abstract"):
@@ -80,15 +81,16 @@ def test_incomplete_paradigm_cannot_be_constructed(missing):
 
 def test_paradigm_with_both_required_methods_can_be_constructed():
     class CompleteParadigm(_PresentationOnlyParadigm):
-        def render_frame(self, elapsed_seconds):
-            self.elapsed = elapsed_seconds
+        def render_frame(self, frame: FrameInfo):
+            self.frame = frame
 
         def is_presenting(self):
             return False
 
     paradigm = CompleteParadigm()
-    paradigm.render_frame(0.25)
-    assert paradigm.elapsed == 0.25
+    frame = FrameInfo(elapsed_seconds=0.25)
+    paradigm.render_frame(frame)
+    assert paradigm.frame == frame
     assert paradigm.is_presenting() is False
 
 
@@ -98,13 +100,14 @@ def test_complete_effector_can_be_constructed_and_executed():
 
     class Device(Effector):
         def setup(self): pass
-        def execute(self, command): self.command = command
+        def execute(self, command: ActionCommand): self.command = command
         def quiesce(self): pass
         def teardown(self): pass
 
     device = Device(PluginContext(parameters={}, resource_root=Path(".")))
-    device.execute({"target_id": 3})
-    assert device.command == {"target_id": 3}
+    command = ActionCommand(action_id="move_up", confidence=0.8)
+    device.execute(command)
+    assert device.command == command
 
 
 @pytest.mark.parametrize("missing", ["execute", "quiesce"])

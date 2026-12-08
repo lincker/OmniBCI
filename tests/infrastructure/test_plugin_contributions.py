@@ -235,11 +235,13 @@ def test_v2_effector_can_be_loaded_from_exact_selection(tmp_path):
         "effector", _selection("output"),
     )
 
+    from omnibci.domain.ports.effector import ActionCommand
     instance = PluginLoader.instantiate(descriptor, Effector, parameters={})
-    instance.execute({"target_id": 2})
+    cmd = ActionCommand(action_id="move_up", confidence=0.5)
+    instance.execute(cmd)
 
     assert isinstance(instance, Effector)
-    assert instance.command == {"target_id": 2}
+    assert instance.command == cmd
 
 
 

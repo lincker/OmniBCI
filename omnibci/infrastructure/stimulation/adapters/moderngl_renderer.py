@@ -23,7 +23,9 @@ import glfw
 from omnibci.domain.ports.renderer import (
     Color, Rect, TextureHandle,
 )
-from omnibci.infrastructure.stimulation.ui.window import window_refresh_rate_hz
+from omnibci.infrastructure.stimulation.ui.window import (
+    window_refresh_rate_hz, window_viewport_size,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -191,6 +193,11 @@ class ModernGLRenderer:
     def should_close(self) -> bool:
         self._ensure_open()
         return glfw.window_should_close(self._window)
+
+    @property
+    def viewport_size(self) -> tuple[int, int]:
+        self._ensure_open()
+        return window_viewport_size(self._window)
 
     def refresh_rate_hz(self) -> float | None:
         self._ensure_open()

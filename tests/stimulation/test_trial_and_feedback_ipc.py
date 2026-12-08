@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 from queue import Queue
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from omnibci.application.events import CommandRequest, CommandResult
+from omnibci.application.events import CommandRequest, CommandResult, TrialOutcome
+from omnibci.domain.classification import Classification
+from omnibci.domain.ports.algorithm import Prediction
+from omnibci.infrastructure.outbound import payload_to_jsonable
 from omnibci.infrastructure.stimulation.application import Stimulation
 from omnibci.infrastructure.stimulation.stimulator import Stimulator
 from omnibci.shared.events import Event, EventType
@@ -256,7 +261,7 @@ def test_busy_paradigm_still_receives_result_feedback():
         await s.execute_command()
 
         assert stimulator.presented == []
-        assert stimulator.results == [{"target_id": 3}]
+        assert stimulator.results == [Prediction(target_id=3, confidence=None)]
         assert s.stim_command_queue.qsize() == 1
         assert s.event_bus.published == []
 
@@ -443,23 +448,100 @@ def test_queued_objects_and_receipts_do_not_borrow_request_data():
     asyncio.run(scenario())
 
 
-def test_feedback_projects_only_the_result_object():
+def test_feedback_projects_only_target_id_and_confidence():
     async def scenario():
         app = _make(_FakeStimulator())
         app.result_command_queue.put(Event(EventType.TrialCompleted, {
             'target_id': 3, 'generation': 'private', 'processing_revision': 'private', 'event_id': 2,
         }))
         await app.execute_command()
-        assert app.stimulator.results == [{'target_id': 3}]
+        assert app.stimulator.results == [Prediction(target_id=3, confidence=None)]
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize('value', [3, '3', True, {'target_id': '3'}, {'target_id': True},
-                                  {'target_id': 3.5}, {'target_id': -1}, {}])
-def test_feedback_does_not_coerce_malformed_targets(value):
+@pytest.mark.parametrize('confidence', [0.85, None])
+def test_feedback_forwards_confidence_across_local_and_wire_payloads(confidence):
+    async def scenario():
+        app = _make(_FakeStimulator())
+        outcome = TrialOutcome(
+            generation="gen-1",
+            trial_number=1,
+            classification=Classification(target_id=4, event_id=4, confidence=confidence),
+            processing_revision="rev-p",
+        )
+        wire = json.loads(json.dumps(payload_to_jsonable(outcome)))
+        for payload in (outcome, outcome.classification, Prediction(4, confidence=confidence), wire):
+            app.result_command_queue.put(Event(EventType.TrialCompleted, payload))
+            await app.execute_command()
+        expected = Prediction(target_id=4, confidence=confidence)
+        assert app.stimulator.results == [expected, expected, expected, expected]
+        assert app.event_bus.published == []
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('value', [
+    3, '3', True, {'target_id': '3'}, {'target_id': True},
+    {'target_id': 3.5}, {'target_id': -1}, {'target_id': 2**53}, {},
+    {'target_id': 3, 'confidence': 1.5}, {'target_id': 3, 'confidence': '0.5'},
+    {'target_id': 3, 'confidence': float('nan')},
+])
+def test_feedback_does_not_coerce_malformed_targets(value, caplog):
     async def scenario():
         app = _make(_FakeStimulator())
         app.result_command_queue.put(Event(EventType.TrialCompleted, value))
-        await app.execute_command()
+        with caplog.at_level(logging.WARNING, logger="omnibci.infrastructure.stimulation.application"):
+            await app.execute_command()
         assert app.stimulator.results == []
+        assert app.event_bus.published == []
+        assert "present_result skipped" in caplog.text
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('bad_classification', [
+    None,
+    {"target_id": 1, "confidence": 0.5},
+    type("NotAClassification", (), {"target_id": 1, "confidence": 0.5})(),
+])
+def test_malformed_local_trial_outcome_is_discarded_without_breaking_loop(bad_classification, caplog):
+    async def scenario():
+        app = _make(_FakeStimulator())
+        bad_outcome = TrialOutcome("gen-1", 1, bad_classification)
+        app.result_command_queue.put(Event(EventType.TrialCompleted, bad_outcome))
+        with caplog.at_level(logging.WARNING, logger="omnibci.infrastructure.stimulation.application"):
+            await app.execute_command()
+        assert app.stimulator.results == []
+        assert app.event_bus.published == []
+        assert app.should_stop is False
+        assert app._render_task.done() is False
+        assert "present_result skipped" in caplog.text
+
+        # A valid prediction queued immediately afterwards is delivered normally.
+        valid = Prediction(target_id=7, confidence=0.9)
+        app.result_command_queue.put(Event(EventType.TrialCompleted, valid))
+        await app.execute_command()
+        assert app.stimulator.results == [valid]
+        assert app.event_bus.published == []
+        assert app._render_task.done() is False
+    asyncio.run(scenario())
+
+
+def test_present_result_exception_reports_error_without_closing_window(caplog):
+    class _FailingResultStimulator(_FakeStimulator):
+        def present_result(self, result):
+            raise ValueError("unknown target 99")
+
+    async def scenario():
+        app = _make(_FailingResultStimulator())
+        app.result_command_queue.put(Event(EventType.TrialCompleted, {"target_id": 99, "confidence": 0.4}))
+        with caplog.at_level(logging.WARNING, logger="omnibci.infrastructure.stimulation.application"):
+            await app.execute_command()
+        assert app.should_stop is False
+        assert app._render_task.done() is False
+        assert len(app.event_bus.published) == 1
+        ack = app.event_bus.published[0]
+        assert ack.type == EventType.StimulationAck
+        assert ack.data["command"] == "PresentResult"
+        assert ack.data["status"] == "error"
+        assert "unknown target 99" in ack.data["message"]
+        assert "present_result failed" in caplog.text
     asyncio.run(scenario())

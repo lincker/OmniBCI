@@ -9,7 +9,7 @@ import pytest
 
 from omnibci.infrastructure.plugins.paradigms.command10SSVEP.paradigm import Command10SSVEP
 from omnibci.infrastructure.plugins.paradigms.command10SSVEP.targets import TARGETS
-from omnibci.sdk import Rect, RenderSurface, TextureHandle, TriggerOutput
+from omnibci.sdk import FrameInfo, ParadigmCapabilities, Prediction, Rect, RenderSurface, TextureHandle, TriggerOutput
 
 
 PACKAGE = Path(__file__).resolve().parents[2] / 'omnibci/infrastructure/plugins/paradigms/command10SSVEP'
@@ -33,7 +33,7 @@ _CLOCKS: weakref.WeakKeyDictionary[Command10SSVEP, list[float]] = weakref.WeakKe
 def tick(paradigm, count=1):
     state = _CLOCKS.setdefault(paradigm, [0.0])
     for _ in range(count):
-        paradigm.render_frame(state[0])
+        paradigm.render_frame(FrameInfo(elapsed_seconds=state[0]))
         state[0] += 1 / 60
 
 
@@ -58,7 +58,7 @@ def trigger():
 def paradigm(surface, trigger):
     from omnibci.sdk import PluginContext
     instance = Command10SSVEP(PluginContext(parameters={}, resource_root=PACKAGE))
-    instance.setup(renderer=surface, trigger=trigger)
+    instance.setup(ParadigmCapabilities(renderer=surface, trigger=trigger))
     yield instance
     instance.teardown()
 
@@ -101,7 +101,7 @@ def test_cue_marker_is_requested_at_stimulus_start(paradigm, trigger):
 def test_early_result_is_cached_until_fixed_stimulus_end(paradigm, surface, trigger):
     paradigm.present_trial({'cue_target_id': 0})
     tick(paradigm, 1)
-    paradigm.present_result({'target_id': 8})
+    paradigm.present_result(Prediction(8))
     tick(paradigm, 238)
     surface.reset_mock()
     tick(paradigm, 1)
@@ -130,12 +130,12 @@ def test_no_result_finishes_after_feedback_interval(paradigm, trigger):
 def test_result_can_arrive_during_feedback(paradigm, surface):
     paradigm.present_trial({'cue_target_id': 0})
     tick(paradigm, 241)
-    paradigm.present_result({'target_id': 9})
+    paradigm.present_result(Prediction(9))
     surface.reset_mock()
     tick(paradigm, 1)
     assert surface.draw_texture.call_count == 12
     with pytest.raises(ValueError, match='already'):
-        paradigm.present_result({'target_id': 9})
+        paradigm.present_result(Prediction(9))
 
 
 def test_repeated_cued_trials_reset_marker_and_phase(paradigm, surface, trigger):
@@ -163,22 +163,27 @@ def test_invalid_trial_cannot_send_or_change_state(paradigm, trigger, payload):
     trigger.send.assert_not_called()
 
 
-@pytest.mark.parametrize('payload', [{}, {'target_id': 0}, {'target_id': 11}, {'target_id': True},
-                                   {'target_id': 1.0}, {'target_id': '1'}, {'target_id': 1, 'extra': 2}])
-def test_invalid_result_keeps_trial_active(paradigm, payload):
+@pytest.mark.parametrize('payload,exc_type', [
+    (Prediction(0), ValueError),
+    (Prediction(11), ValueError),
+    ({}, TypeError),
+    ({'target_id': 1}, TypeError),
+    (None, TypeError),
+])
+def test_invalid_result_keeps_trial_active(paradigm, payload, exc_type):
     paradigm.present_trial({'cue_target_id': 0})
-    paradigm.render_frame(0.0)
-    with pytest.raises(ValueError):
+    paradigm.render_frame(FrameInfo(elapsed_seconds=0.0))
+    with pytest.raises(exc_type):
         paradigm.present_result(payload)
     assert paradigm.is_presenting()
 
 
 def test_result_requires_an_active_started_trial(paradigm):
     with pytest.raises(ValueError, match='active'):
-        paradigm.present_result({'target_id': 1})
+        paradigm.present_result(Prediction(1))
     paradigm.present_trial({'cue_target_id': 1})
     with pytest.raises(ValueError, match='active'):
-        paradigm.present_result({'target_id': 1})
+        paradigm.present_result(Prediction(1))
 
 
 def test_busy_trial_cannot_be_overwritten(paradigm, trigger):
@@ -213,13 +218,13 @@ def test_assets_upload_once_without_runtime_font_lookup(paradigm, surface):
 def test_texture_cleanup_is_complete_and_repeatable(surface, trigger):
     from omnibci.sdk import PluginContext
     instance = Command10SSVEP(PluginContext(parameters={}, resource_root=PACKAGE))
-    instance.setup(renderer=surface, trigger=trigger)
+    instance.setup(ParadigmCapabilities(renderer=surface, trigger=trigger))
     instance.teardown()
     assert surface.release_texture.call_count == 11
     assert len({entry.args[0] for entry in surface.release_texture.call_args_list}) == 11
     instance.teardown()
     assert surface.release_texture.call_count == 11
-    assert instance.render_frame(0.0) is None
+    assert instance.render_frame(FrameInfo(elapsed_seconds=0.0)) is None
 
 
 def test_partial_setup_and_failed_release_can_be_cleaned_up(surface, trigger):
@@ -228,7 +233,7 @@ def test_partial_setup_and_failed_release_can_be_cleaned_up(surface, trigger):
     from omnibci.sdk import PluginContext
     instance = Command10SSVEP(PluginContext(parameters={}, resource_root=PACKAGE))
     with pytest.raises(RuntimeError, match='upload failed'):
-        instance.setup(renderer=surface, trigger=trigger)
+        instance.setup(ParadigmCapabilities(renderer=surface, trigger=trigger))
     surface.release_texture.side_effect = [RuntimeError('release failed'), None]
     with pytest.raises(ExceptionGroup, match='cleanup'):
         instance.teardown()
@@ -246,17 +251,17 @@ def test_unconfigured_or_unready_usage_is_rejected(surface, trigger):
     instance = Command10SSVEP(PluginContext(parameters={}, resource_root=PACKAGE))
     with pytest.raises(RuntimeError, match='setup'):
         instance.present_trial({'cue_target_id': 0})
-    instance.setup(renderer=surface, trigger=trigger)
+    instance.setup(ParadigmCapabilities(renderer=surface, trigger=trigger))
     with pytest.raises(RuntimeError, match='initialized'):
-        instance.setup(renderer=surface, trigger=trigger)
+        instance.setup(ParadigmCapabilities(renderer=surface, trigger=trigger))
     instance.teardown()
 
 
 def test_short_gap_preserves_sinusoidal_phase_and_records_misses(paradigm, surface, trigger):
     paradigm.present_trial({'cue_target_id': 0})
-    paradigm.render_frame(0.0)
+    paradigm.render_frame(FrameInfo(elapsed_seconds=0.0))
     surface.draw_rect.reset_mock()
-    paradigm.render_frame(3 / 60)
+    paradigm.render_frame(FrameInfo(elapsed_seconds=3 / 60))
     rectangles = {entry.args[0]: entry.args[1] for entry in surface.draw_rect.call_args_list}
     for _, _, row, column, frequency, phase_pi in EXPECTED:
         color = rectangles[target_rect(row, column)]
@@ -268,23 +273,23 @@ def test_short_gap_preserves_sinusoidal_phase_and_records_misses(paradigm, surfa
 def test_one_second_gap_ends_stimulus_at_four_seconds(paradigm, surface, trigger):
     paradigm.present_trial({'cue_target_id': 0})
     for i in range(60):
-        paradigm.render_frame(i / 60)
+        paradigm.render_frame(FrameInfo(elapsed_seconds=i / 60))
     for i in range(120, 240):
-        paradigm.render_frame(i / 60)
+        paradigm.render_frame(FrameInfo(elapsed_seconds=i / 60))
     assert paradigm.is_presenting()
-    paradigm.render_frame(4.0)
+    paradigm.render_frame(FrameInfo(elapsed_seconds=4.0))
     assert paradigm._state.name == 'RESULT'
     assert paradigm.missed_frames == 60
     assert trigger.mock_calls == [call.clear(), call.send(11), call.clear()]
-    paradigm.render_frame(5.5)
+    paradigm.render_frame(FrameInfo(elapsed_seconds=5.5))
     assert not paradigm.is_presenting()
 
 
 def test_gap_across_cue_boundary_emits_single_delayed_marker(paradigm, surface, trigger):
     paradigm.present_trial({'cue_target_id': 5})
-    paradigm.render_frame(0.0)
+    paradigm.render_frame(FrameInfo(elapsed_seconds=0.0))
     surface.draw_rect.reset_mock()
-    paradigm.render_frame(63 / 60)
+    paradigm.render_frame(FrameInfo(elapsed_seconds=63 / 60))
     rectangles = {entry.args[0]: entry.args[1] for entry in surface.draw_rect.call_args_list}
     assert rectangles[target_rect(1, 3)].r == pytest.approx(.5 + .5 * math.sin(2 * math.pi * 8 * 3 / 60))
     trigger.send.assert_called_once_with(5)
@@ -293,31 +298,31 @@ def test_gap_across_cue_boundary_emits_single_delayed_marker(paradigm, surface, 
 
 def test_gap_across_stimulus_end_clears_trigger_and_enters_result(paradigm, trigger):
     paradigm.present_trial({'cue_target_id': 0})
-    paradigm.render_frame(0.0)
-    paradigm.render_frame(4.25)
+    paradigm.render_frame(FrameInfo(elapsed_seconds=0.0))
+    paradigm.render_frame(FrameInfo(elapsed_seconds=4.25))
     assert paradigm._state.name == 'RESULT'
     assert trigger.mock_calls == [call.clear(), call.send(11), call.clear()]
-    paradigm.render_frame(5.5)
+    paradigm.render_frame(FrameInfo(elapsed_seconds=5.5))
     assert not paradigm.is_presenting()
 
 
 def test_gap_past_entire_stimulus_omits_expired_start_marker(paradigm, trigger):
     paradigm.present_trial({'cue_target_id': 5})
-    paradigm.render_frame(0.0)
-    paradigm.render_frame(5.5)
+    paradigm.render_frame(FrameInfo(elapsed_seconds=0.0))
+    paradigm.render_frame(FrameInfo(elapsed_seconds=5.5))
     trigger.send.assert_not_called()
     with pytest.raises(ValueError, match='active'):
-        paradigm.present_result({'target_id': 1})
-    paradigm.render_frame(6.5)
+        paradigm.present_result(Prediction(1))
+    paradigm.render_frame(FrameInfo(elapsed_seconds=6.5))
     assert not paradigm.is_presenting()
 
 
 def test_duplicate_or_regressed_timestamp_redraws_without_advancing(paradigm, surface, trigger):
     paradigm.present_trial({'cue_target_id': 0})
-    paradigm.render_frame(1.0)
+    paradigm.render_frame(FrameInfo(elapsed_seconds=1.0))
     surface.reset_mock()
-    paradigm.render_frame(1.0)
-    paradigm.render_frame(0.5)
+    paradigm.render_frame(FrameInfo(elapsed_seconds=1.0))
+    paradigm.render_frame(FrameInfo(elapsed_seconds=0.5))
     assert surface.clear.call_count == 2
     target_1_colors = [
         entry.args[1]
@@ -402,7 +407,7 @@ def test_double_buffer_duplicate_and_regressed_slots_never_replay_stale_frame(tr
     renderer = _DoubleBufferedRenderer()
     from omnibci.sdk import PluginContext
     instance = Command10SSVEP(PluginContext(parameters={}, resource_root=PACKAGE))
-    instance.setup(renderer=renderer, trigger=trigger)
+    instance.setup(ParadigmCapabilities(renderer=renderer, trigger=trigger))
     try:
         instance.present_trial({'cue_target_id': 0})
         # Exact Codex 7.1 reproduction plus a regressed timestamp:
@@ -423,12 +428,12 @@ def test_double_buffer_boundaries_preserve_scene_and_single_shot_markers(trigger
     renderer = _DoubleBufferedRenderer()
     from omnibci.sdk import PluginContext
     instance = Command10SSVEP(PluginContext(parameters={}, resource_root=PACKAGE))
-    instance.setup(renderer=renderer, trigger=trigger)
+    instance.setup(ParadigmCapabilities(renderer=renderer, trigger=trigger))
     try:
         instance.present_trial({'cue_target_id': 5})
         # First cue frame, last cue frame + duplicate, first stim frame + duplicate.
         renderer.run_times(instance, [0.0, 59 / 60, 59 / 60 + 0.002, 1.0, 1.002], monkeypatch)
-        instance.present_result({'target_id': 5})
+        instance.present_result(Prediction(5))
         # Last stim frame, first result frame + duplicate.
         renderer.run_times(instance, [1.0 + 239 / 60, 5.0, 5.002], monkeypatch)
     finally:

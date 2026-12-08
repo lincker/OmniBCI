@@ -17,7 +17,10 @@ import string
 import threading
 from enum import Enum, auto
 
-from omnibci.sdk import Paradigm, PluginContext, Rect, RenderSurface, TextureHandle, TriggerOutput
+from omnibci.sdk import (
+    FrameInfo, Paradigm, ParadigmCapabilities, PluginContext, Prediction,
+    Rect, RenderSurface, TextureHandle, TriggerOutput,
+)
 from .feedback_display import FeedbackDisplay
 from .frame_pack import FramePack
 
@@ -111,10 +114,13 @@ class Classic40SSVEP_2(Paradigm):
 
     # ── Paradigm port ──────────────────────────────────────────────────────
 
-    def setup(self, *, renderer: RenderSurface, trigger: TriggerOutput) -> None:
+    def setup(self, capabilities: ParadigmCapabilities) -> None:
         """Borrow host capabilities and retain every uploaded texture."""
+        if not isinstance(capabilities, ParadigmCapabilities):
+            raise TypeError("setup requires a ParadigmCapabilities instance")
+        renderer = capabilities.renderer
         self._renderer = renderer
-        self.trigger = trigger
+        self.trigger = capabilities.trigger
 
         with FramePack(_frame_pack_path(self._resource_root)) as pack:
             self._init_tex = renderer.upload_texture(pack.idle_frame)
@@ -171,16 +177,14 @@ class Classic40SSVEP_2(Paradigm):
 
     # ── RenderLoop interface ───────────────────────────────────────────────
 
-    def render_frame(self, t: float = 0.0) -> None:
-        """Draw current frame using monotonic *t* without extending missed trials."""
+    def render_frame(self, frame: FrameInfo) -> None:
+        """Draw current frame using monotonic *frame.elapsed_seconds* without extending missed trials."""
         r = self._renderer
         if r is None:
             return
-        if isinstance(t, bool) or not isinstance(t, (int, float)):
-            raise TypeError("elapsed_seconds must be a real number")
-        t = float(t)
-        if not math.isfinite(t) or t < 0:
-            raise ValueError("elapsed_seconds must be finite and nonnegative")
+        if not isinstance(frame, FrameInfo):
+            raise TypeError("render_frame requires a FrameInfo instance")
+        t = frame.elapsed_seconds
 
         with self._lock:
             if self._state == _State.IDLE:
@@ -290,12 +294,13 @@ class Classic40SSVEP_2(Paradigm):
                 self._marker_sent = True
                 self._state = _State.STIM
 
-    def present_result(self, result: Mapping[str, object]) -> None:
+    def present_result(self, prediction: Prediction) -> None:
         """Update feedback for the explicitly selected target."""
-        if (not isinstance(result, Mapping) or set(result) != {"target_id"}
-                or type(result["target_id"]) is not int or not 1 <= result["target_id"] <= _N_TARGETS):
+        if not isinstance(prediction, Prediction):
+            raise TypeError("Result requires a Prediction instance")
+        target_id = prediction.target_id
+        if not 1 <= target_id <= _N_TARGETS:
             raise ValueError("Result requires target_id as an integer in 1..40")
-        target_id = result["target_id"]
         text = self._parse_feedback(target_id)
         logging.info(f"feedback target_id={target_id!r}, char={text!r}")
         with self._lock:

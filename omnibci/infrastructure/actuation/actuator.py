@@ -11,8 +11,8 @@ import logging
 from copy import deepcopy
 from typing import Mapping, Optional
 
-from omnibci.domain.classification import MAX_SAFE_TARGET_ID, _normalize_confidence
-from omnibci.domain.ports.effector import Effector
+from omnibci.domain.classification import MAX_SAFE_TARGET_ID
+from omnibci.domain.ports.effector import ActionCommand, Effector
 from omnibci.domain.target_mapping import TargetMapping
 from omnibci.infrastructure.plugin_management.loader import PluginLoader
 
@@ -84,8 +84,8 @@ class Actuator:
             raise
         logger.info("Actuator ready (effector=%s)", type(effector).__name__)
 
-    def device_command(self, parameters: Mapping[str, object]) -> dict | None:
-        """Translate host intent parameters into the Effector payload; None when the target is unbound."""
+    def device_command(self, parameters: Mapping[str, object]) -> ActionCommand | None:
+        """Translate host intent parameters into an ActionCommand; None when the target is unbound."""
         if self._target_mapping is None:
             raise RuntimeError("Actuator.device_command called before setup()")
         target_id = parameters.get("target_id")
@@ -94,11 +94,10 @@ class Actuator:
         action = self._target_mapping.action_for(target_id)
         if action is None:
             return None
-        confidence = parameters.get("confidence")
-        return {"action": action, **({} if confidence is None else {"confidence": confidence})}
+        return ActionCommand(action_id=action, confidence=parameters.get("confidence"))
 
-    def execute(self, command: Mapping[str, object]) -> None:
-        """Carry out one translated Effector payload.
+    def execute(self, command: ActionCommand) -> None:
+        """Carry out one translated ActionCommand.
 
         If this method raises, the application pauses device commands and
         reports COMMAND_FAILED. Commands can resume after SettleActuation
@@ -108,21 +107,11 @@ class Actuator:
             raise RuntimeError("Actuator.execute called before setup()")
         if self._declared_actions is None:
             raise RuntimeError("Effector actions have not been prepared")
-        if not isinstance(command, Mapping):
-            raise ValueError("Effector command must be a mapping")
-        unknown = sorted(set(command) - {"action", "confidence"})
-        if unknown:
-            raise ValueError(f"Unknown effector command fields: {', '.join(map(str, unknown))}")
-        action = command.get("action")
-        if not isinstance(action, str) or action not in self._declared_actions:
-            raise ValueError(f"Undeclared effector action: {action!r}")
-        payload: dict[str, object] = {"action": action}
-        if "confidence" in command:
-            confidence = _normalize_confidence(command["confidence"])
-            if confidence is None:
-                raise ValueError("Effector command confidence must be a finite real number in [0, 1]")
-            payload["confidence"] = confidence
-        if self.effector.execute(payload) is not None:
+        if not isinstance(command, ActionCommand):
+            raise TypeError(f"Effector command must be an ActionCommand, got {type(command).__name__}")
+        if command.action_id not in self._declared_actions:
+            raise ValueError(f"Undeclared effector action: {command.action_id!r}")
+        if self.effector.execute(command) is not None:
             raise TypeError("Effector.execute must return None")
 
     def teardown(self) -> None:

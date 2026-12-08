@@ -163,7 +163,7 @@ def test_minimal_abstract_method_subclasses_for_all_seven_roles(tmp_path):
     from omnibci.infrastructure.plugin_management.loader import PluginLoadError, PluginLoader
     from omnibci.sdk import (
         ChannelDescriptor, Decoder, Effector, EpochDetector, Filter, Paradigm,
-        PluginContext, ProcessingContext, SignalInfo, SignalSource, TriggerEmitter,
+        PluginContext, Prediction, ProcessingContext, SignalInfo, SignalSource, TriggerEmitter,
     )
 
     package = tmp_path / "minimal_roles"
@@ -274,9 +274,9 @@ def test_minimal_abstract_method_subclasses_for_all_seven_roles(tmp_path):
             def decode(self, window, info): return None
 
         class MinParadigm(Paradigm):
-            def setup(self, *, renderer, trigger): pass
+            def setup(self, capabilities): pass
             def present_trial(self, parameters): pass
-            def render_frame(self, elapsed_seconds): pass
+            def render_frame(self, frame): pass
             def is_presenting(self): return False
 
         class MinTrigger(TriggerEmitter):
@@ -336,7 +336,7 @@ def test_minimal_abstract_method_subclasses_for_all_seven_roles(tmp_path):
 
     par = load("paradigm", "par", Paradigm)
     assert par.required_refresh_rate_hz is None
-    assert par.present_result({}) is None and par.teardown() is None
+    assert par.present_result(Prediction(1)) is None and par.teardown() is None
 
     trg = load("trigger", "trg", TriggerEmitter)
     assert trg.setup() is None and trg.teardown() is None
@@ -360,16 +360,18 @@ def test_minimal_abstract_method_subclasses_for_all_seven_roles(tmp_path):
 
 
 def test_paradigm_borrows_required_capabilities_only_during_setup():
+    import dataclasses
     import inspect
     from omnibci import sdk
-    from omnibci.sdk import Paradigm
+    from omnibci.sdk import Paradigm, ParadigmCapabilities
 
-    parameters = inspect.signature(Paradigm.setup).parameters
-    for name in ("renderer", "trigger"):
-        assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
-        assert parameters[name].default is inspect.Parameter.empty
+    parameters = list(inspect.signature(Paradigm.setup).parameters.values())
+    assert [p.name for p in parameters] == ["self", "capabilities"]
+    assert parameters[1].default is inspect.Parameter.empty
+    assert [f.name for f in dataclasses.fields(ParadigmCapabilities)] == ["renderer", "trigger"]
     assert tuple(inspect.signature(Paradigm.teardown).parameters) == ("self",)
-    assert tuple(inspect.signature(Paradigm.render_frame).parameters) == ("self", "elapsed_seconds")
+    assert tuple(inspect.signature(Paradigm.render_frame).parameters) == ("self", "frame")
+    assert tuple(inspect.signature(Paradigm.present_result).parameters) == ("self", "prediction")
     assert len(sdk.__all__) == 29
     assert not hasattr(sdk, "FrameTiming")
 

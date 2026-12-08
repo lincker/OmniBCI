@@ -490,14 +490,14 @@ def test_code_change_between_handoff_verification_and_import_is_rejected(tmp_pat
 
 @pytest.mark.parametrize("existed", [True, False])
 def test_lazy_relative_import_rejects_changed_or_injected_source(tmp_path, existed):
-    from omnibci.domain.ports.effector import Effector
+    from omnibci.domain.ports.effector import ActionCommand, Effector
     from omnibci.infrastructure.plugin_management.runtime import load_configured_plugin
 
     snapshot, root = _prepared_helper_package(tmp_path, helper=existed)
     instance = load_configured_plugin(snapshot, "actuation.effector", "effector", Effector)
     (root / "helper.py").write_text("VALUE = 999\n")
     with pytest.raises(PluginLoadError, match="source.*preparation"):
-        instance.execute({})
+        instance.execute(ActionCommand(action_id="move_up"))
     assert not hasattr(instance, "value")
 
 

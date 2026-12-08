@@ -28,11 +28,21 @@ def window_refresh_rate_hz(window) -> float | None:
         area = max(0, min(x + w, mx + mode.size.width) - max(x, mx)) * max(
             0, min(y + h, my + mode.size.height) - max(y, my)
         )
+        if area <= 0:
+            continue
         if best is None or area > best[0]:
             best = (area, mode.refresh_rate)
     if best is None or best[1] <= 0:
         return None
     return float(best[1])
+
+
+def window_viewport_size(window) -> tuple[int, int]:
+    """Return current drawable framebuffer dimensions ``(width, height)`` in pixels."""
+    if not window:
+        return (0, 0)
+    width, height = glfw.get_framebuffer_size(window)
+    return (max(0, int(width)), max(0, int(height)))
 
 
 class UIWindow:

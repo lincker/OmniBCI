@@ -65,9 +65,11 @@ class TestInvalidCommand:
     @pytest.mark.parametrize("parameters, message", [
         ({}, "target_id"), ({"target_id": True}, "target_id"),
         ({"target_id": -1}, "target_id"), ({"target_id": 1.0}, "target_id"),
+        ({"target_id": 2**53}, "target_id"),
         ({"target_id": 1, "event_id": True}, "event_id"),
         ({"target_id": 1, "event_id": -1}, "event_id"),
         ({"target_id": 1, "event_id": 2.0}, "event_id"),
+        ({"target_id": 1, "event_id": 2**53}, "event_id"),
         ({"target_id": 1, "confidence": True}, "confidence"),
         ({"target_id": 1, "confidence": "0.5"}, "confidence"),
         ({"target_id": 1, "confidence": float("-inf")}, "confidence"),
@@ -119,6 +121,60 @@ class TestInvalidCommand:
         assert caught.value.target_id is None
         assert caught.value.command_id is None
         assert caught.value.origin is None
+
+    @pytest.mark.parametrize("bad_target", [-1, True, 1.5, 2**53, 9007199254740993])
+    def test_invalid_target_yields_null_correlation_and_fault_projection_without_displacing_pending(self, bad_target):
+        from omnibci.application.services.actuation_service import ActuationAppService
+        from omnibci.presentation.schemas.ws import ActuationFaultMessage
+        from omnibci.presentation.websockets.results import event_to_wire
+
+        app = _app()
+        pending = actuation_payload({"target_id": 2}, command_id="pending-valid")
+        app._enqueue_command(Event(EventType.ActuationCommand, pending))
+
+        bad_payload = actuation_payload({"target_id": bad_target}, command_id="bad-target-cmd")
+        app._enqueue_command(Event(EventType.ActuationCommand, bad_payload))
+
+        fault_event = next(ev for ev in app.event_bus.events if ev.type is EventType.ActuationFault)
+        assert fault_event.data["code"] == "INVALID_COMMAND"
+        assert fault_event.data["command_id"] == "bad-target-cmd"
+        assert fault_event.data["origin"] == bad_payload["origin"]
+        assert fault_event.data["target_id"] is None
+
+        # Even if an external node sent a raw out-of-range/negative target_id,
+        # service fault projection and WebSocket serialization both null it out.
+        forged_fault = {**fault_event.data, "target_id": bad_target}
+        projected = ActuationAppService._fault_record(forged_fault, quarantined=False, session="sess-1")
+        assert projected["target_id"] is None
+        wire = event_to_wire(Event(EventType.ActuationFault, forged_fault))
+        assert wire is not None and wire["target_id"] is None
+        assert ActuationFaultMessage.model_validate(wire).target_id is None
+
+        # The valid pending intent was NOT displaced and executes cleanly.
+        _run(app.execute_command())
+        assert app.actuator.executed == [{"target_id": 2}]
+
+    @pytest.mark.parametrize("safe_target", [0, 9007199254740991])
+    def test_safe_target_boundaries_are_retained_when_another_field_fails(self, safe_target):
+        from omnibci.application.services.actuation_service import ActuationAppService
+        from omnibci.presentation.schemas.ws import ActuationFaultMessage
+        from omnibci.presentation.websockets.results import event_to_wire
+
+        payload = actuation_payload({"target_id": safe_target, "confidence": 1.5}, command_id="bad-conf")
+        with pytest.raises(InvalidActuationCommand) as caught:
+            validate_actuation_command(payload)
+        assert caught.value.target_id == safe_target
+        assert caught.value.command_id == "bad-conf"
+
+        fault = {
+            "code": "INVALID_COMMAND", "source": "actuation_subsystem",
+            "command_id": "bad-conf", "target_id": safe_target, "message": "bad confidence",
+        }
+        projected = ActuationAppService._fault_record(fault, quarantined=False, session="sess-1")
+        assert projected["target_id"] == safe_target
+        wire = event_to_wire(Event(EventType.ActuationFault, projected))
+        assert wire is not None and wire["target_id"] == safe_target
+        assert ActuationFaultMessage.model_validate(wire).target_id == safe_target
 
 
 def test_translator_preserves_trial_origin_without_giving_it_to_the_device():

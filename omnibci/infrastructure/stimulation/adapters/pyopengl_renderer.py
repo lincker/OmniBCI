@@ -39,7 +39,9 @@ from OpenGL.GL.shaders import compileShader, compileProgram
 from omnibci.domain.ports.renderer import (
     Color, Rect, TextureHandle,
 )
-from omnibci.infrastructure.stimulation.ui.window import UIWindow, window_refresh_rate_hz
+from omnibci.infrastructure.stimulation.ui.window import (
+    UIWindow, window_refresh_rate_hz, window_viewport_size,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -155,6 +157,11 @@ class PyOpenGLRenderer:
     def should_close(self) -> bool:
         self._ensure_open()
         return self._win.should_close()
+
+    @property
+    def viewport_size(self) -> tuple[int, int]:
+        self._ensure_open()
+        return window_viewport_size(self._win.get_window())
 
     def refresh_rate_hz(self) -> float | None:
         self._ensure_open()
