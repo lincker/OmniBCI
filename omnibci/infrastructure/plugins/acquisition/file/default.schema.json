@@ -20,7 +20,7 @@
       "minimum": 1
     },
     "sample_rate": {
-      "type": "integer",
+      "type": "number",
       "title": "Expected sample rate (Hz)",
       "x-scope": "portable",
       "x-apply": "module",

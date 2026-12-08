@@ -224,7 +224,7 @@ def test_v2_effector_can_be_loaded_from_exact_selection(tmp_path):
     (location / "driver.py").write_text(
         "from omnibci.domain.ports.effector import Effector\n"
         "class Driver(Effector):\n"
-        "    def __init__(self, *, parameters, resource_root): pass\n"
+        "    def __init__(self, context): pass\n"
         "    def setup(self): pass\n"
         "    def teardown(self): pass\n"
         "    def execute(self, command): self.command = command\n"

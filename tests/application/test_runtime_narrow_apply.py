@@ -611,9 +611,9 @@ schema_version=1
     (plugin / "effector.py").write_text(
         "from omnibci.sdk import Effector\n"
         "class AlternateLogger(Effector):\n"
-        "    def __init__(self, *, parameters, resource_root):\n"
-        "        self.parameters = parameters\n"
-        "        self.resource_root = resource_root\n"
+        "    def __init__(self, context):\n"
+        "        self.parameters = context.parameters\n"
+        "        self.resource_root = context.resource_root\n"
         "    def setup(self): pass\n"
         "    def teardown(self): pass\n"
         "    def execute(self, command): pass\n"

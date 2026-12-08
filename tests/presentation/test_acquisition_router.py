@@ -329,6 +329,27 @@ class TestAcquisitionMetadata:
         assert result["descriptor"]["channels"][0]["channel_id"] == "channel-0"
         assert "original_reference" not in result["descriptor"]
 
+    def test_source_comparison_keeps_fractional_rate_and_strict_integer_counts(self):
+        from pydantic import ValidationError
+        from omnibci.presentation.schemas.acquisition import SourceExpectationsModel
+
+        valid = SourceExpectationsModel.model_validate({
+            "status": "unconfirmed",
+            "sample_rate": {"expected": None, "actual": 1925.926},
+            "channel_count": {"expected": None, "actual": 10},
+        })
+        assert valid.sample_rate.expected is None and valid.sample_rate.actual == 1925.926
+        assert valid.channel_count.expected is None and valid.channel_count.actual == 10
+
+        for bad_count in ({"expected": 1.5, "actual": 2}, {"expected": 1, "actual": 2.25},
+                          {"expected": True, "actual": 2}, {"expected": 1, "actual": False}):
+            with pytest.raises(ValidationError):
+                SourceExpectationsModel.model_validate({
+                    "status": "mismatched",
+                    "sample_rate": {"expected": 250.0, "actual": 250.0},
+                    "channel_count": bad_count,
+                })
+
     def test_read_and_explicit_refresh_use_service_metadata(self, api_client, acquisition_service):
         metadata = {"source_id": "test", "connection_id": "current", "descriptor": None,
                     "metadata": "Amplifier\nProtocol version: 1.2\nRecording enabled\n", "comparison": None}

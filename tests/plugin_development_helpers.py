@@ -30,14 +30,14 @@ def source_project(root, *, publisher="test"):
     Filter, Decoder, Prediction, EpochDetector, Paradigm, TriggerEmitter, Effector)
 
 class Base:
-    def __init__(self, *, parameters, resource_root):
-        self.resource_root = resource_root
-        self.value = (resource_root / "value.txt").read_text()
+    def __init__(self, context):
+        self.resource_root = context.resource_root
+        self.value = (context.resource_root / "value.txt").read_text()
 
 class Input(Base):
-    def __init__(self, *, parameters, resource_root, input_signal):
-        super().__init__(parameters=parameters, resource_root=resource_root)
-        self.input_signal = input_signal
+    def __init__(self, context):
+        super().__init__(context)
+        self.input_signal = context.input_signal
 
 class Source(Base, SignalSource):
     trigger_mode = "events"

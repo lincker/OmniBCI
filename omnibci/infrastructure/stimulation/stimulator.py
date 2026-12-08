@@ -53,6 +53,9 @@ def _create_renderer(name: str):
 class _NoTrigger(TriggerEmitter):
     """Honor an explicit configuration without trigger output."""
 
+    def __init__(self) -> None:
+        pass
+
     def setup(self) -> None:
         pass
 

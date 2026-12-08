@@ -394,7 +394,7 @@ def test_user_plugins_dir_preserves_windows_legacy_install_and_handles_conflicts
     code = (
         "from omnibci.sdk import Effector\n"
         "class Driver(Effector):\n"
-        "    def __init__(self, *, parameters, resource_root): self.gain = parameters['gain']\n"
+        "    def __init__(self, context): self.gain = context.parameters['gain']\n"
         "    def setup(self): pass\n"
         "    def execute(self, command): pass\n"
         "    def quiesce(self): pass\n"

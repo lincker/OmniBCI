@@ -21,19 +21,14 @@ Contract notes:
   - Pure transform: no per-epoch state, safe to share across epochs.
 """
 
-from pathlib import Path
-from collections.abc import Mapping
 from numpy import typing as npt
 
-from omnibci.sdk import Filter, SignalInfo
+from omnibci.sdk import Filter, ProcessingContext
 
 
 class BaselineCorrection(Filter):
 
-    def __init__(
-        self, *, parameters: Mapping[str, object], resource_root: Path,
-        input_signal: SignalInfo,
-    ) -> None:
+    def __init__(self, context: ProcessingContext) -> None:
         pass
 
     def apply(self, data: npt.NDArray, *, pre_trigger_data: npt.NDArray | None) -> npt.NDArray:

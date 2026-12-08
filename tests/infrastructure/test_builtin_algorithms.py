@@ -16,11 +16,19 @@ from omnibci.infrastructure.plugins.algorithms.decoders.classic40_fbcca import c
 from omnibci.infrastructure.plugins.algorithms.decoders.classic40_fbcca.classic_40_fbcca import Classic40FBCCA
 from omnibci.infrastructure.plugins.algorithms.epoch.detector import DefaultEpochDetector
 from omnibci.infrastructure.plugins.algorithms.filters.baseline_correction import BaselineCorrection
-from omnibci.sdk import EpochBoundary
+from omnibci.sdk import EpochBoundary, ProcessingContext
 from omnibci.shared.events import EventType
 from tests.processing_helpers import make_processor, prepared_signal
 
 DECODERS = (classic_40_cca.Classic40CCA, classic_40_fbcca.Classic40FBCCA)
+
+
+def _ctx(parameters=None, input_signal=None):
+    return ProcessingContext(
+        parameters={} if parameters is None else parameters,
+        resource_root=Path(__file__).parent,
+        input_signal=prepared_signal(250) if input_signal is None else input_signal,
+    )
 
 
 @pytest.mark.parametrize("decoder_class,usable_samples", [
@@ -31,7 +39,7 @@ DECODERS = (classic_40_cca.Classic40CCA, classic_40_fbcca.Classic40FBCCA)
     (Classic40FBCCA, 27),
 ])
 def test_forced_window_declines_below_numerical_minimum(decoder_class, usable_samples):
-    decoder = decoder_class(parameters={}, input_signal=prepared_signal(500), resource_root=Path(__file__).parent)
+    decoder = decoder_class(_ctx({}, prepared_signal(500)))
     decoder.setup()
     times = np.arange(decoder.OFFSET_LENGTH + usable_samples) / decoder.SAMPLE_RATE
     window = np.sin(2 * np.pi * 8 * times)[None, :]
@@ -45,7 +53,7 @@ def test_forced_window_declines_below_numerical_minimum(decoder_class, usable_sa
     (Classic40FBCCA, 28),
 ])
 def test_forced_window_at_numerical_minimum_still_decodes(decoder_class, usable_samples):
-    decoder = decoder_class(parameters={}, input_signal=prepared_signal(500), resource_root=Path(__file__).parent)
+    decoder = decoder_class(_ctx({}, prepared_signal(500)))
     decoder.setup()
     times = np.arange(decoder.OFFSET_LENGTH + usable_samples) / decoder.SAMPLE_RATE
     window = np.sin(2 * np.pi * 8 * times)[None, :]
@@ -59,10 +67,10 @@ def test_forced_window_at_numerical_minimum_still_decodes(decoder_class, usable_
 @pytest.mark.parametrize("first_chunk_size", [1, 64])
 @pytest.mark.parametrize("second_event", [7, 9])
 async def test_early_marker_keeps_processor_running_for_next_valid_epoch(decoder_class, first_chunk_size, second_event):
-    decoder = decoder_class(parameters={"window_duration": 1.0}, input_signal=prepared_signal(500), resource_root=Path(__file__).parent)
+    decoder = decoder_class(_ctx({"window_duration": 1.0}, prepared_signal(500)))
     events = []
     processor = make_processor(
-        detector=DefaultEpochDetector(resource_root=Path(__file__).parent, parameters={}, input_signal=prepared_signal(250)),
+        detector=DefaultEpochDetector(_ctx({}, prepared_signal(250))),
         decoder=decoder,
         command_queue=Queue(),
         data_manager=DataManager(buffer=Queue()),
@@ -88,7 +96,7 @@ async def test_early_marker_keeps_processor_running_for_next_valid_epoch(decoder
 
 @pytest.mark.parametrize("filter_length", [3, 11])
 def test_fbcca_short_window_limit_follows_filter_coefficients(monkeypatch, filter_length):
-    decoder = Classic40FBCCA(parameters={}, input_signal=prepared_signal(500), resource_root=Path(__file__).parent)
+    decoder = Classic40FBCCA(_ctx({}, prepared_signal(500)))
     coefficients = np.zeros(filter_length)
     coefficients[0] = 1
     monkeypatch.setattr(decoder, "get_filter_bank", lambda: [(coefficients, np.ones(1))])
@@ -103,21 +111,21 @@ def test_fbcca_short_window_limit_follows_filter_coefficients(monkeypatch, filte
 @pytest.mark.parametrize("decoder_class", DECODERS)
 def test_window_requires_at_least_two_host_samples(decoder_class):
     with pytest.raises(ValueError, match="at least two samples"):
-        decoder_class(parameters={"window_duration": 0.001}, input_signal=prepared_signal(1), resource_root=Path(__file__).parent)
+        decoder_class(_ctx({"window_duration": 0.001}, prepared_signal(1)))
 
 
 @pytest.mark.parametrize("decoder_class", DECODERS)
 @pytest.mark.parametrize("input_signal", [None, {}])
 def test_explicit_decoder_requires_prepared_input(decoder_class, input_signal):
-    with pytest.raises(ValueError, match=r"requires input_signal"):
-        decoder_class(parameters={}, input_signal=input_signal, resource_root=Path(__file__).parent)
+    with pytest.raises((TypeError, ValueError), match=r"input_signal"):
+        decoder_class(ProcessingContext(parameters={}, input_signal=input_signal, resource_root=Path(__file__).parent))
 
 
 @pytest.mark.parametrize("decoder_class", DECODERS)
 def test_decoder_defaults_use_host_sample_rate(decoder_class):
-    decoder = decoder_class(parameters={}, input_signal=prepared_signal(250), resource_root=Path(__file__).parent)
+    decoder = decoder_class(_ctx({}, prepared_signal(250)))
     decoder.setup()
-    higher_rate_decoder = decoder_class(parameters={}, input_signal=prepared_signal(500), resource_root=Path(__file__).parent)
+    higher_rate_decoder = decoder_class(_ctx({}, prepared_signal(500)))
     higher_rate_decoder.setup()
 
     assert (decoder.SAMPLE_RATE, decoder.SAMPLE_COUNT, decoder.OFFSET_LENGTH) == (250, 750, 35)
@@ -128,10 +136,10 @@ def test_decoder_defaults_use_host_sample_rate(decoder_class):
 @pytest.mark.parametrize("decoder_class", DECODERS)
 def test_decoder_instances_keep_independent_windows(decoder_class):
     parameters = {"window_duration": 0.5, "offset_time": 0.1}
-    first = decoder_class(parameters=parameters, input_signal=prepared_signal(200), resource_root=Path(__file__).parent)
+    first = decoder_class(_ctx(parameters, prepared_signal(200)))
     first.setup()
     parameters["window_duration"] = 1.0
-    second = decoder_class(parameters=parameters, input_signal=prepared_signal(200), resource_root=Path(__file__).parent)
+    second = decoder_class(_ctx(parameters, prepared_signal(200)))
     second.setup()
     window = np.zeros((2, 121))
 
@@ -143,7 +151,7 @@ def test_decoder_instances_keep_independent_windows(decoder_class):
 
 @pytest.mark.parametrize("decoder_class", DECODERS)
 def test_decoder_uses_explicit_window_slice(monkeypatch, decoder_class):
-    decoder = decoder_class(parameters={"window_duration": 0.5, "offset_time": 0.1}, input_signal=prepared_signal(200), resource_root=Path(__file__).parent)
+    decoder = decoder_class(_ctx({"window_duration": 0.5, "offset_time": 0.1}, prepared_signal(200)))
     decoder.setup()
     window = np.arange(300).reshape(2, 150)
     if isinstance(decoder, classic_40_cca.Classic40CCA):
@@ -161,12 +169,12 @@ def test_decoder_uses_explicit_window_slice(monkeypatch, decoder_class):
 
 @pytest.mark.parametrize("decoder_class", DECODERS)
 def test_implicit_decoder_configuration_is_rejected(decoder_class):
-    with pytest.raises(TypeError, match="parameters"):
+    with pytest.raises(TypeError, match="context"):
         decoder_class()
 
 
 def test_detector_accepts_explicit_empty_configuration():
-    detector = DefaultEpochDetector(parameters={}, input_signal=prepared_signal(250), resource_root=Path(__file__).parent)
+    detector = DefaultEpochDetector(_ctx({}, prepared_signal(250)))
     chunk = SignalChunk(
         timestamp=0, sequence_id=0,
         raw_data=np.array([[1.0, 2.0, 3.0], [0.0, 9.0, 0.0]]),
@@ -176,8 +184,8 @@ def test_detector_accepts_explicit_empty_configuration():
 
 
 def test_parallel_filter_instances_do_not_share_inputs_or_runtime_state():
-    first = BaselineCorrection(parameters={}, input_signal=prepared_signal(250), resource_root=Path(__file__).parent)
-    second = BaselineCorrection(parameters={}, input_signal=prepared_signal(500), resource_root=Path(__file__).parent)
+    first = BaselineCorrection(_ctx({}, prepared_signal(250)))
+    second = BaselineCorrection(_ctx({}, prepared_signal(500)))
     data = np.array([[10.0, 20.0], [30.0, 40.0]])
     before = data.copy()
     contexts = (

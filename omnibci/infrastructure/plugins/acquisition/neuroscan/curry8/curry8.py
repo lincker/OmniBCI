@@ -19,7 +19,7 @@ from enum import IntEnum
 
 import numpy as np
 
-from omnibci.sdk import ChannelDescriptor, SignalInfo, SignalSource, SourceObservation
+from omnibci.sdk import ChannelDescriptor, PluginContext, SignalInfo, SignalSource, SourceObservation
 
 logger = logging.getLogger(__name__)
 
@@ -170,10 +170,9 @@ class Curry8DataReader(SignalSource):
     CHANNEL_INFO_SIZE = 144
     SUPPORTED_PROTOCOL_VERSIONS = frozenset((802, 803))
 
-    def __init__(
-        self, *, parameters: Mapping[str, object], resource_root: Path,
-    ) -> None:
-        super().__init__()
+    def __init__(self, context: PluginContext) -> None:
+        super().__init__(context)
+        parameters = context.parameters
         self._is_connected = False
         self._is_streaming = False
         self.data_provider_ip = parameters.get("DATA_PROVIDER_IP", "127.0.0.1")

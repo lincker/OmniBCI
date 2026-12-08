@@ -130,6 +130,9 @@ class TestProcessorWiring:
         reporter = MagicMock(spec=StartupReporter)
 
         class InvalidTargetDecoder(Decoder):
+            def __init__(self):
+                pass
+
             def setup(self):
                 pass
 
@@ -188,8 +191,9 @@ class TestProcessorWiring:
                 commands.put((SignalProcessorCommand.should_stop, None))
             return item
         data_manager.get_data = stop_after_sample
+        from omnibci.sdk import ProcessingContext
         monkeypatch.setattr(signal_configuration, "load_signal_pipeline", lambda snapshot, plan: (
-            InvalidTargetDecoder(), DefaultEpochDetector(parameters={}, input_signal=prepared_signal(250), resource_root=Path(__file__).parent), [],
+            InvalidTargetDecoder(), DefaultEpochDetector(ProcessingContext(parameters={}, input_signal=prepared_signal(250), resource_root=Path(__file__).parent)), [],
         ))
 
         with pytest.raises(TypeError) as raised:

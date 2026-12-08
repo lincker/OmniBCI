@@ -9,12 +9,11 @@ from collections.abc import Mapping
 from enum import Enum, auto
 import logging
 import math
-from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-from omnibci.sdk import Color, Paradigm, Rect, RenderSurface, TextureHandle, TriggerOutput
+from omnibci.sdk import Color, Paradigm, PluginContext, Rect, RenderSurface, TextureHandle, TriggerOutput
 from .targets import CUE_FRAMES, FREE_CHOICE_EVENT_ID, REFRESH_RATE_HZ, RESULT_FRAMES, STIM_FRAMES, TARGETS
 
 
@@ -53,10 +52,11 @@ def _payload_id(payload: Mapping[str, object], key: str, minimum: int) -> int:
 class Command10SSVEP(Paradigm):
     required_refresh_rate_hz = float(REFRESH_RATE_HZ)
 
-    def __init__(self, *, parameters: Mapping[str, object], resource_root: Path) -> None:
+    def __init__(self, context: PluginContext) -> None:
+        parameters = context.parameters
         if not isinstance(parameters, Mapping) or parameters:
             raise ValueError("Command10 uses a fixed protocol and accepts empty parameters only")
-        self._resource_root = resource_root
+        self._resource_root = context.resource_root
         self._renderer: RenderSurface | None = None
         self._trigger: TriggerOutput | None = None
         self._textures: dict[int, TextureHandle] = {}

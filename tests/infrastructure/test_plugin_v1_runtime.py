@@ -62,14 +62,18 @@ def catalog():
     })
 
 
-def test_sdk_has_only_the_eighteen_v1_exports():
+def test_sdk_has_only_the_twenty_nine_v1_exports():
+    assert sdk.API_VERSION == "1"
     assert set(sdk.__all__) == {
+        "API_VERSION",
         "SignalSource", "Filter", "Decoder", "EpochDetector", "Paradigm", "TriggerEmitter",
-        "Effector", "SignalInfo", "ChannelDescriptor", "SourceObservation", "SourceCheckpoint",
-        "Prediction", "EpochBoundary", "RenderSurface", "Color", "Rect", "TextureHandle",
-        "TriggerOutput",
+        "Effector", "PluginContext", "ProcessingContext",
+        "FilterInfo", "DecodeInfo", "FrameInfo", "ParadigmCapabilities",
+        "SignalInfo", "ChannelDescriptor", "SourceChunk", "SourceObservation", "SourceCheckpoint",
+        "Prediction", "Abstention", "DecodeResult", "EpochBoundary", "ActionCommand",
+        "RenderSurface", "Color", "Rect", "TextureHandle", "TriggerOutput",
     }
-    for name in ("PluginContext", "PluginParameters", "SignalChunk", "Renderer", "FilterContext"):
+    for name in ("PluginParameters", "SignalChunk", "Renderer", "FilterContext"):
         assert not hasattr(sdk, name)
 
 
@@ -84,11 +88,10 @@ def test_builtin_exact_selection_loads_its_domain_port_and_constructor_signature
         monkeypatch.setattr(sys, "platform", "win32")
     implementation = PluginLoader.load_entrypoint(descriptor, port)
     assert issubclass(implementation, port)
-    params = inspect.signature(implementation).parameters
-    expected = {"parameters", "resource_root"} | ({"input_signal"} if kind in PROCESSING else set())
-    assert set(params) == expected
-    assert all(item.kind is inspect.Parameter.KEYWORD_ONLY and item.default is inspect.Parameter.empty
-               for item in params.values())
+    params = list(inspect.signature(implementation).parameters.values())
+    assert len(params) == 1
+    assert params[0].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    assert params[0].default is inspect.Parameter.empty
 
     parameters = validate_parameters(descriptor.configuration_schema, {})
     if alias == "file_reader":
@@ -130,11 +133,13 @@ def test_loader_provides_the_selected_resource_path_and_copies_only_parameters(m
     monkeypatch.setattr(PluginLoader, "load_entrypoint", Mock(return_value=constructor))
     parameters = {"items": [1, 2]}
     PluginLoader.instantiate(descriptor, sdk.Effector, parameters=parameters)
-    supplied = constructor.call_args.kwargs
-    assert set(supplied) == {"parameters", "resource_root"}
-    assert isinstance(supplied["resource_root"], Path)
-    assert supplied["resource_root"] == descriptor.location
-    supplied["parameters"]["items"].append(3)
+    assert constructor.call_args.kwargs == {}
+    assert len(constructor.call_args.args) == 1
+    context = constructor.call_args.args[0]
+    assert isinstance(context, sdk.PluginContext) and not isinstance(context, sdk.ProcessingContext)
+    assert isinstance(context.resource_root, Path)
+    assert context.resource_root == descriptor.location
+    context.parameters["items"].append(3)
     assert parameters == {"items": [1, 2]}
 
 
@@ -181,7 +186,7 @@ def test_constructor_size_limit_includes_schema_defaults(monkeypatch):
     load.assert_not_called()
 
 
-def _custom_descriptor(tmp_path, body="self.parameters = parameters; self.resource_root = resource_root", *, schema=None):
+def _custom_descriptor(tmp_path, body="self.parameters = context.parameters; self.resource_root = context.resource_root", *, schema=None):
     config_block = ""
     if schema is not None:
         (tmp_path / "config.schema.json").write_text(json.dumps(schema), encoding="utf-8")
@@ -204,7 +209,7 @@ def _custom_descriptor(tmp_path, body="self.parameters = parameters; self.resour
     (tmp_path / "output.py").write_text(dedent(f'''
         from omnibci.sdk import Effector
         class Output(Effector):
-            def __init__(self, *, parameters, resource_root):
+            def __init__(self, context):
                 {body}
             def setup(self): pass
             def teardown(self): pass
@@ -370,7 +375,7 @@ def test_processing_plugin_receives_its_prepared_signal(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_curry_unknown_types_require_processing_declaration_before_builtin_cca():
-    reader = Curry8DataReader(parameters={}, resource_root=Path(__file__).parent)
+    reader = Curry8DataReader(sdk.PluginContext(parameters={}, resource_root=Path(__file__).parent))
     reader._is_connected = True
     reader._metadata = Curry8Metadata(803, 3, 500, 4, False, False, ("C3", "C4", "Trigger"))
     reader._load_metadata = AsyncMock(side_effect=lambda: setattr(reader, "_metadata", Curry8Metadata(803, 3, 500, 4, False, False, ("C3", "C4", "Trigger"))))
@@ -450,9 +455,9 @@ def test_instantiate_resolves_default_and_nested_paths_without_mutating_binding(
         Path({str(sentinel)!r}).write_text("imported")
 
         class PathEffector(Effector):
-            def __init__(self, *, parameters, resource_root):
-                self.parameters = parameters
-                self.resource_root = resource_root
+            def __init__(self, context):
+                self.parameters = context.parameters
+                self.resource_root = context.resource_root
             def setup(self): pass
             def execute(self, command): pass
             def quiesce(self): pass
@@ -540,7 +545,7 @@ def test_plugin_logging_maps_synthetic_prefix_to_readable_package_version_and_ho
         class LoggingSource(SignalSource):
             trigger_mode = "events"
             resume_mode = "restart-only"
-            def __init__(self, *, parameters, resource_root):
+            def __init__(self, context):
                 logger.info("main-init")
                 emit_from_helper_and_thread()
             async def connect(self): pass

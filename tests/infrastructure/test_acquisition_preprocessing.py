@@ -111,7 +111,8 @@ def test_unchanged_input_is_reused():
 def test_sources_declare_level_triggers_separately_from_discrete_file_events(
     source_type, parameters, expected,
 ):
-    assert source_type(parameters=parameters, resource_root=Path(__file__).parent).trigger_mode == ("level" if expected else "events")
+    from omnibci.sdk import PluginContext
+    assert source_type(PluginContext(parameters=parameters, resource_root=Path(__file__).parent)).trigger_mode == ("level" if expected else "events")
 
 
 def test_trigger_logs_explain_suppression_across_packet_boundaries(caplog):
@@ -302,7 +303,8 @@ async def test_discrete_file_events_and_cached_views_survive_replay_unchanged():
 
     original = _samples([7, 7, 8, 8, 0, 7])
     snapshot = original.copy()
-    source = FileReader(parameters={"data_file_path": "events.cnt", "file_reader_chunk_size": 2}, resource_root=Path(__file__).parent)
+    from omnibci.sdk import PluginContext
+    source = FileReader(PluginContext(parameters={"data_file_path": "events.cnt", "file_reader_chunk_size": 2}, resource_root=Path(__file__).parent))
 
     async def read_chunk(*, start, end):
         return original[:, start:end] if start < original.shape[1] else None

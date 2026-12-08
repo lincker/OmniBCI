@@ -124,7 +124,7 @@ def test_unavailable_active_output_is_rejected_before_launch(profiles, monkeypat
         return replace(definition, available=False) if active_kind == kind else definition
 
     monkeypatch.setattr(profiles.catalog, "get", unavailable)
-    with pytest.raises(RuntimeError, match="unavailable on this platform"):
+    with pytest.raises(RuntimeError, match="unavailable on (this platform|platform )"):
         accepted_runtime_settings(profiles=profiles, active_kinds={kind})
     assert profiles.selected_configuration() == accepted
 

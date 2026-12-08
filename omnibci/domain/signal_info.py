@@ -3,6 +3,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 import hashlib
 import json
+from math import isfinite
+from numbers import Real
+
+
+MAX_SAFE_INT = 2**53 - 1
 
 
 def fingerprint(value: dict) -> str:
@@ -13,6 +18,24 @@ def fingerprint(value: dict) -> str:
 def integer(value: object, name: str, minimum: int = 0) -> None:
     if type(value) is not int or value < minimum:
         raise ValueError(f"{name} must be an integer >= {minimum}")
+
+
+def safe_integer(value: object, name: str, minimum: int = 0) -> None:
+    integer(value, name, minimum)
+    if value > MAX_SAFE_INT:
+        raise ValueError(f"{name} must be <= {MAX_SAFE_INT}")
+
+
+def positive_finite_float(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a positive finite number")
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a positive finite number") from exc
+    if not isfinite(numeric) or numeric <= 0:
+        raise ValueError(f"{name} must be a positive finite number")
+    return numeric
 
 
 def name(value: object, field: str) -> None:
@@ -35,7 +58,7 @@ def sequence(value: object, field: str) -> tuple:
     return tuple(value)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ChannelDescriptor:
     index: int
     name: str
@@ -52,6 +75,8 @@ class ChannelDescriptor:
         name(self.channel_id, "channel_id")
         if self.unit is not None:
             name(self.unit, "unit")
+            if self.unit in ("\u00b5V", "\u03bcV"):
+                object.__setattr__(self, "unit", "uV")
         if self.name_provenance not in (None, "generated"):
             raise ValueError("name_provenance must be generated or absent")
 
@@ -72,13 +97,13 @@ class ChannelDescriptor:
         return cls(**data)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SignalInfo:
-    sample_rate: int
+    sample_rate: float
     channels: tuple[ChannelDescriptor, ...]
 
     def __post_init__(self) -> None:
-        integer(self.sample_rate, "sample_rate", 1)
+        object.__setattr__(self, "sample_rate", positive_finite_float(self.sample_rate, "sample_rate"))
         channels = sequence(self.channels, "channels")
         if not channels or any(not isinstance(c, ChannelDescriptor) for c in channels):
             raise ValueError("channels must contain at least one ChannelDescriptor")

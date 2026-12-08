@@ -3,7 +3,6 @@
 # @File     : data_source.py
 # @Author   : lincker
 # @Date     : 2025-04-17 07:05
-from collections.abc import Mapping
 import asyncio
 from copy import deepcopy
 import os
@@ -11,7 +10,7 @@ from pathlib import Path, PurePosixPath
 
 from platformdirs import user_config_path
 
-from omnibci.sdk import SignalSource, SourceCheckpoint, SourceObservation
+from omnibci.sdk import PluginContext, SignalSource, SourceCheckpoint, SourceObservation
 
 
 def _recording_base_dir() -> Path:
@@ -29,10 +28,9 @@ class FileReader(SignalSource):
     trigger_mode = 'events'
     resume_mode = 'checkpoint'
 
-    def __init__(
-        self, *, parameters: Mapping[str, object], resource_root: Path,
-    ) -> None:
-        super().__init__()
+    def __init__(self, context: PluginContext) -> None:
+        super().__init__(context)
+        parameters = context.parameters
         self.reader_adapter = None
         self._is_streaming = False
         self.file_pointer = 0

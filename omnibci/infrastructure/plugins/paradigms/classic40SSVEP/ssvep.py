@@ -17,7 +17,7 @@ import string
 import threading
 from enum import Enum, auto
 
-from omnibci.sdk import Paradigm, Rect, RenderSurface, TextureHandle, TriggerOutput
+from omnibci.sdk import Paradigm, PluginContext, Rect, RenderSurface, TextureHandle, TriggerOutput
 from .feedback_display import FeedbackDisplay
 from .frame_pack import FramePack
 
@@ -78,10 +78,8 @@ class _State(Enum):
 class Classic40SSVEP_2(Paradigm):
     required_refresh_rate_hz = float(_REFRESH_RATE_HZ)
 
-    def __init__(
-        self, *, parameters: Mapping[str, object], resource_root: Path,
-    ) -> None:
-        self._resource_root = resource_root
+    def __init__(self, context: PluginContext) -> None:
+        self._resource_root = context.resource_root
         self.trigger: TriggerOutput | None = None
         self._renderer: RenderSurface | None = None
 

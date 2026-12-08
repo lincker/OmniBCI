@@ -2,8 +2,6 @@
 # -*- coding: utf-8 -*-
 # @Author   : lincker <haolin.d.wu@gmail.com>
 # @Date     : 2025-05-27 15:53
-from pathlib import Path
-from collections.abc import Mapping
 import asyncio
 import logging
 from math import isfinite
@@ -13,7 +11,7 @@ from enum import IntEnum
 
 import numpy as np
 
-from omnibci.sdk import ChannelDescriptor, SignalInfo, SignalSource, SourceObservation, TriggerEmitter
+from omnibci.sdk import ChannelDescriptor, PluginContext, SignalInfo, SignalSource, SourceObservation, TriggerEmitter
 
 logger = logging.getLogger(__name__)
 
@@ -109,10 +107,9 @@ scan45_message_manager = Scan45Message()
 class Scan45DataReader(SignalSource):
     trigger_mode = 'level'
     resume_mode = 'live-current'
-    def __init__(
-        self, *, parameters: Mapping[str, object], resource_root: Path,
-    ) -> None:
-        super().__init__()
+    def __init__(self, context: PluginContext) -> None:
+        super().__init__(context)
+        parameters = context.parameters
         self._is_connected = False
         self._is_streaming = False
         self.data_provider_ip = parameters.get("DATA_PROVIDER_IP", "127.0.0.1")
@@ -259,10 +256,8 @@ class Scan45DataReader(SignalSource):
 
 class Scan45Trigger(TriggerEmitter):
 
-    def __init__(
-        self, *, parameters: Mapping[str, object], resource_root: Path,
-    ) -> None:
-        self.parallel_port_address = parameters.get('parallel_port_address', '0x3100')
+    def __init__(self, context: PluginContext) -> None:
+        self.parallel_port_address = context.parameters.get('parallel_port_address', '0x3100')
         self.address = int(self.parallel_port_address, 16)
         self.port = None
 

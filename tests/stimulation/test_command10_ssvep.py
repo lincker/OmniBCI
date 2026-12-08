@@ -56,7 +56,8 @@ def trigger():
 
 @pytest.fixture
 def paradigm(surface, trigger):
-    instance = Command10SSVEP(parameters={}, resource_root=PACKAGE)
+    from omnibci.sdk import PluginContext
+    instance = Command10SSVEP(PluginContext(parameters={}, resource_root=PACKAGE))
     instance.setup(renderer=surface, trigger=trigger)
     yield instance
     instance.teardown()
@@ -210,7 +211,8 @@ def test_assets_upload_once_without_runtime_font_lookup(paradigm, surface):
 
 
 def test_texture_cleanup_is_complete_and_repeatable(surface, trigger):
-    instance = Command10SSVEP(parameters={}, resource_root=PACKAGE)
+    from omnibci.sdk import PluginContext
+    instance = Command10SSVEP(PluginContext(parameters={}, resource_root=PACKAGE))
     instance.setup(renderer=surface, trigger=trigger)
     instance.teardown()
     assert surface.release_texture.call_count == 11
@@ -223,7 +225,8 @@ def test_texture_cleanup_is_complete_and_repeatable(surface, trigger):
 def test_partial_setup_and_failed_release_can_be_cleaned_up(surface, trigger):
     handles = [TextureHandle(), TextureHandle()]
     surface.upload_texture.side_effect = [*handles, RuntimeError('upload failed')]
-    instance = Command10SSVEP(parameters={}, resource_root=PACKAGE)
+    from omnibci.sdk import PluginContext
+    instance = Command10SSVEP(PluginContext(parameters={}, resource_root=PACKAGE))
     with pytest.raises(RuntimeError, match='upload failed'):
         instance.setup(renderer=surface, trigger=trigger)
     surface.release_texture.side_effect = [RuntimeError('release failed'), None]
@@ -236,9 +239,11 @@ def test_partial_setup_and_failed_release_can_be_cleaned_up(surface, trigger):
 
 
 def test_unconfigured_or_unready_usage_is_rejected(surface, trigger):
+    from omnibci.sdk import PluginContext
     with pytest.raises(ValueError):
-        Command10SSVEP(parameters={'refresh_rate': 120}, resource_root=PACKAGE)
-    instance = Command10SSVEP(parameters={}, resource_root=PACKAGE)
+        Command10SSVEP(PluginContext(parameters={'refresh_rate': 120}, resource_root=PACKAGE))
+    from omnibci.sdk import PluginContext
+    instance = Command10SSVEP(PluginContext(parameters={}, resource_root=PACKAGE))
     with pytest.raises(RuntimeError, match='setup'):
         instance.present_trial({'cue_target_id': 0})
     instance.setup(renderer=surface, trigger=trigger)
@@ -395,7 +400,8 @@ def _has_cue_border(frame: list[object], row: int, column: int) -> bool:
 
 def test_double_buffer_duplicate_and_regressed_slots_never_replay_stale_frame(trigger, monkeypatch):
     renderer = _DoubleBufferedRenderer()
-    instance = Command10SSVEP(parameters={}, resource_root=PACKAGE)
+    from omnibci.sdk import PluginContext
+    instance = Command10SSVEP(PluginContext(parameters={}, resource_root=PACKAGE))
     instance.setup(renderer=renderer, trigger=trigger)
     try:
         instance.present_trial({'cue_target_id': 0})
@@ -415,7 +421,8 @@ def test_double_buffer_duplicate_and_regressed_slots_never_replay_stale_frame(tr
 
 def test_double_buffer_boundaries_preserve_scene_and_single_shot_markers(trigger, monkeypatch):
     renderer = _DoubleBufferedRenderer()
-    instance = Command10SSVEP(parameters={}, resource_root=PACKAGE)
+    from omnibci.sdk import PluginContext
+    instance = Command10SSVEP(PluginContext(parameters={}, resource_root=PACKAGE))
     instance.setup(renderer=renderer, trigger=trigger)
     try:
         instance.present_trial({'cue_target_id': 5})

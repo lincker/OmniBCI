@@ -130,6 +130,15 @@ class RenderSurface(Protocol):
         """
         ...
 
+    @property
+    def viewport_size(self) -> tuple[int, int]:
+        """Current drawable framebuffer dimensions ``(width, height)`` in pixels."""
+        ...
+
+    def refresh_rate_hz(self) -> float | None:
+        """Return the system-reported nominal display refresh rate in Hz, or None if unavailable."""
+        ...
+
 
 class Renderer(RenderSurface, Protocol):
     """Host-owned window, context and frame submission on one owner thread."""
@@ -153,10 +162,6 @@ class Renderer(RenderSurface, Protocol):
 
     def should_close(self) -> bool:
         """Return True when the window has been requested to close."""
-        ...
-
-    def refresh_rate_hz(self) -> float | None:
-        """Return the system-reported nominal display refresh rate in Hz for this window, or None if unavailable."""
         ...
 
     # -- Frame submission ----------------------------------------------------

@@ -166,9 +166,173 @@ def test_start_and_end_have_only_position_kind_and_optional_start_event():
 
 @pytest.mark.parametrize("changes", [
     {"offset": True}, {"offset": -1}, {"offset": 1.5}, {"kind": "unknown"},
-    {"event_id": None}, {"event_id": 0}, {"event_id": -1},
+    {"event_id": None}, {"event_id": 0}, {"event_id": -1}, {"event_id": 2**53},
     {"event_id": True}, {"event_id": 1.5}, {"kind": "end", "event_id": 7},
 ])
 def test_invalid_boundary_values_fail(changes):
     with pytest.raises(ValueError):
         _boundary(**changes)
+
+
+def test_signal_info_normalizes_float_sample_rate_and_microvolt_units():
+    from omnibci.domain.signal_info import ChannelDescriptor, SignalInfo, fingerprint
+
+    info_int = SignalInfo(250, (
+        ChannelDescriptor(0, "Oz", channel_id="oz", unit="\u00b5V"),
+        ChannelDescriptor(1, "Pz", channel_id="pz", unit="\u03bcV"),
+        ChannelDescriptor(2, "Cz", channel_id="cz", unit="mV"),
+    ))
+    info_float = SignalInfo(250.0, (
+        ChannelDescriptor(0, "Oz", channel_id="oz", unit="uV"),
+        ChannelDescriptor(1, "Pz", channel_id="pz", unit="uV"),
+        ChannelDescriptor(2, "Cz", channel_id="cz", unit="mV"),
+    ))
+    assert type(info_int.sample_rate) is float and info_int.sample_rate == 250.0
+    assert [c.unit for c in info_int.channels] == ["uV", "uV", "mV"]
+    assert info_int == info_float
+    assert fingerprint(info_int.to_dict()) == fingerprint(SignalInfo.from_dict({"sample_rate": 250, "channels": info_int.to_dict()["channels"]}).to_dict())
+
+    fractional = SignalInfo(1925.926, (ChannelDescriptor(0, "Oz", channel_id="oz"),))
+    assert fractional.sample_rate == pytest.approx(1925.926)
+    assert SignalInfo.from_dict(fractional.to_dict()) == fractional
+
+    for bad_rate in (True, False, 0, -250, float("nan"), float("inf"), float("-inf"), "250", 10**400):
+        with pytest.raises(ValueError, match="sample_rate"):
+            SignalInfo(bad_rate, (ChannelDescriptor(0, "Oz", channel_id="oz"),))
+
+
+@pytest.mark.parametrize("sample_dtype", [
+    np.int8, np.int16, np.int32, np.int64,
+    np.uint8, np.uint16, np.uint32, np.uint64,
+    np.float16, np.float32, np.float64,
+])
+@pytest.mark.parametrize("event_dtype", [
+    np.int8, np.int16, np.int32, np.int64,
+    np.uint8, np.uint16, np.uint32, np.uint64,
+])
+def test_source_chunk_accepts_all_canonical_sample_and_event_dtypes(sample_dtype, event_dtype):
+    from omnibci.sdk import SourceChunk
+
+    samples = np.ones((2, 4), dtype=sample_dtype)
+    events = np.array([0, 1, 0, 7], dtype=event_dtype)
+    chunk = SourceChunk(samples=samples, events=events)
+    assert chunk.samples.dtype == np.dtype(sample_dtype)
+    assert chunk.events.dtype == np.dtype(event_dtype)
+
+
+def test_source_chunk_supports_fortran_strided_nan_and_safe_max_events():
+    import pickle
+    from omnibci.sdk import SourceChunk
+
+    base = np.asfortranarray(np.arange(24, dtype=np.float32).reshape(3, 8))
+    base[0, 0] = np.nan
+    strided = base[:, ::2]
+    events = np.array([0, 16_777_217, 2**53 - 1, 0], dtype=np.uint64)
+    chunk = SourceChunk(samples=strided, events=events)
+    restored = pickle.loads(pickle.dumps(chunk))
+    assert np.isnan(restored.samples[0, 0])
+    assert int(restored.events[2]) == 2**53 - 1
+
+
+@pytest.mark.parametrize("samples,events,exc", [
+    ([[1.0]], np.array([0], dtype=np.int64), TypeError),
+    (np.ones((1, 2)), [0, 1], TypeError),
+    (np.ones((2,)), np.array([0, 1], dtype=np.int64), ValueError),
+    (np.ones((0, 2)), np.array([0, 1], dtype=np.int64), ValueError),
+    (np.ones((2, 0)), np.array([], dtype=np.int64), ValueError),
+    (np.ones((2, 3)), np.array([0, 1], dtype=np.int64), ValueError),
+    (np.ones((2, 2), dtype=bool), np.array([0, 1], dtype=np.int64), ValueError),
+    (np.ones((2, 2), dtype=np.complex64), np.array([0, 1], dtype=np.int64), ValueError),
+    (np.ones((2, 2), dtype=object), np.array([0, 1], dtype=np.int64), ValueError),
+    (np.ones((2, 2)), np.array([False, True], dtype=bool), ValueError),
+    (np.ones((2, 2)), np.array([0.0, 1.0], dtype=np.float64), ValueError),
+    (np.ones((2, 2)), np.array([-1, 0], dtype=np.int64), ValueError),
+    (np.ones((2, 2)), np.array([0, 2**53], dtype=np.int64), ValueError),
+    (np.ones((2, 2)), np.array([0, 2**63], dtype=np.uint64), ValueError),
+    (np.ma.array([[1.0, 2.0]], mask=[[False, True]]), np.array([0, 1], dtype=np.int64), TypeError),
+    (np.ones((2, 2)), np.ma.array([0, 2**63], mask=[False, True], dtype=np.uint64), TypeError),
+    (np.ones((2, 2)), np.ma.array([0, -1], mask=[False, True], dtype=np.int64), TypeError),
+])
+def test_source_chunk_rejects_invalid_shapes_dtypes_and_event_bounds(samples, events, exc):
+    from omnibci.sdk import SourceChunk
+
+    with pytest.raises(exc):
+        SourceChunk(samples=samples, events=events)
+
+
+def test_source_chunk_validates_underlying_ndarray_for_subclasses():
+    from omnibci.sdk import FilterInfo, SourceChunk
+
+    class LyingEvents(np.ndarray):
+        def min(self, *args, **kwargs):
+            return 0
+
+        def max(self, *args, **kwargs):
+            return 0
+
+    for bad_values, dtype in (([0, -1], np.int64), ([0, 2**63], np.uint64), ([0, 2**53], np.int64)):
+        wrapped = np.array(bad_values, dtype=dtype).view(LyingEvents)
+        with pytest.raises(ValueError):
+            SourceChunk(samples=np.ones((1, 2)), events=wrapped)
+
+    with pytest.raises(TypeError):
+        FilterInfo(pre_trigger_data=np.ma.array([[1.0, 2.0]], mask=[[False, True]]))
+
+
+def test_sdk_contexts_and_call_info_invariants(tmp_path):
+    from dataclasses import FrozenInstanceError
+    from omnibci.sdk import (
+        Abstention, ActionCommand, DecodeInfo, FilterInfo, FrameInfo,
+        ParadigmCapabilities, PluginContext, ProcessingContext,
+    )
+
+    info = _layout()
+    ctx = PluginContext(parameters={"a": 1}, resource_root=tmp_path)
+    pctx = ProcessingContext(parameters={"a": 1}, resource_root=tmp_path, input_signal=info)
+    assert isinstance(pctx, PluginContext) and pctx.input_signal == info
+    with pytest.raises(FrozenInstanceError):
+        ctx.parameters = {}
+    with pytest.raises(TypeError):
+        PluginContext(parameters=[], resource_root=tmp_path)
+    with pytest.raises(TypeError):
+        PluginContext(parameters={}, resource_root=str(tmp_path))
+    with pytest.raises(TypeError):
+        ProcessingContext(parameters={}, resource_root=tmp_path, input_signal=None)
+
+    assert FilterInfo(pre_trigger_data=np.zeros((2, 0), dtype=np.float32)).pre_trigger_data.shape == (2, 0)
+    with pytest.raises(ValueError):
+        FilterInfo(pre_trigger_data=np.zeros((2,), dtype=np.float32))
+    with pytest.raises(ValueError):
+        FilterInfo(pre_trigger_data=np.zeros((2, 2), dtype=bool))
+
+    di = DecodeInfo(is_final=True)
+    assert di.is_final is True and set(di.__dataclass_fields__) == {"is_final"}
+    for bad_flag in (1, 0, None, "true", np.bool_(True)):
+        with pytest.raises(TypeError):
+            DecodeInfo(is_final=bad_flag)
+
+    assert Abstention().detail == ""
+    assert len(Abstention(detail="x" * 256).detail) == 256
+    with pytest.raises(ValueError):
+        Abstention(detail="x" * 257)
+    for bad_detail in (None, 1, b"text"):
+        with pytest.raises(TypeError):
+            Abstention(detail=bad_detail)
+
+    assert FrameInfo(elapsed_seconds=0).elapsed_seconds == 0.0
+    assert type(FrameInfo(elapsed_seconds=2).elapsed_seconds) is float
+    with pytest.raises(ValueError):
+        FrameInfo(elapsed_seconds=-0.1)
+    with pytest.raises(TypeError):
+        FrameInfo(elapsed_seconds=True)
+
+    caps = ParadigmCapabilities(renderer=object(), trigger=object())
+    assert caps.renderer is not None and caps.trigger is not None
+
+    cmd = ActionCommand(action_id="move_up", confidence=0.5)
+    assert cmd.action_id == "move_up" and cmd.confidence == 0.5
+    assert ActionCommand(action_id="stop").confidence is None
+    with pytest.raises(ValueError):
+        ActionCommand(action_id="BadAction")
+    with pytest.raises(ValueError):
+        ActionCommand(action_id="move_up", confidence=1.5)

@@ -19,6 +19,9 @@ from omnibci.shared.events import EventType
 
 
 class Markers(EpochDetector):
+    def __init__(self):
+        pass
+
     def detect(self, raw_data):
         return marker_boundaries(raw_data)
 
@@ -194,6 +197,9 @@ async def test_detector_boundary_outside_chunk_is_rejected(kind):
 @pytest.mark.asyncio
 async def test_first_trial_remains_published_when_later_epoch_in_chunk_fails():
     class FailingSecondDecoder(Decoder):
+        def __init__(self):
+            pass
+
         def setup(self):
             pass
 

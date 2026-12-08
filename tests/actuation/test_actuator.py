@@ -34,6 +34,9 @@ class _FakeEffector(Effector):
 class _ExplodingEffector(Effector):
     plugin_type = "exploding_for_actuator_test"
 
+    def __init__(self):
+        pass
+
     def setup(self):
         pass
 
@@ -121,7 +124,7 @@ class TestLifecycle:
                 from omnibci.sdk import Effector
 
                 class UserDevice(Effector):
-                    def __init__(self, *, parameters, resource_root):
+                    def __init__(self, context):
                         self.calls = []
 
                     def setup(self):

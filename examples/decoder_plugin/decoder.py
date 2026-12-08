@@ -2,19 +2,19 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
-from pathlib import Path
 
 import numpy as np
 from numpy.typing import NDArray
 
-from omnibci.sdk import Decoder, SignalInfo, Prediction
+from omnibci.sdk import Decoder, Prediction, ProcessingContext, SignalInfo
 
 
 class OzPolarityDemo(Decoder):
     """Stateless whole-window demonstration of named, mapped channel input."""
 
-    def __init__(self, *, parameters: Mapping[str, object], resource_root: Path, input_signal: SignalInfo) -> None:
+    def __init__(self, context: ProcessingContext) -> None:
+        parameters = context.parameters
+        input_signal = context.input_signal
         if not isinstance(input_signal, SignalInfo):
             raise ValueError("Oz Polarity Demo requires prepared input metadata")
         # These names describe matrix rows after channel selection and ordering.

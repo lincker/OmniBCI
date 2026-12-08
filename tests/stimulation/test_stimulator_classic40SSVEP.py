@@ -66,7 +66,8 @@ def renderer():
 
 @pytest.fixture()
 def paradigm(trigger):
-    return Classic40SSVEP_2(resource_root=Path(__file__).parent, parameters={})
+    from omnibci.sdk import PluginContext
+    return Classic40SSVEP_2(PluginContext(resource_root=Path(__file__).parent, parameters={}))
 
 
 @pytest.fixture(autouse=True)
@@ -465,7 +466,8 @@ class TestTimelineAndMissedFrames:
                 ),
             ),
         ):
-            p240 = Classic40SSVEP_2(parameters={}, resource_root=tmp_path)
+            from omnibci.sdk import PluginContext
+            p240 = Classic40SSVEP_2(PluginContext(parameters={}, resource_root=tmp_path))
             p240.setup(renderer=renderer, trigger=trigger)
             p240.present_trial({"event_id": 0})
             for i in range(60):
@@ -616,7 +618,8 @@ from unittest.mock import Mock
 
 @pytest.fixture
 def payload_paradigm(tmp_path):
-    instance = Classic40SSVEP_2(parameters={}, resource_root=tmp_path)
+    from omnibci.sdk import PluginContext
+    instance = Classic40SSVEP_2(PluginContext(parameters={}, resource_root=tmp_path))
     instance.trigger = Mock()
     instance.trigger.clear.return_value = instance.trigger.send.return_value = None
     instance._text_view = Mock()

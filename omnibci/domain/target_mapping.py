@@ -25,7 +25,7 @@ def _identifier(value: object, field: str) -> None:
         raise ValueError(f"{field} must match ^[a-z0-9][a-z0-9_-]{{0,63}}$")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DecoderTarget:
     """A target ID a decoder can emit, declared read-only in its manifest."""
     target_id: int
@@ -43,7 +43,7 @@ class DecoderTarget:
         return cls(**record(value, "decoder target", set(cls.__dataclass_fields__)))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class EffectorAction:
     """A device function an effector can execute, declared read-only in its manifest."""
     action_id: str
@@ -74,7 +74,7 @@ def unique_declarations(values: Sequence, key: str, field: str) -> tuple:
     return items
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TargetBinding:
     target_id: int
     action_id: str
@@ -94,7 +94,7 @@ class TargetBinding:
         return cls(**data)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TargetMapping:
     """Each target maps to at most one action; several targets may share an action."""
     schema_version: int = 1

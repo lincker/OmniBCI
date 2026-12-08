@@ -15,10 +15,10 @@ from datetime import datetime, timezone
 from math import isfinite
 from numbers import Integral, Real
 
-from omnibci.domain.signal_info import integer
+from omnibci.domain.signal_info import MAX_SAFE_INT, safe_integer
 
 
-MAX_SAFE_TARGET_ID = 2**53 - 1
+MAX_SAFE_TARGET_ID = MAX_SAFE_INT
 
 
 def _normalize_target_id(value: object) -> int:
@@ -39,7 +39,7 @@ def _normalize_confidence(value: object) -> float | None:
     return float(value)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Classification:
     """
     Immutable result of one BCI recognition trial.
@@ -61,7 +61,7 @@ class Classification:
     def __post_init__(self) -> None:
         object.__setattr__(self, "target_id", _normalize_target_id(self.target_id))
         object.__setattr__(self, "confidence", _normalize_confidence(self.confidence))
-        integer(self.event_id, "event_id", 1)
+        safe_integer(self.event_id, "event_id", 1)
         if type(self.forced) is not bool:
             raise TypeError("forced must be a boolean")
         if not isinstance(self.produced_at, datetime):

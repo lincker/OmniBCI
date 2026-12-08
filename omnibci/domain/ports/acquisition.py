@@ -12,12 +12,41 @@ import json
 from math import isfinite
 from typing import Any, Literal, Protocol
 
+import numpy as np
 from numpy import typing as npt
 
-from omnibci.domain.signal_info import SignalInfo, name
+from omnibci.domain.ports.context import PluginContext
+from omnibci.domain.signal_info import MAX_SAFE_INT, SignalInfo, name
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SourceChunk:
+    """One transferred acquisition block of mapped signal samples and event codes."""
+
+    samples: np.ndarray
+    events: np.ndarray
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.samples, np.ndarray) or isinstance(self.samples, np.ma.MaskedArray):
+            raise TypeError("samples must be a numpy.ndarray")
+        if not isinstance(self.events, np.ndarray) or isinstance(self.events, np.ma.MaskedArray):
+            raise TypeError("events must be a numpy.ndarray")
+        if self.samples.ndim != 2 or self.samples.shape[0] < 1 or self.samples.shape[1] < 1:
+            raise ValueError("samples must be a nonempty 2D array with shape (channels, samples)")
+        if self.samples.dtype.kind not in ("i", "u", "f") or self.samples.dtype.itemsize > 8:
+            raise ValueError(f"Unsupported sample dtype: {self.samples.dtype}")
+        if self.events.ndim != 1 or self.events.shape != (self.samples.shape[1],):
+            raise ValueError("events must be a 1D array matching samples.shape[1]")
+        if self.events.dtype.kind not in ("i", "u") or self.events.dtype.itemsize > 8:
+            raise ValueError(f"Unsupported event dtype: {self.events.dtype}")
+        raw_events = np.asarray(self.events)
+        if raw_events.dtype.kind == "i" and int(raw_events.min()) < 0:
+            raise ValueError("events must be non-negative")
+        if raw_events.dtype.itemsize == 8 and int(raw_events.max()) > MAX_SAFE_INT:
+            raise ValueError(f"events must not exceed {MAX_SAFE_INT}")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class SourceObservation:
     native_text: str
     signal_info: SignalInfo | None
@@ -39,7 +68,7 @@ class SourceObservation:
             raise ValueError("A valid SignalInfo requires layout_error=None")
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class SourceCheckpoint:
     resource_id: str
     resource_revision: str
@@ -80,15 +109,18 @@ def _validate_json(value):
 class SignalSource(ABC):
     """A source owns its transport; the host owns lifecycle state and read ordering."""
 
+    def __init__(self, context: PluginContext) -> None:
+        """Accept host-provided PluginContext; stateless sources may omit overriding this."""
+
     @property
     @abstractmethod
     def trigger_mode(self) -> Literal["events", "level"]:
         """Fixed normalization mode, available immediately without I/O."""
 
     @property
-    @abstractmethod
     def resume_mode(self) -> Literal["restart-only", "live-current", "checkpoint"]:
-        """Fixed resume policy; live-current may lose samples during a pause."""
+        """Fixed resume policy; defaults to restart-only."""
+        return "restart-only"
 
     @abstractmethod
     async def connect(self) -> None:
@@ -140,7 +172,9 @@ class TriggerOutput(Protocol):
 
 
 class TriggerEmitter(ABC):
-    @abstractmethod
+    def __init__(self, context: PluginContext) -> None:
+        """Accept host-provided PluginContext; stateless emitters may omit overriding this."""
+
     def setup(self) -> None:
         """Acquire driver resources on the host's rendering thread."""
 
@@ -152,6 +186,5 @@ class TriggerEmitter(ABC):
     def clear(self) -> None:
         """Clear trigger output according to the device's timing contract."""
 
-    @abstractmethod
     def teardown(self) -> None:
         """Release driver resources, including resources from partial setup."""

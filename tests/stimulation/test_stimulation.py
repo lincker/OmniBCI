@@ -453,10 +453,26 @@ def test_public_capabilities_exclude_host_lifecycle():
     assert not hasattr(sdk.TriggerOutput, 'teardown')
 
 
-@pytest.mark.parametrize('missing', ['setup', 'teardown'])
-def test_trigger_cannot_omit_lifecycle(missing):
+def test_trigger_provides_default_lifecycle_hooks():
+    from pathlib import Path
+    from omnibci.sdk import PluginContext, TriggerEmitter
+
+    class MinimalTrigger(TriggerEmitter):
+        def send(self, event_id: int) -> None:
+            pass
+
+        def clear(self) -> None:
+            pass
+
+    trigger = MinimalTrigger(PluginContext(parameters={}, resource_root=Path(".")))
+    assert trigger.setup() is None
+    assert trigger.teardown() is None
+
+
+@pytest.mark.parametrize('missing', ['send', 'clear'])
+def test_trigger_cannot_omit_required_methods(missing):
     from omnibci.domain.ports.acquisition import TriggerEmitter
-    methods = {name: lambda *args: None for name in ('setup', 'teardown', 'send', 'clear') if name != missing}
+    methods = {name: lambda *args: None for name in ('send', 'clear') if name != missing}
     with pytest.raises(TypeError, match='abstract'):
         type('IncompleteTrigger', (TriggerEmitter,), methods)()
 

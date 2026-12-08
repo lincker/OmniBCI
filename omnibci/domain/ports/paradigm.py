@@ -8,9 +8,32 @@ dispatch/queue layer.
 """
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from dataclasses import dataclass
 
-from omnibci.domain.ports.renderer import RenderSurface
 from omnibci.domain.ports.acquisition import TriggerOutput
+from omnibci.domain.ports.context import PluginContext
+from omnibci.domain.ports.renderer import RenderSurface, _finite
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ParadigmCapabilities:
+    """Host capabilities lent to a Paradigm during setup() on the render thread."""
+
+    renderer: RenderSurface
+    trigger: TriggerOutput
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FrameInfo:
+    """Per-frame timing metadata passed to Paradigm.render_frame()."""
+
+    elapsed_seconds: float
+
+    def __post_init__(self) -> None:
+        value = _finite(self.elapsed_seconds, "elapsed_seconds")
+        if value < 0:
+            raise ValueError("elapsed_seconds must be non-negative")
+        object.__setattr__(self, "elapsed_seconds", value)
 
 
 class Paradigm(ABC):
@@ -20,11 +43,13 @@ class Paradigm(ABC):
     # declared rate while logging the reported and measured refresh rates.
     required_refresh_rate_hz: float | None = None
 
+    def __init__(self, context: PluginContext) -> None:
+        """Accept host-provided PluginContext; stateless paradigms may omit overriding this."""
+
     @abstractmethod
     def setup(self, *, renderer: RenderSurface, trigger: TriggerOutput) -> None:
         """Borrow drawing/output capabilities and prepare stimulus resources."""
 
-    @abstractmethod
     def teardown(self) -> None:
         """Release partial or complete stimulus resources on the owner thread."""
 
@@ -32,9 +57,8 @@ class Paradigm(ABC):
     def present_trial(self, parameters: Mapping[str, object]) -> None:
         """Present one trial using the declared, host-validated JSON object."""
 
-    @abstractmethod
     def present_result(self, result: Mapping[str, object]) -> None:
-        """Present feedback using the declared, host-validated JSON object."""
+        """Present feedback for a published prediction; open-loop paradigms inherit this no-op."""
 
     @abstractmethod
     def render_frame(self, elapsed_seconds: float) -> None:

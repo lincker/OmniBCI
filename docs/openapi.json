@@ -7332,7 +7332,7 @@
           "sample_rate": {
             "anyOf": [
               {
-                "type": "integer"
+                "type": "number"
               },
               {
                 "type": "null"
@@ -8495,6 +8495,34 @@
         ],
         "title": "ChannelBindingModel"
       },
+      "ChannelCountComparisonModel": {
+        "properties": {
+          "expected": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected"
+          },
+          "actual": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Actual"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "expected",
+          "actual"
+        ],
+        "title": "ChannelCountComparisonModel"
+      },
       "ChannelDescriptorModel": {
         "properties": {
           "channel_id": {
@@ -9097,7 +9125,7 @@
           "sample_rate": {
             "anyOf": [
               {
-                "type": "integer"
+                "type": "number"
               },
               {
                 "type": "null"
@@ -11030,6 +11058,34 @@
         "title": "RuntimeSnapshotResponse",
         "description": "Authoritative, monotonically revisioned runtime state projection."
       },
+      "SampleRateComparisonModel": {
+        "properties": {
+          "expected": {
+            "anyOf": [
+              {
+                "type": "number",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected"
+          },
+          "actual": {
+            "type": "number",
+            "exclusiveMinimum": 0.0,
+            "title": "Actual"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "expected",
+          "actual"
+        ],
+        "title": "SampleRateComparisonModel"
+      },
       "SelectProfileBindingRequest": {
         "properties": {
           "slot": {
@@ -11125,7 +11181,7 @@
             "title": "Source Id"
           },
           "sample_rate": {
-            "type": "integer",
+            "type": "number",
             "exclusiveMinimum": 0.0,
             "title": "Sample Rate"
           },
@@ -11364,10 +11420,10 @@
             "title": "Status"
           },
           "sample_rate": {
-            "$ref": "#/components/schemas/SourceParameterComparisonModel"
+            "$ref": "#/components/schemas/SampleRateComparisonModel"
           },
           "channel_count": {
-            "$ref": "#/components/schemas/SourceParameterComparisonModel"
+            "$ref": "#/components/schemas/ChannelCountComparisonModel"
           }
         },
         "type": "object",
@@ -11377,31 +11433,6 @@
           "channel_count"
         ],
         "title": "SourceExpectationsModel"
-      },
-      "SourceParameterComparisonModel": {
-        "properties": {
-          "expected": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Expected"
-          },
-          "actual": {
-            "type": "integer",
-            "title": "Actual"
-          }
-        },
-        "type": "object",
-        "required": [
-          "expected",
-          "actual"
-        ],
-        "title": "SourceParameterComparisonModel"
       },
       "StartAcquisitionPreviewRequest": {
         "properties": {

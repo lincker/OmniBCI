@@ -17,7 +17,8 @@ from omnibci.infrastructure.stimulation.stimulator import Stimulator
 
 
 def prepared(*, parameters):
-    output = trigger.Curry8Trigger(parameters=parameters, resource_root=Path(__file__).parent)
+    from omnibci.sdk import PluginContext
+    output = trigger.Curry8Trigger(PluginContext(parameters=parameters, resource_root=Path(__file__).parent))
     output.setup()
     output.clear()
     return output

@@ -38,7 +38,7 @@ class EpochProcessed:
     epoch_number: int
     event_id: int | None
     processing_revision: str | None
-    sample_rate: int | None
+    sample_rate: float | None
     channel_count: int
     sample_count: int
     pre_trigger_samples: int

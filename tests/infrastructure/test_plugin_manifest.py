@@ -378,7 +378,7 @@ def test_decoder_min_sample_rate_is_enforced_in_domain_preview_and_loader(tmp_pa
     (tmp_path / "decoder.py").write_text(
         "from omnibci.sdk import Decoder\n"
         "class Decoder(Decoder):\n"
-        "    def __init__(self, *, parameters, resource_root, input_signal): pass\n"
+        "    def __init__(self, context): pass\n"
         "    def setup(self): pass\n"
         "    def teardown(self): pass\n"
         "    def begin_epoch(self): pass\n"

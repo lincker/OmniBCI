@@ -276,8 +276,8 @@ def test_prepare_and_load_bundle_hash_artifact_once_per_stage(tmp_path, monkeypa
     store = ManagedPluginPackageStore(tmp_path / 'plugins')
     code = """from omnibci.sdk import Effector
 class Driver(Effector):
-    def __init__(self, *, parameters, resource_root):
-        self.parameters = parameters
+    def __init__(self, context):
+        self.parameters = context.parameters
     def setup(self): pass
     def execute(self, command): pass
     def quiesce(self): pass
@@ -445,7 +445,7 @@ def _prepared_helper_package(tmp_path, *, helper=False):
 
     source = '''from omnibci.sdk import Effector
 class Driver(Effector):
-    def __init__(self, *, parameters, resource_root): pass
+    def __init__(self, context): pass
     def setup(self): pass
     def execute(self, command):
         from .helper import VALUE
@@ -623,7 +623,7 @@ def test_cross_os_workflow_static_on_controller_and_enforced_pre_import_on_execu
         f"Path({str(sentinel)!r}).write_text('imported')\n"
         f"from omnibci.sdk import Effector\n"
         f"class ArmEffector(Effector):\n"
-        f"    def __init__(self, *, parameters, resource_root): self.parameters = parameters\n"
+        f"    def __init__(self, context): self.parameters = context.parameters\n"
         f"    def setup(self): pass\n"
         f"    def execute(self, command): pass\n"
         f"    def quiesce(self): pass\n"

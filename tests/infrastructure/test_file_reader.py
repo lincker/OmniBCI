@@ -74,56 +74,62 @@ def reader_factory(tmp_path, monkeypatch):
     path.write_bytes(b"sample-file")
 
     def create(file_path=path):
-        return FileReader(
+        from omnibci.sdk import PluginContext
+        return FileReader(PluginContext(
             parameters={"data_file_path": str(file_path), "file_reader_chunk_size": 4},
             resource_root=Path(__file__).parent,
-        )
+        ))
 
     return create
 
 
 @pytest.mark.parametrize("parameters", [{}, {"data_file_path": ""}, {"data_file_path": "  "}])
 def test_reader_requires_an_explicit_path(parameters):
+    from omnibci.sdk import PluginContext
     with pytest.raises(ValueError, match="Select a recording file"):
-        FileReader(parameters=parameters, resource_root=Path(__file__).parent)
+        FileReader(PluginContext(parameters=parameters, resource_root=Path(__file__).parent))
 
 
 def test_file_reader_uses_explicit_path_and_chunk_size(tmp_path):
+    from omnibci.sdk import PluginContext
     path = tmp_path / "subject.cnt"
     parameters = {"data_file_path": str(path), "file_reader_chunk_size": 37}
 
-    reader = FileReader(parameters=parameters, resource_root=Path(__file__).parent)
+    reader = FileReader(PluginContext(parameters=parameters, resource_root=Path(__file__).parent))
     parameters["file_reader_chunk_size"] = 99
 
     assert reader.file_path == str(path)
     assert reader._chunk_size == 37
     assert reader.file_pointer == 0
     assert reader.reader_adapter is None
-    with pytest.raises(TypeError, match="parameters"):
+    with pytest.raises(TypeError, match="context"):
         FileReader()
 
 
 class TestFileReaderLifecycle:
     def _reader(self, chunk_size: int = 100) -> FileReader:
-        r = FileReader(parameters={"data_file_path": "sample.cnt"}, resource_root=Path(__file__).parent)
+        from omnibci.sdk import PluginContext
+        r = FileReader(PluginContext(parameters={"data_file_path": "sample.cnt"}, resource_root=Path(__file__).parent))
         r.reader_adapter = _FakeAdapter()
         r._chunk_size = chunk_size
         return r
 
     def test_initial_flags(self):
-        r = FileReader(parameters={"data_file_path": "sample.cnt"}, resource_root=Path(__file__).parent)
+        from omnibci.sdk import PluginContext
+        r = FileReader(PluginContext(parameters={"data_file_path": "sample.cnt"}, resource_root=Path(__file__).parent))
         assert r.reader_adapter is None
         assert r._is_streaming is False
         assert r.file_pointer == 0
 
     def test_connect_and_disconnect_acquire_and_release_adapter(self, monkeypatch, tmp_path):
         from omnibci.infrastructure.plugins.acquisition.file import adapter
+        from omnibci.sdk import PluginContext
 
         monkeypatch.setattr(adapter, "CNTReaderAdapter", lambda _: _FakeAdapter())
         file_path = tmp_path / "sample.cnt"
         file_path.touch()
 
-        r = FileReader(parameters={"data_file_path": str(file_path)}, resource_root=Path(__file__).parent)
+        r = FileReader(PluginContext(parameters={"data_file_path": str(file_path)}, resource_root=Path(__file__).parent))
 
         assert _run(r.connect()) is None
         assert r.reader_adapter is not None
@@ -138,7 +144,8 @@ class TestFileReaderLifecycle:
         assert r._is_streaming is True
 
     def test_start_stream_requires_adapter(self):
-        r = FileReader(parameters={"data_file_path": "sample.cnt"}, resource_root=Path(__file__).parent)
+        from omnibci.sdk import PluginContext
+        r = FileReader(PluginContext(parameters={"data_file_path": "sample.cnt"}, resource_root=Path(__file__).parent))
         r.reader_adapter = None
         with pytest.raises(ValueError):
             _run(r.start_stream())
@@ -360,6 +367,8 @@ def test_checkpoint_rejects_malformed_or_out_of_range_data(reader_factory, field
 
 
 def test_non_checkpoint_sources_use_none_and_reject_restore():
+    from omnibci.sdk import PluginContext
+
     class LiveSource(SignalSource):
         trigger_mode = "events"
         resume_mode = "live-current"
@@ -370,7 +379,7 @@ def test_non_checkpoint_sources_use_none_and_reject_restore():
         async def stop_stream(self): return None
         async def disconnect(self): return None
 
-    source = LiveSource()
+    source = LiveSource(PluginContext(parameters={}, resource_root=Path(".")))
     assert source.checkpoint() is None
     with pytest.raises(NotImplementedError):
         source.restore_checkpoint(SourceCheckpoint(resource_id="file", resource_revision="rev", state={}))
@@ -378,8 +387,9 @@ def test_non_checkpoint_sources_use_none_and_reject_restore():
 
 @pytest.mark.integration
 def test_real_cnt_lifecycle_and_first_chunk():
+    from omnibci.sdk import PluginContext
     async def scenario():
-        reader = FileReader(parameters={"data_file_path": str(_CNT_FIXTURE)}, resource_root=Path(__file__).parent)
+        reader = FileReader(PluginContext(parameters={"data_file_path": str(_CNT_FIXTURE)}, resource_root=Path(__file__).parent))
 
         try:
             assert await reader.connect() is None
@@ -434,13 +444,14 @@ def test_file_reader_resolves_relative_paths_against_config_root_not_cwd(tmp_pat
         decoy.parent.mkdir(parents=True)
         decoy.write_bytes(content)
 
+    from omnibci.sdk import PluginContext
     monkeypatch.setenv("OMNIBCI_CONFIG_DIR", str(config_dir))
     for launch_dir in (cwd_a, cwd_b):
         monkeypatch.chdir(launch_dir)
-        reader = FileReader(
+        reader = FileReader(PluginContext(
             parameters={"data_file_path": "recordings/subject.cnt"},
             resource_root=Path(__file__).parent,
-        )
+        ))
         assert Path(reader.file_path) == expected_file.resolve()
         assert Path(reader.file_path).read_bytes() == b"expected-config-recording"
 
@@ -449,8 +460,8 @@ def test_file_reader_resolves_relative_paths_against_config_root_not_cwd(tmp_pat
     absolute_file.parent.mkdir(parents=True)
     absolute_file.write_bytes(b"direct-absolute")
     monkeypatch.chdir(cwd_a)
-    absolute_reader = FileReader(
+    absolute_reader = FileReader(PluginContext(
         parameters={"data_file_path": str(absolute_file)},
         resource_root=Path(__file__).parent,
-    )
+    ))
     assert Path(absolute_reader.file_path) == absolute_file.resolve()

@@ -23,6 +23,7 @@ from omnibci.infrastructure.plugin_management.compatibility import (
 from omnibci.infrastructure.plugin_management.descriptors import PluginDescriptor
 from omnibci.infrastructure.plugin_management.inventory import artifact_inventory, content_digest
 from omnibci.infrastructure.plugin_management.manifest import resolve_entrypoint_path
+from omnibci.domain.ports.context import PluginContext, ProcessingContext
 from omnibci.domain.signal_info import SignalInfo
 
 T = TypeVar("T")
@@ -321,14 +322,20 @@ class PluginLoader:
                 descriptor.channel_requirements.validate_sample_rate(kwargs["input_signal"].sample_rate)
             schema = dict(descriptor.configuration_schema) if descriptor.configuration_schema is not None else None
             validated = validate_parameters(schema, kwargs["parameters"])
-            arguments = {
-                "parameters": resolve_schema_paths(schema, validated),
-                "resource_root": descriptor.location,
-            }
+            resolved = resolve_schema_paths(schema, validated)
             if processing:
-                arguments["input_signal"] = kwargs["input_signal"]
+                context: PluginContext = ProcessingContext(
+                    parameters=resolved,
+                    resource_root=descriptor.location,
+                    input_signal=kwargs["input_signal"],
+                )
+            else:
+                context = PluginContext(
+                    parameters=resolved,
+                    resource_root=descriptor.location,
+                )
             plugin_class = cls.load_entrypoint(descriptor, expected_base)
-            return plugin_class(**arguments)
+            return plugin_class(context)
         except BaseException as exc:
             if not isinstance(exc, Exception):
                 raise

@@ -39,9 +39,48 @@ def main():
             validate_parameters(contribution.configuration_schema, {})
         contributions.extend(selected)
     assert len(contributions) == 13, len(contributions)
-    assert len(sdk.__all__) == 18
-    assert all(getattr(sdk, name).__module__.startswith("omnibci.domain.") for name in sdk.__all__)
-    assert not any(hasattr(sdk, name) for name in ("PluginContext", "PluginParameters", "Renderer", "FrameTiming"))
+    expected_exports = {
+        "API_VERSION",
+        "Abstention",
+        "ActionCommand",
+        "ChannelDescriptor",
+        "Color",
+        "DecodeInfo",
+        "DecodeResult",
+        "Decoder",
+        "Effector",
+        "EpochBoundary",
+        "EpochDetector",
+        "Filter",
+        "FilterInfo",
+        "FrameInfo",
+        "Paradigm",
+        "ParadigmCapabilities",
+        "PluginContext",
+        "Prediction",
+        "ProcessingContext",
+        "Rect",
+        "RenderSurface",
+        "SignalInfo",
+        "SignalSource",
+        "SourceCheckpoint",
+        "SourceChunk",
+        "SourceObservation",
+        "TextureHandle",
+        "TriggerEmitter",
+        "TriggerOutput",
+    }
+    assert len(sdk.__all__) == len(set(sdk.__all__)) == len(expected_exports)
+    assert set(sdk.__all__) == expected_exports
+    assert sdk.API_VERSION == "1"
+    assert sdk.DecodeResult == (sdk.Prediction | sdk.Abstention | None)
+    assert all(
+        getattr(sdk, name).__module__.startswith("omnibci.domain.")
+        and getattr(sdk, name).__name__ == name
+        for name in expected_exports - {"API_VERSION", "DecodeResult"}
+    )
+    assert not any(hasattr(sdk, name) for name in ("PluginParameters", "Renderer", "FrameTiming"))
+    assert resources.files("omnibci").joinpath("py.typed").is_file()
     entrypoint, = [item for item in metadata.distribution("omnibci").entry_points
                    if item.group == "console_scripts" and item.name == "omnibci-plugin"]
     from omnibci.plugin_cli import main as plugin_main
@@ -104,7 +143,7 @@ def main():
             assert decoder.decode(data, latest_raw_segment=data[:, -10:]).target_id == target_id
     finally:
         decoder.teardown()
-    print(f"Installed wheel verified: {len(contributions)} API v1 contributions, 18 SDK exports, "
+    print(f"Installed wheel verified: {len(contributions)} API v1 contributions, 29 SDK exports, "
           "author CLI, 321 Classic40 frames, 11 Command10 textures and 10 FBCCA target predictions")
 
 

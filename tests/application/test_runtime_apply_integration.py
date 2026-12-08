@@ -33,8 +33,9 @@ from omnibci.sdk import ChannelDescriptor, SignalInfo, SignalSource, SourceCheck
 class Replay(SignalSource):
     trigger_mode = "events"
     resume_mode = "checkpoint"
-    def __init__(self, *, parameters, resource_root):
-        super().__init__()
+    def __init__(self, context):
+        super().__init__(context)
+        parameters = context.parameters
         self.size = parameters['size']
         self.sample_rate = parameters['sample_rate']
         if self.size == 0:

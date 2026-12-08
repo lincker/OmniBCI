@@ -68,6 +68,9 @@ def _request(plan, receipt=None):
 
 
 class _Decoder(Decoder):
+    def __init__(self):
+        pass
+
     def setup(self):
         pass
 
@@ -97,6 +100,9 @@ class _Detector(EpochDetector):
 
 
 class _Filter(Filter):
+    def __init__(self):
+        pass
+
     def apply(self, data, *, pre_trigger_data):
         self.baseline = pre_trigger_data.copy()
         return data
@@ -353,6 +359,9 @@ async def test_bound_channels_enter_epoch_before_ordered_filters_and_decoder(mon
     calls = []
 
     class BaselineFilter(Filter):
+        def __init__(self):
+            pass
+
         def apply(self, data, *, pre_trigger_data):
             calls.append("baseline")
             np.testing.assert_array_equal(pre_trigger_data, [[31, 32], [11, 12]])
@@ -360,6 +369,9 @@ async def test_bound_channels_enter_epoch_before_ordered_filters_and_decoder(mon
             return data - pre_trigger_data.mean(axis=1, keepdims=True)
 
     class ScaleFilter(Filter):
+        def __init__(self):
+            pass
+
         def apply(self, data, *, pre_trigger_data):
             calls.append("scale")
             np.testing.assert_array_equal(data, [[1.5, 2.5, 3.5], [1.5, 2.5, 3.5]])

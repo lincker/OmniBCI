@@ -51,6 +51,9 @@ class _Source:
 
 
 class _Detector(EpochDetector):
+    def __init__(self):
+        pass
+
     def detect(self, raw_data):
         return tuple(EpochBoundary(offset=int(index), kind="start", event_id=1)
                      for index in np.flatnonzero(raw_data[-1] == 1))

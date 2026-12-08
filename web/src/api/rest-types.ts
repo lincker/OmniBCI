@@ -1729,6 +1729,13 @@ export interface components {
             /** Signal Type */
             signal_type?: ("eeg" | "eog" | "ecg" | "emg" | "misc") | null;
         };
+        /** ChannelCountComparisonModel */
+        ChannelCountComparisonModel: {
+            /** Expected */
+            expected: number | null;
+            /** Actual */
+            actual: number;
+        };
         /** ChannelDescriptorModel */
         ChannelDescriptorModel: {
             /** Channel Id */
@@ -2574,6 +2581,13 @@ export interface components {
             runtime?: components["schemas"]["RuntimeConfigurationResponse"] | null;
             signal?: components["schemas"]["SignalSetupResponse"] | null;
         };
+        /** SampleRateComparisonModel */
+        SampleRateComparisonModel: {
+            /** Expected */
+            expected: number | null;
+            /** Actual */
+            actual: number;
+        };
         /** SelectProfileBindingRequest */
         SelectProfileBindingRequest: {
             /** Slot */
@@ -2685,15 +2699,8 @@ export interface components {
              * @enum {string}
              */
             status: "unconfirmed" | "matched" | "mismatched" | "unverified";
-            sample_rate: components["schemas"]["SourceParameterComparisonModel"];
-            channel_count: components["schemas"]["SourceParameterComparisonModel"];
-        };
-        /** SourceParameterComparisonModel */
-        SourceParameterComparisonModel: {
-            /** Expected */
-            expected: number | null;
-            /** Actual */
-            actual: number;
+            sample_rate: components["schemas"]["SampleRateComparisonModel"];
+            channel_count: components["schemas"]["ChannelCountComparisonModel"];
         };
         /** StartAcquisitionPreviewRequest */
         StartAcquisitionPreviewRequest: {

@@ -64,7 +64,7 @@ def test_results_normalize_real_confidence(result_factory, confidence):
     assert type(result.confidence) is float
 
 
-@pytest.mark.parametrize("event_id", [True, np.bool_(True), 0, -1, 1.5, np.nan, "1"])
+@pytest.mark.parametrize("event_id", [True, np.bool_(True), 0, -1, 2**53, 1.5, np.nan, "1"])
 def test_classification_requires_a_positive_integer_event(event_id):
     with pytest.raises(ValueError, match="event_id"):
         Classification(target_id=1, event_id=event_id)

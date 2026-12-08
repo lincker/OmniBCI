@@ -2,13 +2,12 @@
 from collections.abc import Mapping
 import math
 from numbers import Real
-from pathlib import Path
 
 import numpy as np
 from numpy.typing import NDArray
 from scipy.signal import cheby1, sosfiltfilt
 
-from omnibci.sdk import Decoder, Prediction, SignalInfo
+from omnibci.sdk import Decoder, Prediction, ProcessingContext, SignalInfo
 from .targets import REFRESH_RATE_HZ, STIM_FRAMES, TARGETS
 
 
@@ -46,8 +45,9 @@ def _basis(data):
 
 class Command10FBCCA(Decoder):
 
-    def __init__(self, *, parameters: Mapping[str, object], resource_root: Path,
-                 input_signal: SignalInfo) -> None:
+    def __init__(self, context: ProcessingContext) -> None:
+        parameters = context.parameters
+        input_signal = context.input_signal
         if not isinstance(parameters, Mapping) or set(parameters) - {
             'window_duration', 'offset_time', 'min_score', 'min_margin',
         }:

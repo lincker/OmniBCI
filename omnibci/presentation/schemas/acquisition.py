@@ -27,7 +27,7 @@ class SignalInfoModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     source_id: str
-    sample_rate: int = Field(gt=0)
+    sample_rate: float = Field(gt=0, allow_inf_nan=False)
     channels: list[ChannelDescriptorModel]
     trigger_row_index: int = Field(ge=1)
     connection_id: str = ""
@@ -37,15 +37,24 @@ class SignalInfoModel(BaseModel):
     output_row_count: int | None = None
 
 
-class SourceParameterComparisonModel(BaseModel):
-    expected: int | None
-    actual: int
+class SampleRateComparisonModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    expected: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None
+    actual: float = Field(gt=0, allow_inf_nan=False)
+
+
+class ChannelCountComparisonModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    expected: Annotated[int, Field(ge=1)] | None
+    actual: int = Field(ge=1)
 
 
 class SourceExpectationsModel(BaseModel):
     status: Literal["unconfirmed", "matched", "mismatched", "unverified"]
-    sample_rate: SourceParameterComparisonModel
-    channel_count: SourceParameterComparisonModel
+    sample_rate: SampleRateComparisonModel
+    channel_count: ChannelCountComparisonModel
 
 
 class AcquisitionMetadataResponse(BaseModel):
@@ -60,7 +69,7 @@ class AcquisitionStatusResponse(BaseModel):
     connected: bool
     streaming: bool
     source: Optional[str] = None
-    sample_rate: Optional[int] = None
+    sample_rate: Optional[float] = None
     channel_count: Optional[int] = None
     metadata_available: bool = False
     metadata_provenance: Optional[str] = None

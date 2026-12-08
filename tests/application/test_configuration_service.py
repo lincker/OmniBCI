@@ -267,15 +267,30 @@ def external_source_profile(service, monkeypatch, parameters):
     return service.create("acquisition", external.selection, "External source", parameters)
 
 
-@pytest.mark.parametrize("key", ["sample_rate", "channel_count"])
 @pytest.mark.parametrize("value", [True, 0, -1, 1.5])
-def test_declared_source_expectations_must_be_positive_integers(service, monkeypatch, key, value):
-    profile = external_source_profile(service, monkeypatch, {key: value})
+def test_declared_channel_count_expectation_must_be_positive_integer(service, monkeypatch, value):
+    profile = external_source_profile(service, monkeypatch, {"channel_count": value})
     candidate = service.propose("acquisition", [{"slot": "acquisition.source", "profile_id": profile.profile_id}], settings=service.default_module_settings("acquisition"))
     with pytest.raises(PluginSchemaError, match="positive integer"):
         service.validate_module(candidate, active_kinds={"acquisition"})
-    assert service.materialize(ActivationSet({"acquisition": candidate}, None))[f"ACQUISITION.{key}"] == value
+    assert service.materialize(ActivationSet({"acquisition": candidate}, None))["ACQUISITION.channel_count"] == value
     assert service.repository.get_module("acquisition") is None
+
+
+@pytest.mark.parametrize("value", [True, 0, -1, -1.5, "250"])
+def test_declared_sample_rate_expectation_must_be_positive_finite_number(service, monkeypatch, value):
+    profile = external_source_profile(service, monkeypatch, {"sample_rate": value})
+    candidate = service.propose("acquisition", [{"slot": "acquisition.source", "profile_id": profile.profile_id}], settings=service.default_module_settings("acquisition"))
+    with pytest.raises(PluginSchemaError, match="positive finite number"):
+        service.validate_module(candidate, active_kinds={"acquisition"})
+    assert service.materialize(ActivationSet({"acquisition": candidate}, None))["ACQUISITION.sample_rate"] == value
+    assert service.repository.get_module("acquisition") is None
+
+
+def test_declared_sample_rate_expectation_accepts_fractional_rate(service, monkeypatch):
+    profile = external_source_profile(service, monkeypatch, {"sample_rate": 1925.926, "channel_count": 2})
+    select(service, profile, "acquisition.source")
+    assert runtime(service)["ACQUISITION.sample_rate"] == 1925.926
 
 
 def test_external_source_can_declare_one_channel_without_an_event_row(service, monkeypatch):

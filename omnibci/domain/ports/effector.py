@@ -12,10 +12,30 @@ channel and drives the concrete device through this interface.
 """
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from dataclasses import dataclass
+
+from omnibci.domain.classification import _normalize_confidence
+from omnibci.domain.ports.context import PluginContext
+from omnibci.domain.target_mapping import _identifier
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ActionCommand:
+    """Resolved actuation action passed to Effector.execute()."""
+
+    action_id: str
+    confidence: float | None = None
+
+    def __post_init__(self) -> None:
+        _identifier(self.action_id, "action_id")
+        object.__setattr__(self, "confidence", _normalize_confidence(self.confidence))
 
 
 class Effector(ABC):
     """Pluggable output-device driver (see module docstring)."""
+
+    def __init__(self, context: PluginContext) -> None:
+        """Accept host-provided PluginContext; stateless effectors may omit overriding this."""
 
     @abstractmethod
     def quiesce(self) -> None:
@@ -26,11 +46,9 @@ class Effector(ABC):
         does not prove physical completion. The host never replays old intents.
         """
 
-    @abstractmethod
     def setup(self) -> None:
         """Acquire and initialise the device before any command is issued."""
 
-    @abstractmethod
     def teardown(self) -> None:
         """Release resources, including after partial setup; emit no new output."""
 

@@ -14,11 +14,16 @@ import pytest
 
 @pytest.mark.parametrize(("name", "module"), [
     ("SignalSource", "acquisition"), ("TriggerEmitter", "acquisition"),
+    ("SourceChunk", "acquisition"),
     ("SourceObservation", "acquisition"), ("SourceCheckpoint", "acquisition"),
-    ("Filter", "algorithm"), ("EpochBoundary", "algorithm"),
-    ("Decoder", "algorithm"), ("Prediction", "algorithm"),
-    ("EpochDetector", "algorithm"), ("Paradigm", "paradigm"),
-    ("Effector", "effector"), ("RenderSurface", "renderer"), ("TriggerOutput", "acquisition"),
+    ("PluginContext", "context"), ("ProcessingContext", "context"),
+    ("Filter", "algorithm"), ("FilterInfo", "algorithm"), ("EpochBoundary", "algorithm"),
+    ("Decoder", "algorithm"), ("DecodeInfo", "algorithm"), ("Prediction", "algorithm"),
+    ("Abstention", "algorithm"), ("DecodeResult", "algorithm"),
+    ("EpochDetector", "algorithm"),
+    ("Paradigm", "paradigm"), ("ParadigmCapabilities", "paradigm"), ("FrameInfo", "paradigm"),
+    ("Effector", "effector"), ("ActionCommand", "effector"),
+    ("RenderSurface", "renderer"), ("TriggerOutput", "acquisition"),
     ("TextureHandle", "renderer"), ("Rect", "renderer"), ("Color", "renderer"),
 ])
 def test_sdk_reexports_existing_contract_types(name, module):
@@ -26,6 +31,23 @@ def test_sdk_reexports_existing_contract_types(name, module):
 
     domain_module = importlib.import_module(f"omnibci.domain.ports.{module}")
     assert getattr(sdk, name) is getattr(domain_module, name)
+
+
+def test_sdk_exports_api_version_and_exact_twenty_nine_v1_names():
+    from omnibci import sdk
+
+    assert sdk.API_VERSION == "1"
+    assert len(sdk.__all__) == 29
+    assert set(sdk.__all__) == {
+        "API_VERSION",
+        "SignalSource", "EpochDetector", "Filter", "Decoder", "Paradigm", "TriggerEmitter", "Effector",
+        "PluginContext", "ProcessingContext",
+        "FilterInfo", "DecodeInfo", "FrameInfo", "ParadigmCapabilities",
+        "RenderSurface", "TriggerOutput",
+        "SignalInfo", "ChannelDescriptor", "SourceChunk", "SourceObservation", "SourceCheckpoint",
+        "EpochBoundary", "Prediction", "Abstention", "DecodeResult", "ActionCommand",
+        "Color", "Rect", "TextureHandle",
+    }
 
 
 @pytest.mark.parametrize("name", ["SignalInfo", "ChannelDescriptor"])
@@ -43,6 +65,7 @@ def test_sdk_import_does_not_load_host_runtime_or_optional_dependencies():
         blocked = (
             "omnibci.conf", "omnibci.application", "omnibci.infrastructure",
             "omnibci.presentation", "OpenGL", "glfw", "moderngl", "PIL", "mne",
+            "fastapi", "uvicorn", "pydantic", "scipy", "sklearn", "packaging",
         )
         class RejectRuntimeImports(importlib.abc.MetaPathFinder):
             def find_spec(self, fullname, path=None, target=None):
@@ -70,46 +93,60 @@ def test_signal_metadata_preserves_identity_and_immutability_through_pickle():
         signal.sample_rate = 1000
 
 
-def _run_sdk_filter(parameters, resource_root, input_signal, output):
-    from collections.abc import Mapping
-    from pathlib import Path
+def _run_sdk_filter(context, output):
     import numpy as np
-    from omnibci.sdk import Filter, SignalInfo
+    from omnibci.sdk import Abstention, ActionCommand, DecodeInfo, Filter, FilterInfo, FrameInfo, SourceChunk
 
     class GainFilter(Filter):
-        def __init__(self, *, parameters: Mapping[str, object], resource_root: Path,
-                     input_signal: SignalInfo):
-            self.gain = parameters["gain"]
-            self.input_signal = input_signal
+        def __init__(self, ctx):
+            self.gain = ctx.parameters["gain"]
+            self.input_signal = ctx.input_signal
 
         def apply(self, data, *, pre_trigger_data):
             return data * self.gain
 
-    plugin = GainFilter(parameters=parameters, resource_root=resource_root, input_signal=input_signal)
+    plugin = GainFilter(context)
+    plugin.setup()
     data = plugin.apply(np.ones((2, 2)), pre_trigger_data=None)
-    output.send((data.tolist(), plugin.input_signal))
+    plugin.teardown()
+    chunk = SourceChunk(samples=np.ones((2, 3), dtype=np.float32), events=np.array([0, 1, 0], dtype=np.int64))
+    records = (
+        chunk,
+        FilterInfo(pre_trigger_data=np.zeros((2, 0), dtype=np.float32)),
+        DecodeInfo(is_final=True),
+        Abstention(detail="low snr"),
+        FrameInfo(elapsed_seconds=0.5),
+        ActionCommand(action_id="move_up", confidence=0.8),
+    )
+    output.send((data.tolist(), plugin.input_signal, records))
     output.close()
 
 
 @pytest.mark.integration
 def test_sdk_inputs_work_across_spawn(tmp_path):
-    from omnibci.sdk import ChannelDescriptor, SignalInfo
+    from omnibci.sdk import ChannelDescriptor, ProcessingContext, SignalInfo
     signal = SignalInfo(sample_rate=250, channels=(
-        ChannelDescriptor(0, "Oz", channel_id="oz"),
-        ChannelDescriptor(1, "O1", channel_id="o1"),
+        ChannelDescriptor(0, "Oz", channel_id="oz", unit="µV"),
+        ChannelDescriptor(1, "O1", channel_id="o1", unit="μV"),
     ))
+    proc_ctx = ProcessingContext(parameters={"gain": 2}, resource_root=tmp_path, input_signal=signal)
     context = mp.get_context("spawn")
     incoming, outgoing = context.Pipe(duplex=False)
-    process = context.Process(target=_run_sdk_filter, args=({"gain": 2}, tmp_path, signal, outgoing))
+    process = context.Process(target=_run_sdk_filter, args=(proc_ctx, outgoing))
     try:
         process.start()
         outgoing.close()
         assert incoming.poll(15)
-        data, received = incoming.recv()
+        data, received, records = incoming.recv()
         process.join(timeout=15)
         assert process.exitcode == 0
         assert data == [[2.0, 2.0], [2.0, 2.0]]
         assert received == signal
+        assert received.sample_rate == 250.0 and type(received.sample_rate) is float
+        assert [c.unit for c in received.channels] == ["uV", "uV"]
+        assert records[0].samples.shape == (2, 3)
+        assert records[3].detail == "low snr"
+        assert records[5].action_id == "move_up"
     finally:
         if process.is_alive():
             process.terminate()
@@ -118,6 +155,208 @@ def test_sdk_inputs_work_across_spawn(tmp_path):
             process.close()
         incoming.close()
         outgoing.close()
+
+
+def test_minimal_abstract_method_subclasses_for_all_seven_roles(tmp_path):
+    from omnibci.application.plugin_management.identity import PluginSelection
+    from omnibci.infrastructure.plugin_management.catalog import PluginCatalog, PluginRoot
+    from omnibci.infrastructure.plugin_management.loader import PluginLoadError, PluginLoader
+    from omnibci.sdk import (
+        ChannelDescriptor, Decoder, Effector, EpochDetector, Filter, Paradigm,
+        PluginContext, ProcessingContext, SignalInfo, SignalSource, TriggerEmitter,
+    )
+
+    package = tmp_path / "minimal_roles"
+    package.mkdir()
+    (package / "trial.schema.json").write_text('{"type": "object", "additionalProperties": false, "properties": {}}', encoding="utf-8")
+    (package / "manifest.toml").write_text(dedent("""
+        manifest_version = 1
+
+        [package]
+        publisher = "example"
+        id = "minimal-roles"
+        version = "1.0.0"
+        api_version = "1"
+
+        [[contributions]]
+        id = "src"
+        kind = "acquisition"
+        display_name = "Min Source"
+        entrypoint = "roles:MinSource"
+
+        [[contributions]]
+        id = "det"
+        kind = "epoch_detector"
+        display_name = "Min Detector"
+        entrypoint = "roles:MinDetector"
+
+        [[contributions]]
+        id = "flt"
+        kind = "filter"
+        display_name = "Min Filter"
+        entrypoint = "roles:MinFilter"
+
+        [[contributions]]
+        id = "dec"
+        kind = "decoder"
+        display_name = "Min Decoder"
+        entrypoint = "roles:MinDecoder"
+
+        [[contributions]]
+        id = "par"
+        kind = "paradigm"
+        display_name = "Min Paradigm"
+        entrypoint = "roles:MinParadigm"
+        trial_schema = "trial.schema.json"
+
+        [[contributions]]
+        id = "trg"
+        kind = "trigger"
+        display_name = "Min Trigger"
+        entrypoint = "roles:MinTrigger"
+
+        [[contributions]]
+        id = "eff"
+        kind = "effector"
+        display_name = "Min Effector"
+        entrypoint = "roles:MinEffector"
+        [[contributions.actions]]
+        action_id = "go"
+        label = "Go"
+
+        [[contributions]]
+        id = "custom_dec"
+        kind = "decoder"
+        display_name = "Custom Param Decoder"
+        entrypoint = "roles:CustomParamDecoder"
+
+        [[contributions]]
+        id = "custom_eff"
+        kind = "effector"
+        display_name = "Custom Param Effector"
+        entrypoint = "roles:CustomParamEffector"
+        [[contributions.actions]]
+        action_id = "go"
+        label = "Go"
+
+        [[contributions]]
+        id = "failing_eff"
+        kind = "effector"
+        display_name = "Failing Effector"
+        entrypoint = "roles:FailingEffector"
+        [[contributions.actions]]
+        action_id = "go"
+        label = "Go"
+    """).strip(), encoding="utf-8")
+    (package / "roles.py").write_text(dedent("""
+        from omnibci.sdk import (
+            Decoder, Effector, EpochDetector, Filter, Paradigm, SignalSource, TriggerEmitter,
+        )
+
+        FAIL_CALLS = 0
+
+        class MinSource(SignalSource):
+            trigger_mode = "events"
+            async def connect(self): pass
+            async def observe(self): pass
+            async def start_stream(self): pass
+            async def read_chunk(self): return None
+            async def stop_stream(self): pass
+            async def disconnect(self): pass
+
+        class MinDetector(EpochDetector):
+            def detect(self, chunk): return ()
+
+        class MinFilter(Filter):
+            def apply(self, data, *, pre_trigger_data=None): return data
+
+        class MinDecoder(Decoder):
+            def decode(self, window, *, latest_raw_segment=None): return None
+
+        class MinParadigm(Paradigm):
+            def setup(self, *, renderer, trigger): pass
+            def present_trial(self, parameters): pass
+            def render_frame(self, elapsed_seconds): pass
+            def is_presenting(self): return False
+
+        class MinTrigger(TriggerEmitter):
+            def send(self, event_id): pass
+            def clear(self): pass
+
+        class MinEffector(Effector):
+            def execute(self, command): pass
+            def quiesce(self): pass
+
+        class CustomParamDecoder(Decoder):
+            def __init__(self, cfg):
+                self.received = cfg
+            def decode(self, window, *, latest_raw_segment=None): return None
+
+        class CustomParamEffector(Effector):
+            def __init__(self, cfg):
+                self.received = cfg
+            def execute(self, command): pass
+            def quiesce(self): pass
+
+        class FailingEffector(Effector):
+            def __init__(self, cfg):
+                global FAIL_CALLS
+                FAIL_CALLS += 1
+                raise ValueError("hardware port missing")
+            def execute(self, command): pass
+            def quiesce(self): pass
+    """).strip(), encoding="utf-8")
+
+    kinds = ("acquisition", "epoch_detector", "filter", "decoder", "paradigm", "trigger", "effector")
+    catalog = PluginCatalog({kind: lambda: [PluginRoot(package, "user", 0)] for kind in kinds})
+    signal = SignalInfo(sample_rate=250.0, channels=(ChannelDescriptor(0, "Oz", channel_id="ch-0"),))
+
+    def load(kind, cid, base, *, input_signal=None):
+        desc = catalog.resolve_selection(kind, PluginSelection("example.minimal-roles", cid, "1.0.0"))
+        kwargs = {"parameters": {}}
+        if input_signal is not None:
+            kwargs["input_signal"] = input_signal
+        return PluginLoader.instantiate(desc, base, **kwargs)
+
+    src = load("acquisition", "src", SignalSource)
+    assert src.resume_mode == "restart-only"
+    assert src.checkpoint() is None
+    with pytest.raises(NotImplementedError):
+        src.restore_checkpoint(None)
+
+    det = load("epoch_detector", "det", EpochDetector, input_signal=signal)
+    assert det.detect(None) == ()
+
+    flt = load("filter", "flt", Filter, input_signal=signal)
+    assert flt.setup() is None and flt.teardown() is None
+
+    dec = load("decoder", "dec", Decoder, input_signal=signal)
+    assert dec.setup() is None and dec.begin_epoch() is None and dec.teardown() is None
+    assert dec.should_decode(None) is True
+
+    par = load("paradigm", "par", Paradigm)
+    assert par.required_refresh_rate_hz is None
+    assert par.present_result({}) is None and par.teardown() is None
+
+    trg = load("trigger", "trg", TriggerEmitter)
+    assert trg.setup() is None and trg.teardown() is None
+
+    eff = load("effector", "eff", Effector)
+    assert eff.setup() is None and eff.teardown() is None
+
+    custom_dec = load("decoder", "custom_dec", Decoder, input_signal=signal)
+    assert type(custom_dec.received) is ProcessingContext
+    assert custom_dec.received.input_signal == signal
+
+    custom_eff = load("effector", "custom_eff", Effector)
+    assert type(custom_eff.received) is PluginContext
+
+    failing_desc = catalog.resolve_selection("effector", PluginSelection("example.minimal-roles", "failing_eff", "1.0.0"))
+    with pytest.raises(PluginLoadError, match="hardware port missing"):
+        PluginLoader.instantiate(failing_desc, Effector, parameters={})
+    import sys
+    failing_mod = sys.modules[custom_eff.__class__.__module__]
+    assert failing_mod.FAIL_CALLS == 1
 
 
 def test_paradigm_borrows_required_capabilities_only_during_setup():
@@ -131,7 +370,7 @@ def test_paradigm_borrows_required_capabilities_only_during_setup():
         assert parameters[name].default is inspect.Parameter.empty
     assert tuple(inspect.signature(Paradigm.teardown).parameters) == ("self",)
     assert tuple(inspect.signature(Paradigm.render_frame).parameters) == ("self", "elapsed_seconds")
-    assert len(sdk.__all__) == 18
+    assert len(sdk.__all__) == 29
     assert not hasattr(sdk, "FrameTiming")
 
 

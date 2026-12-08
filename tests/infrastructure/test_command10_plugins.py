@@ -61,8 +61,11 @@ def synthetic(target_id, rate=250, *, channels=3, delay=0.11, noise=0.2):
 
 
 def make_decoder(rate=250, channels=3, **parameters):
-    return Command10FBCCA(parameters={**DEFAULTS, **parameters}, resource_root=PACKAGE,
-                          input_signal=signal_info(rate, channels))
+    from omnibci.sdk import ProcessingContext
+    return Command10FBCCA(ProcessingContext(
+        parameters={**DEFAULTS, **parameters}, resource_root=PACKAGE,
+        input_signal=signal_info(rate, channels),
+    ))
 
 
 @pytest.fixture
@@ -211,8 +214,9 @@ def test_invalid_parameters_fail_before_setup(parameters):
 @pytest.mark.parametrize("metadata", [None, signal_info(199), signal_info(signal_type="eog"),
                                       signal_info(signal_type="unknown")])
 def test_incompatible_input_metadata_is_rejected(metadata):
-    with pytest.raises(ValueError):
-        Command10FBCCA(parameters=DEFAULTS, resource_root=PACKAGE, input_signal=metadata)
+    from omnibci.sdk import ProcessingContext
+    with pytest.raises((TypeError, ValueError)):
+        Command10FBCCA(ProcessingContext(parameters=DEFAULTS, resource_root=PACKAGE, input_signal=metadata))
 
 
 @pytest.mark.parametrize("data", [np.zeros(1000), np.zeros((2, 1000)), np.zeros((4, 1000)),

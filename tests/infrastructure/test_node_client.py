@@ -323,7 +323,7 @@ def test_running_node_rejects_missing_or_mismatched_digests_before_import_or_set
         f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('imported')\n"
         "from omnibci.sdk import Effector\n"
         "class Arm(Effector):\n"
-        "    def __init__(self, *, parameters, resource_root): pass\n"
+        "    def __init__(self, context): pass\n"
         "    def setup(self): pass\n"
         "    def execute(self, command): pass\n"
         "    def quiesce(self): pass\n"

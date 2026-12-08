@@ -39,7 +39,6 @@ class FakeDecoder(Decoder):
         target: int = 3,
         ready: bool = True,
     ):
-        super().__init__()
         self._complete = complete
         self._target = target
         self._ready = ready
@@ -316,6 +315,9 @@ class TestDecoding:
 
     def test_readiness_sees_accumulated_window_before_filters(self):
         class AddFilter(Filter):
+            def __init__(self):
+                pass
+
             def apply(self, data, *, pre_trigger_data):
                 return data + 10
 
@@ -344,19 +346,28 @@ class TestDecoding:
 
 
 # ---------------------------------------------------------------------------
-# Required decoder lifecycle.
+# Default decoder lifecycle hooks and required decode contract.
 # ---------------------------------------------------------------------------
 
-def test_decoder_must_implement_model_lifecycle_and_epoch_reset():
-    class MissingLifecycle(Decoder):
-        def should_decode(self, window):
-            return False
+def test_decoder_provides_default_lifecycle_hooks_and_requires_decode():
+    from omnibci.sdk import ProcessingContext
 
+    class MinimalDecoder(Decoder):
         def decode(self, window, *, latest_raw_segment):
             return None
 
-    with pytest.raises(TypeError, match="begin_epoch.*setup.*teardown"):
-        MissingLifecycle()
+    context = ProcessingContext(parameters={}, input_signal=prepared_signal(250), resource_root=Path(__file__).parent)
+    decoder = MinimalDecoder(context)
+    assert decoder.setup() is None
+    assert decoder.begin_epoch() is None
+    assert decoder.should_decode(np.zeros((1, 1))) is True
+    assert decoder.teardown() is None
+
+    class MissingDecode(Decoder):
+        pass
+
+    with pytest.raises(TypeError, match="decode"):
+        MissingDecode(context)
 
 
 @pytest.mark.parametrize("algorithm", ["cca", "fbcca"])
@@ -364,10 +375,11 @@ def test_classic40_prediction_matches_numpy_append_reference(algorithm):
     from omnibci.infrastructure.plugins.algorithms.decoders.classic40_cca.classic_40_cca import Classic40CCA
     from omnibci.infrastructure.plugins.algorithms.decoders.classic40_fbcca.classic_40_fbcca import Classic40FBCCA
 
+    from omnibci.sdk import ProcessingContext
     decoder_class = Classic40CCA if algorithm == "cca" else Classic40FBCCA
-    context = prepared_signal(250)
-    decoder = decoder_class(parameters={}, input_signal=context, resource_root=Path(__file__).parent)
-    reference_decoder = decoder_class(parameters={}, input_signal=context, resource_root=Path(__file__).parent)
+    context = ProcessingContext(parameters={}, input_signal=prepared_signal(250), resource_root=Path(__file__).parent)
+    decoder = decoder_class(context)
+    reference_decoder = decoder_class(context)
     decoder.setup()
     reference_decoder.setup()
     reference_decoder.begin_epoch()
@@ -405,6 +417,9 @@ def _window_chunk(window: np.ndarray) -> SignalChunk:
 
 
 class _ConstDecoder(Decoder):
+    def __init__(self):
+        pass
+
     def setup(self):
         pass
 
@@ -429,7 +444,6 @@ class _CaptureDecoder(Decoder):
         pass
 
     def __init__(self):
-        super().__init__()
         self.seen = None
 
     def should_decode(self, window):
@@ -516,7 +530,8 @@ class TestSignalProcessorPreTriggerSamples:
 class TestBaselineCorrectionFilter:
     def _filter(self):
         from omnibci.infrastructure.plugins.algorithms.filters.baseline_correction import BaselineCorrection
-        return BaselineCorrection(resource_root=Path(__file__).parent, parameters={}, input_signal=prepared_signal(250))
+        from omnibci.sdk import ProcessingContext
+        return BaselineCorrection(ProcessingContext(resource_root=Path(__file__).parent, parameters={}, input_signal=prepared_signal(250)))
 
     def test_subtracts_per_channel_baseline_mean(self):
         flt = self._filter()
@@ -552,4 +567,5 @@ class TestBaselineCorrectionInPipeline:
     @staticmethod
     def _make_filter():
         from omnibci.infrastructure.plugins.algorithms.filters.baseline_correction import BaselineCorrection
-        return BaselineCorrection(resource_root=Path(__file__).parent, parameters={}, input_signal=prepared_signal(250))
+        from omnibci.sdk import ProcessingContext
+        return BaselineCorrection(ProcessingContext(resource_root=Path(__file__).parent, parameters={}, input_signal=prepared_signal(250)))

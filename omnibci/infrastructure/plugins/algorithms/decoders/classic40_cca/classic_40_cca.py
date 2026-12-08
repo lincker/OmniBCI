@@ -8,8 +8,6 @@ Description:
 
 Copyright (c) 2025 by lincker, All Rights Reserved.
 '''
-from pathlib import Path
-from collections.abc import Mapping
 import math
 from typing import Optional
 
@@ -17,7 +15,7 @@ import numpy as np
 from numpy import typing as npt
 from sklearn.cross_decomposition import CCA as skCCA
 
-from omnibci.sdk import Decoder, Prediction, SignalInfo
+from omnibci.sdk import Decoder, Prediction, ProcessingContext, SignalInfo
 
 
 class Classic40CCA(Decoder):
@@ -51,11 +49,10 @@ class Classic40CCA(Decoder):
                 template_set.append(cos_sin_set)
             return template_set
 
-    def __init__(
-        self, *, parameters: Mapping[str, object], resource_root: Path,
-        input_signal: SignalInfo,
-    ) -> None:
-        super().__init__()
+    def __init__(self, context: ProcessingContext) -> None:
+        super().__init__(context)
+        parameters = context.parameters
+        input_signal = context.input_signal
         if not isinstance(input_signal, SignalInfo):
             raise ValueError("Classic40CCA requires input_signal.sample_rate")
         self.SAMPLE_RATE = input_signal.sample_rate

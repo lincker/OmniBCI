@@ -49,6 +49,9 @@ def test_valid_values_keep_precision_defaults_and_coordinates_outside_viewport()
 
 
 class _PresentationOnlyParadigm(Paradigm):
+    def __init__(self):
+        pass
+
     def setup(self, *, renderer, trigger):
         pass
 
@@ -90,13 +93,16 @@ def test_paradigm_with_both_required_methods_can_be_constructed():
 
 
 def test_complete_effector_can_be_constructed_and_executed():
+    from pathlib import Path
+    from omnibci.sdk import PluginContext
+
     class Device(Effector):
         def setup(self): pass
         def execute(self, command): self.command = command
         def quiesce(self): pass
         def teardown(self): pass
 
-    device = Device()
+    device = Device(PluginContext(parameters={}, resource_root=Path(".")))
     device.execute({"target_id": 3})
     assert device.command == {"target_id": 3}
 

@@ -35,7 +35,9 @@ marker = Path({str(marker)!r})
 marker.write_text(marker.read_text() + 'x' if marker.exists() else 'x')
 {body}
 class Driver(Effector):
-    def __init__(self, *, parameters, resource_root):
+    def __init__(self, context):
+        parameters = context.parameters
+        resource_root = context.resource_root
         {constructor}
     def setup(self): pass
     def execute(self, command): pass

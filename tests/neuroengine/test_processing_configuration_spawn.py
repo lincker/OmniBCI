@@ -73,7 +73,8 @@ class ValueDecoder(Decoder):
         pass
     def teardown(self):
         pass
-    def __init__(self, *, parameters, resource_root, input_signal):
+    def __init__(self, context):
+        parameters = context.parameters
         self.target = parameters["target"]
         self.root = Path(parameters["marker_dir"])
         (self.root / f"constructed-{self.target}").write_text("ready")

@@ -518,8 +518,9 @@ async def test_eof_boundary_separates_reads_without_waiting_for_processing(recon
     from omnibci.infrastructure.plugins.acquisition.file.reader import FileReader
     from tests.infrastructure.test_stream_drain import _Decoder, _processor
 
+    from omnibci.sdk import PluginContext
     raw = np.array([[10, 11, 12, 13], [1, 0, 0, 0]])
-    source = FileReader(parameters={"data_file_path": "test.cnt", "file_reader_chunk_size": 2}, resource_root=Path(__file__).parent)
+    source = FileReader(PluginContext(parameters={"data_file_path": "test.cnt", "file_reader_chunk_size": 2}, resource_root=Path(__file__).parent))
 
     async def read_chunk(*, start, end):
         return raw[:, start:end] if start < raw.shape[1] else None

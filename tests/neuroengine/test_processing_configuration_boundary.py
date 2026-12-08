@@ -19,6 +19,9 @@ from omnibci.shared.events import EventType
 
 
 class ValueDecoder(Decoder):
+    def __init__(self):
+        pass
+
     def setup(self):
         pass
 
@@ -52,6 +55,9 @@ class Multiply(Filter):
 
 
 class Markers(EpochDetector):
+    def __init__(self):
+        pass
+
     def detect(self, raw_data):
         return marker_boundaries(raw_data)
 

@@ -2,8 +2,6 @@
 # -*- coding: utf-8 -*-
 # @Author   : lincker <haolin.d.wu@gmail.com>
 # @Date     : 2025-11-12 10:47
-from pathlib import Path
-from collections.abc import Mapping
 import math
 from typing import Optional
 
@@ -11,15 +9,14 @@ import numpy as np
 from numpy import typing as npt
 from scipy.signal import cheby1, filtfilt
 
-from omnibci.sdk import Decoder, Prediction, SignalInfo
+from omnibci.sdk import Decoder, Prediction, ProcessingContext, SignalInfo
 
 
 class Classic40FBCCA(Decoder):
-    def __init__(
-        self, *, parameters: Mapping[str, object], resource_root: Path,
-        input_signal: SignalInfo,
-    ) -> None:
-        super().__init__()
+    def __init__(self, context: ProcessingContext) -> None:
+        super().__init__(context)
+        parameters = context.parameters
+        input_signal = context.input_signal
         self.FREQUENCY_SET = [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
                               8.2, 9.2, 10.2, 11.2, 12.2, 13.2, 14.2, 15.2,
                               8.4, 9.4, 10.4, 11.4, 12.4, 13.4, 14.4, 15.4,

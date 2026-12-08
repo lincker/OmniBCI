@@ -249,6 +249,12 @@ class TestResponseDtos:
         comparison = _schema(spec, "SourceExpectationsModel")["properties"]
         assert set(comparison) == {"status", "sample_rate", "channel_count"}
         assert set(comparison["status"]["enum"]) == {"unconfirmed", "matched", "mismatched", "unverified"}
+        rate_cmp = _schema(spec, "SampleRateComparisonModel")["properties"]
+        assert rate_cmp["actual"]["type"] == "number"
+        assert {item["type"] for item in rate_cmp["expected"]["anyOf"]} == {"number", "null"}
+        count_cmp = _schema(spec, "ChannelCountComparisonModel")["properties"]
+        assert count_cmp["actual"]["type"] == "integer"
+        assert {item["type"] for item in count_cmp["expected"]["anyOf"]} == {"integer", "null"}
         refresh = spec["paths"]["/api/v1/acquisition/metadata/refresh"]["post"]
         assert all(parameter["name"] != "profile_id" for parameter in refresh.get("parameters", []))
 

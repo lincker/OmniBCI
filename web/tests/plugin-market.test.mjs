@@ -54,7 +54,7 @@ test("offline Decoder guide downloads the executable starter and complete author
   assert.match(html, /omnibci-plugin package/);
   assert.match(html, /Session → Signal Processing → Decoder/);
   assert.match(html, /package\.engines\.omnibci/);
-  assert.doesNotMatch(html, /API 2|PluginContext|signal_input_contract|context\.|for_new_epoch|latest_samples|not version ranges/);
+  assert.doesNotMatch(html, /API 2|signal_input_contract|for_new_epoch|latest_samples|not version ranges/);
   assert.doesNotMatch(html, /href="https?:/);
 });
 

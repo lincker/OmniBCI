@@ -5,20 +5,17 @@ Selecting ``omnibci.logger/default`` in the Actuation module exercises the full
 closed loop (TrialCompleted → ActuationCommand → execute → ActuationAck)
 without any device attached: each command is simply logged.
 """
-from pathlib import Path
 import logging
 from typing import Mapping
 
-from omnibci.sdk import Effector
+from omnibci.sdk import Effector, PluginContext
 
 logger = logging.getLogger(__name__)
 
 
 class LogEffector(Effector):
 
-    def __init__(
-        self, *, parameters: Mapping[str, object], resource_root: Path,
-    ) -> None:
+    def __init__(self, context: PluginContext) -> None:
         pass
 
     def setup(self) -> None:

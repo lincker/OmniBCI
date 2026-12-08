@@ -21,6 +21,7 @@ from omnibci.application.plugin_management.packages import PackageReference, Plu
 from omnibci.application.plugin_management.schema import PluginSchemaError, validate_parameters
 from omnibci.application.plugin_management.catalog import PluginConfiguration, PluginConfigurationCatalog
 from omnibci.domain.channel_mapping import ProcessingInput
+from omnibci.domain.signal_info import positive_finite_float
 from omnibci.domain.target_mapping import TargetMapping
 
 
@@ -41,13 +42,19 @@ def _validate_source_parameters(binding: ProfileBinding) -> None:
     """Validate experiment expectations when the source profile declares them."""
     if binding.slot != "acquisition.source":
         return
-    for key in ("sample_rate", "channel_count"):
-        if key not in binding.parameters:
-            continue
-        value = binding.parameters.get(key)
+    if "sample_rate" in binding.parameters:
+        try:
+            positive_finite_float(
+                binding.parameters.get("sample_rate"),
+                "acquisition.source.parameters.sample_rate",
+            )
+        except ValueError as exc:
+            raise PluginSchemaError(str(exc)) from exc
+    if "channel_count" in binding.parameters:
+        value = binding.parameters.get("channel_count")
         if type(value) is not int or value <= 0:
             raise PluginSchemaError(
-                f"acquisition.source.parameters.{key} must be a positive integer"
+                "acquisition.source.parameters.channel_count must be a positive integer"
             )
 
 

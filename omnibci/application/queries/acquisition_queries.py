@@ -15,7 +15,7 @@ class AcquisitionStatusResult:
     connected: bool
     streaming: bool
     source: Optional[str] = None
-    sample_rate: Optional[int] = None
+    sample_rate: Optional[float] = None
     channel_count: Optional[int] = None
     metadata_available: bool = False
     metadata_provenance: Optional[str] = None

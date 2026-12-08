@@ -10,7 +10,12 @@ import numpy as np
 import pytest
 
 from omnibci.domain.ports.acquisition import SignalSource
+from omnibci.sdk import PluginContext
 from omnibci.infrastructure.plugin_management.catalog import PluginCatalog
+
+
+def _ctx(parameters=None):
+    return PluginContext(parameters={} if parameters is None else parameters, resource_root=Path(__file__).parent)
 from omnibci.infrastructure.plugin_management.loader import PluginLoader
 from omnibci.infrastructure.plugins.acquisition.neuroscan.curry8.trigger import Curry8Trigger
 from omnibci.infrastructure.plugins.acquisition.neuroscan.scan45 import scan45
@@ -20,7 +25,7 @@ from tests.plugin_configuration_helpers import builtin_selection
 
 @pytest.mark.asyncio
 async def test_metadata_is_unsupported_text_while_output_description_uses_configuration():
-    reader = scan45.Scan45DataReader(parameters={"channel_count": 33, "sample_rate": 500}, resource_root=Path(__file__).parent)
+    reader = scan45.Scan45DataReader(_ctx({"channel_count": 33, "sample_rate": 500}))
     reader._load_package = AsyncMock()
 
     reader._is_connected = True
@@ -46,7 +51,7 @@ def packet(channels, events):
 
 @pytest.mark.parametrize("channels", [2, 9, 10, 33, 65])
 def test_decode_uses_configured_frame_width_and_final_event_row(channels):
-    reader = scan45.Scan45DataReader(parameters={"channel_count": channels}, resource_root=Path(__file__).parent)
+    reader = scan45.Scan45DataReader(_ctx({"channel_count": channels}))
     body, eeg = packet(channels, [0, 7, 7, 0, 9])
     header = scan45.Scan45Message.Header("DATA", 2, 2, len(body))
 
@@ -59,7 +64,7 @@ def test_decode_uses_configured_frame_width_and_final_event_row(channels):
 
 @pytest.mark.parametrize("channels", [2, 10, 33])
 def test_event_samples_are_preserved_across_packets(channels):
-    reader = scan45.Scan45DataReader(parameters={"channel_count": channels}, resource_root=Path(__file__).parent)
+    reader = scan45.Scan45DataReader(_ctx({"channel_count": channels}))
     first, _ = packet(channels, [7, 7])
     second, _ = packet(channels, [7, 8, 9, 0, 7, 8, 0, 8])
 
@@ -68,7 +73,7 @@ def test_event_samples_are_preserved_across_packets(channels):
 
 
 def test_event_run_preserves_all_nonzero_values():
-    reader = scan45.Scan45DataReader(parameters={"channel_count": 3}, resource_root=Path(__file__).parent)
+    reader = scan45.Scan45DataReader(_ctx({"channel_count": 3}))
     body, eeg = packet(3, [0, 7, 7, 8, 9, 0, 8])
 
     decoded = reader._unpack_int32_eeg(body)
@@ -77,9 +82,9 @@ def test_event_run_preserves_all_nonzero_values():
     np.testing.assert_array_equal(decoded[-1], [0, 7, 7, 8, 9, 0, 8])
 
 
-@pytest.mark.parametrize("kwargs", [{"parameters": {}}])
-def test_explicit_default_retains_ten_channel_layout(kwargs):
-    reader = scan45.Scan45DataReader(**kwargs, resource_root=Path(__file__).parent)
+@pytest.mark.parametrize("parameters", [{}])
+def test_explicit_default_retains_ten_channel_layout(parameters):
+    reader = scan45.Scan45DataReader(_ctx(parameters))
     body, eeg = packet(10, [0, 7])
     decoded = reader._unpack_int32_eeg(body)
 
@@ -91,18 +96,18 @@ def test_explicit_default_retains_ten_channel_layout(kwargs):
 @pytest.mark.parametrize("channels", [None, True, False, 0, 1, -1, 3.5, "33"])
 def test_invalid_channel_count_rejected_before_connecting(channels):
     with pytest.raises(ValueError, match="channel_count"):
-        scan45.Scan45DataReader(parameters={"channel_count": channels}, resource_root=Path(__file__).parent)
+        scan45.Scan45DataReader(_ctx({"channel_count": channels}))
 
 
 @pytest.mark.parametrize("body", [b"", bytes(3), bytes(8), bytes(15), bytes(17)])
 def test_malformed_frame_is_rejected(body):
-    reader = scan45.Scan45DataReader(parameters={"channel_count": 4}, resource_root=Path(__file__).parent)
+    reader = scan45.Scan45DataReader(_ctx({"channel_count": 4}))
     with pytest.raises(ValueError, match="complete samples of 4 channels"):
         reader._unpack_int32_eeg(body)
 
 
 def test_packet_header_size_must_match_body():
-    reader = scan45.Scan45DataReader(parameters={"channel_count": 4}, resource_root=Path(__file__).parent)
+    reader = scan45.Scan45DataReader(_ctx({"channel_count": 4}))
     header = scan45.Scan45Message.Header("DATA", 2, 2, 32)
     with pytest.raises(ValueError, match="body length"):
         reader._parse_body_data(header, bytes(16))
@@ -110,23 +115,22 @@ def test_packet_header_size_must_match_body():
 
 @pytest.mark.parametrize("format_code,error", [(1, NotImplementedError), (3, ValueError)])
 def test_unsupported_data_format_fails_explicitly(format_code, error):
-    reader = scan45.Scan45DataReader(parameters={"channel_count": 4}, resource_root=Path(__file__).parent)
+    reader = scan45.Scan45DataReader(_ctx({"channel_count": 4}))
     header = scan45.Scan45Message.Header("DATA", 2, format_code, 16)
     with pytest.raises(error):
         reader._parse_body_data(header, bytes(16))
 
 
 def test_scan45_reader_explicit_parameters_and_defaults():
-    reader = scan45.Scan45DataReader(
-        parameters={"DATA_PROVIDER_IP": "192.0.2.8", "DATA_PROVIDER_PORT": 9001, "sample_rate": 500},
-        resource_root=Path(__file__).parent,
-    )
-    default_reader = scan45.Scan45DataReader(parameters={}, resource_root=Path(__file__).parent)
+    reader = scan45.Scan45DataReader(_ctx(
+        {"DATA_PROVIDER_IP": "192.0.2.8", "DATA_PROVIDER_PORT": 9001, "sample_rate": 500},
+    ))
+    default_reader = scan45.Scan45DataReader(_ctx())
 
     assert (reader.data_provider_ip, reader.data_provider_port) == ("192.0.2.8", 9001)
     assert reader.reader is None and reader.writer is None
     assert (default_reader.data_provider_ip, default_reader.data_provider_port) == ("127.0.0.1", 4000)
-    with pytest.raises(TypeError, match="parameters"):
+    with pytest.raises(TypeError, match="context"):
         scan45.Scan45DataReader()
 
 
@@ -171,7 +175,7 @@ def test_scan45_trigger_uses_configured_address_and_sends_events(
     monkeypatch.setattr(support_module, "PParallelInpOut", port_class)
     monkeypatch.setattr(ctypes, "windll", Mock(), raising=False)
     monkeypatch.setattr(sys, "platform", "win32")
-    trigger = driver_module.Scan45Trigger(parameters={"parallel_port_address": configured_address}, resource_root=Path(__file__).parent)
+    trigger = driver_module.Scan45Trigger(_ctx({"parallel_port_address": configured_address}))
 
     trigger.setup()
     trigger.clear()
@@ -193,8 +197,8 @@ def test_scan45_trigger_rejects_missing_address_before_opening_port(monkeypatch,
     monkeypatch.setattr(driver_module.Scan45Trigger, "_set_parallel_port", open_port)
     monkeypatch.setattr(driver_module.Scan45Trigger, "clear", Mock())
 
-    with pytest.raises(TypeError, match="parameters"):
-        driver_module.Scan45Trigger(resource_root=Path(__file__).parent)
+    with pytest.raises(TypeError, match="context"):
+        driver_module.Scan45Trigger()
 
     open_port.assert_not_called()
 
@@ -210,7 +214,7 @@ def test_scan45_trigger_rejects_invalid_address_before_opening_port(monkeypatch,
     monkeypatch.setattr(driver_module.Scan45Trigger, "clear", Mock())
 
     with pytest.raises(ValueError):
-        driver_module.Scan45Trigger(parameters={"parallel_port_address": address}, resource_root=Path(__file__).parent)
+        driver_module.Scan45Trigger(_ctx({"parallel_port_address": address}))
 
     open_port.assert_not_called()
 
@@ -218,7 +222,7 @@ def test_scan45_trigger_rejects_invalid_address_before_opening_port(monkeypatch,
 @pytest.mark.parametrize("implementation", [Curry8Trigger, Scan45Trigger])
 def test_constructor_and_partial_teardown_need_no_device(implementation, monkeypatch):
     monkeypatch.setattr("sys.platform", "linux")
-    output = implementation(parameters={}, resource_root=Path(__file__).parent)
+    output = implementation(_ctx())
     assert output.teardown() is None
     with pytest.raises(RuntimeError, match="Windows"):
         output.setup()
@@ -233,7 +237,7 @@ def test_driver_is_acquired_only_in_setup_and_cannot_send_after_teardown(impleme
     monkeypatch.setattr("sys.platform", "win32")
     monkeypatch.setattr(ctypes, "WinDLL", load, raising=False)
     monkeypatch.setattr(Scan45Trigger, "_set_parallel_port", load)
-    output = implementation(parameters={}, resource_root=Path(__file__).parent)
+    output = implementation(_ctx())
     load.assert_not_called()
     assert output.setup() is None
     assert load.call_count == 1
@@ -249,7 +253,7 @@ def test_scan45_invalid_markers_never_reach_driver(event, monkeypatch):
     driver = Mock()
     monkeypatch.setattr("sys.platform", "win32")
     monkeypatch.setattr(Scan45Trigger, "_set_parallel_port", lambda *args: driver)
-    output = Scan45Trigger(parameters={}, resource_root=Path(__file__).parent)
+    output = Scan45Trigger(_ctx())
     output.setup()
     driver.setData.reset_mock()
     with pytest.raises(ValueError, match="0.*255"):
