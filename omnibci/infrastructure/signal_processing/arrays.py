@@ -11,7 +11,13 @@ def readonly(data: np.ndarray) -> np.ndarray:
 
 
 def matrix(data, name: str, *, channels=None, shape=None) -> np.ndarray:
-    if not isinstance(data, np.ndarray) or data.ndim != 2 or data.dtype.kind not in "iuf":
+    if (
+        not isinstance(data, np.ndarray)
+        or isinstance(data, np.ma.MaskedArray)
+        or data.ndim != 2
+        or data.dtype.kind not in "iuf"
+        or data.dtype.itemsize > 8
+    ):
         raise TypeError(f"{name} must be a two-dimensional real numeric array")
     if (channels is not None and data.shape[0] != channels
             or shape is not None and data.shape != shape):

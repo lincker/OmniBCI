@@ -102,12 +102,12 @@ def _run_sdk_filter(context, output):
             self.gain = ctx.parameters["gain"]
             self.input_signal = ctx.input_signal
 
-        def apply(self, data, *, pre_trigger_data):
+        def apply(self, data, info):
             return data * self.gain
 
     plugin = GainFilter(context)
     plugin.setup()
-    data = plugin.apply(np.ones((2, 2)), pre_trigger_data=None)
+    data = plugin.apply(np.ones((2, 2)), FilterInfo(pre_trigger_data=np.zeros((2, 0))))
     plugin.teardown()
     chunk = SourceChunk(samples=np.ones((2, 3), dtype=np.float32), events=np.array([0, 1, 0], dtype=np.int64))
     records = (
@@ -268,10 +268,10 @@ def test_minimal_abstract_method_subclasses_for_all_seven_roles(tmp_path):
             def detect(self, chunk): return ()
 
         class MinFilter(Filter):
-            def apply(self, data, *, pre_trigger_data=None): return data
+            def apply(self, data, info): return data
 
         class MinDecoder(Decoder):
-            def decode(self, window, *, latest_raw_segment=None): return None
+            def decode(self, window, info): return None
 
         class MinParadigm(Paradigm):
             def setup(self, *, renderer, trigger): pass
@@ -290,7 +290,7 @@ def test_minimal_abstract_method_subclasses_for_all_seven_roles(tmp_path):
         class CustomParamDecoder(Decoder):
             def __init__(self, cfg):
                 self.received = cfg
-            def decode(self, window, *, latest_raw_segment=None): return None
+            def decode(self, window, info): return None
 
         class CustomParamEffector(Effector):
             def __init__(self, cfg):

@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock, call
 import numpy as np
 import pytest
 
-from omnibci.domain.ports.acquisition import SignalSource
+from omnibci.domain.ports.acquisition import SignalSource, SourceChunk
 from omnibci.sdk import PluginContext
 from omnibci.infrastructure.plugin_management.catalog import PluginCatalog
 
@@ -33,8 +33,8 @@ async def test_metadata_is_unsupported_text_while_output_description_uses_config
     assert metadata.native_text == "Device metadata retrieval is not implemented for Scan45."
     descriptor = metadata.signal_info
     assert descriptor.signal_channel_count == 32
-    assert descriptor.output_row_count == 33
-    assert descriptor.sample_rate == 500
+    assert not hasattr(descriptor, "output_row_count")
+    assert descriptor.sample_rate == 500.0
     assert metadata.provenance == "user-declared"
     reader._load_package.assert_not_awaited()
 
@@ -57,9 +57,11 @@ def test_decode_uses_configured_frame_width_and_final_event_row(channels):
 
     decoded = reader._parse_body_data(header, body)
 
-    assert decoded.shape == (channels, 5)
-    np.testing.assert_array_equal(decoded[:-1], eeg)
-    np.testing.assert_array_equal(decoded[-1], [0, 7, 7, 0, 9])
+    assert isinstance(decoded, SourceChunk)
+    assert decoded.samples.shape == (channels - 1, 5)
+    np.testing.assert_array_equal(decoded.samples, eeg)
+    np.testing.assert_array_equal(decoded.events, [0, 7, 7, 0, 9])
+    assert decoded.events.dtype == np.int64
 
 
 @pytest.mark.parametrize("channels", [2, 10, 33])
@@ -68,8 +70,8 @@ def test_event_samples_are_preserved_across_packets(channels):
     first, _ = packet(channels, [7, 7])
     second, _ = packet(channels, [7, 8, 9, 0, 7, 8, 0, 8])
 
-    np.testing.assert_array_equal(reader._unpack_int32_eeg(first)[-1], [7, 7])
-    np.testing.assert_array_equal(reader._unpack_int32_eeg(second)[-1], [7, 8, 9, 0, 7, 8, 0, 8])
+    np.testing.assert_array_equal(reader._unpack_int32_eeg(first).events, [7, 7])
+    np.testing.assert_array_equal(reader._unpack_int32_eeg(second).events, [7, 8, 9, 0, 7, 8, 0, 8])
 
 
 def test_event_run_preserves_all_nonzero_values():
@@ -78,8 +80,8 @@ def test_event_run_preserves_all_nonzero_values():
 
     decoded = reader._unpack_int32_eeg(body)
 
-    np.testing.assert_array_equal(decoded[:-1], eeg)
-    np.testing.assert_array_equal(decoded[-1], [0, 7, 7, 8, 9, 0, 8])
+    np.testing.assert_array_equal(decoded.samples, eeg)
+    np.testing.assert_array_equal(decoded.events, [0, 7, 7, 8, 9, 0, 8])
 
 
 @pytest.mark.parametrize("parameters", [{}])
@@ -89,8 +91,8 @@ def test_explicit_default_retains_ten_channel_layout(parameters):
     decoded = reader._unpack_int32_eeg(body)
 
     assert reader.channel_count == 10
-    np.testing.assert_array_equal(decoded[:-1], eeg)
-    np.testing.assert_array_equal(decoded[-1], [0, 7])
+    np.testing.assert_array_equal(decoded.samples, eeg)
+    np.testing.assert_array_equal(decoded.events, [0, 7])
 
 
 @pytest.mark.parametrize("channels", [None, True, False, 0, 1, -1, 3.5, "33"])

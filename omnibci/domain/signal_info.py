@@ -117,14 +117,6 @@ class SignalInfo:
     def signal_channel_count(self) -> int:
         return len(self.channels)
 
-    @property
-    def trigger_row_index(self) -> int:
-        return len(self.channels)
-
-    @property
-    def output_row_count(self) -> int:
-        return len(self.channels) + 1
-
     def to_dict(self) -> dict:
         return {"sample_rate": self.sample_rate,
                 "channels": [channel.to_dict() for channel in self.channels]}

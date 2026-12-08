@@ -11,7 +11,7 @@ from omnibci.application.plugin_management.identity import PluginSelection
 from omnibci.infrastructure.plugin_management.loader import PluginLoadError, PluginLoader
 from omnibci.infrastructure.plugin_management.installer import PluginPackageInstaller
 from omnibci.infrastructure.plugin_management.catalog import PluginCatalog, PluginRoot
-from omnibci.sdk import Decoder
+from omnibci.sdk import DecodeInfo, Decoder
 
 
 STARTER = Path(__file__).resolve().parents[2] / "examples" / "decoder_plugin"
@@ -55,8 +55,8 @@ def test_starter_installs_and_decodes_mapped_named_input(descriptor):
     # Oz was source row 0 and is mapped row 1. The unrelated row has the opposite sign.
     window = np.array([[-100.0] * 4, [2.0] * 4])
     assert decoder.should_decode(window)
-    assert decoder.decode(window, latest_raw_segment=window[:, -1:]).target_id == 1
-    assert decoder.decode(-window, latest_raw_segment=-window[:, -1:]).target_id == 2
+    assert decoder.decode(window, DecodeInfo(is_final=False)).target_id == 1
+    assert decoder.decode(-window, DecodeInfo(is_final=False)).target_id == 2
     decoder.teardown()
 
 
@@ -66,9 +66,9 @@ def test_starter_declines_forced_short_and_nonfinite_windows(descriptor):
     decoder.begin_epoch()
     short = np.ones((1, 3))
     assert not decoder.should_decode(short)
-    assert decoder.decode(short, latest_raw_segment=short) is None
+    assert decoder.decode(short, DecodeInfo(is_final=True)) is None
     invalid = np.full((1, 4), np.nan)
-    assert decoder.decode(invalid, latest_raw_segment=invalid) is None
+    assert decoder.decode(invalid, DecodeInfo(is_final=True)) is None
     decoder.teardown()
 
 

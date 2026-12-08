@@ -405,12 +405,16 @@ async def test_curry_unknown_types_require_processing_declaration_before_builtin
     decoder.begin_epoch()
     times = np.arange(501) / source.sample_rate
     signal = np.sin(2 * np.pi * 8 * times)
-    chunk = SignalChunk(123, 1, np.vstack((np.zeros(501), signal, np.zeros(501))))
+    from omnibci.sdk import DecodeInfo, SourceChunk
+    chunk = SignalChunk(123, 1, SourceChunk(
+        samples=np.vstack((np.zeros(501), signal)),
+        events=np.zeros(501, dtype=np.int64),
+    ))
     mapped = plan.apply(chunk)
     np.testing.assert_array_equal(mapped.data[0], signal)
     np.testing.assert_array_equal(mapped.triggers, chunk.triggers)
     assert decoder.should_decode(mapped.data)
-    assert decoder.decode(mapped.data, latest_raw_segment=mapped.data[:, -1:]).target_id == 1
+    assert decoder.decode(mapped.data, DecodeInfo(is_final=False)).target_id == 1
     decoder.teardown()
     assert all(channel.signal_type == "unknown" for channel in source.channels)
     assert "channel_types" not in raw_metadata

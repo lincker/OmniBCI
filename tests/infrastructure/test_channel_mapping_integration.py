@@ -134,7 +134,7 @@ async def test_cnt_processing_attaches_independently_and_rejects_stale_connectio
         await asyncio.to_thread(container.acquisition_service.handle_start_stream, StartStreamCommand())
         observed_plan = active_plan()
         assert observed_plan["source"]["sample_rate"] == metadata["descriptor"]["sample_rate"]
-        assert ResolvedSignalPlan.from_dict(observed_plan).source.output_row_count == metadata["descriptor"]["output_row_count"]
+        assert ResolvedSignalPlan.from_dict(observed_plan).source.signal_channel_count == metadata["descriptor"]["signal_channel_count"]
         await asyncio.to_thread(container.acquisition_service.handle_stop_stream, StopStreamCommand())
         assert profiles.repository.list_profiles("acquisition") == []
 
@@ -169,9 +169,9 @@ async def test_cnt_processing_attaches_independently_and_rejects_stale_connectio
         assert all(channel.get("reference") is None for channel in plan["output_channels"])
         assert original_receipt["connection_id"] == metadata["connection_id"]
         assert plan["source_indices"] == [8, 0]
-        raw = np.arange(30, dtype=float).reshape(10, 3)
-        raw[-1] = [0, 1, 255]
-        chunk = SignalChunk(timestamp=1, sequence_id=7, raw_data=raw)
+        from omnibci.domain.ports.acquisition import SourceChunk
+        raw = np.arange(27, dtype=float).reshape(9, 3)
+        chunk = SignalChunk(timestamp=1, sequence_id=7, chunk=SourceChunk(samples=raw, events=np.array([0, 1, 255], dtype=np.int64)))
         mapped = ResolvedSignalPlan.from_dict(plan).apply(chunk)
         np.testing.assert_array_equal(mapped.data[0], raw[8])
         np.testing.assert_array_equal(mapped.triggers, chunk.triggers)

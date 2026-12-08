@@ -80,7 +80,7 @@ class ValueDecoder(Decoder):
         (self.root / f"constructed-{self.target}").write_text("ready")
     def should_decode(self, data):
         return False
-    def decode(self, data, *, latest_raw_segment):
+    def decode(self, data, info):
         return Prediction(self.target)
     def begin_epoch(self):
         (self.root / f"epoch-{self.target}").write_text("ready")
@@ -131,18 +131,19 @@ class ValueDecoder(Decoder):
         data.put(ProcessingInputStart("attach", SignalPreparationReceipt.from_value(receipt), 0))
         attached = _event(events, EventType.CommandResult, lambda event: event.data.command_id == "attach")
         assert attached.ok, attached.message
-        data.put(SignalChunk(1, 1, np.array([[1., 1., 1.], [7., 0., 0.]])))
+        from omnibci.domain.ports.acquisition import SourceChunk
+        data.put(SignalChunk(1, 1, SourceChunk(samples=np.array([[1., 1., 1.]]), events=np.array([7, 0, 0], dtype=np.int64))))
         _wait_file(markers / "epoch-1")
         commands.put((SignalProcessorCommand.stage_configuration, CommandRequest("update", {
             "settings_snapshot": replacement, "expected_revision": "a" * 64, "generation": "run", "engine_revision": "b" * 64, "boundary": "trial",
         })))
         _wait_file(markers / "constructed-2")
-        data.put(SignalChunk(2, 2, np.array([[1., 1., 1.], [0., 9., 0.]])))
+        data.put(SignalChunk(2, 2, SourceChunk(samples=np.array([[1., 1., 1.]]), events=np.array([0, 9, 0], dtype=np.int64))))
         old_trial = _event(events, EventType.TrialCompleted)
         assert old_trial.processing_revision == "a" * 64 and old_trial.classification.target_id == 1
         receipt = _event(events, EventType.CommandResult, lambda event: event.data.command_id == "update")
         assert receipt.ok and receipt.data["applied_revision"] == "c" * 64
-        data.put(SignalChunk(3, 3, np.array([[1., 1., 1.], [0., 11., 0.]])))
+        data.put(SignalChunk(3, 3, SourceChunk(samples=np.array([[1., 1., 1.]]), events=np.array([0, 11, 0], dtype=np.int64))))
         new_trial = _event(events, EventType.TrialCompleted)
         assert new_trial.processing_revision == "c" * 64 and new_trial.classification.target_id == 2
         assert old_trial.generation == new_trial.generation == "run"

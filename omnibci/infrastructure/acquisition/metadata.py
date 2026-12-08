@@ -1,7 +1,5 @@
 """Describe the adapter's normalized output independently of raw source fields."""
-from math import isfinite
-
-from omnibci.domain.signal_info import SignalInfo, ChannelDescriptor
+from omnibci.domain.signal_info import ChannelDescriptor, SignalInfo, positive_finite_float
 
 
 def signal_info(
@@ -13,10 +11,8 @@ def signal_info(
     channel_units: list[str | None] | tuple[str | None, ...] | None = None,
     channel_ids: list[str] | tuple[str, ...] | None = None,
 ) -> SignalInfo:
-    """Describe adapter output, whose final row contains trigger events."""
-    if (isinstance(sample_rate, bool) or not isinstance(sample_rate, (int, float))
-            or not isfinite(sample_rate) or sample_rate <= 0 or int(sample_rate) != sample_rate):
-        raise ValueError("Source metadata requires a positive integer sample rate")
+    """Describe adapter signal channels with a positive finite sample rate."""
+    normalized_rate = positive_finite_float(sample_rate, "sample_rate")
     if type(signal_channel_count) is not int or signal_channel_count < 1:
         raise ValueError("Source metadata requires a positive integer signal channel count")
     names = channel_labels or []
@@ -44,5 +40,5 @@ def signal_info(
             signal_type=types[index], unit=units[index],
         ))
     return SignalInfo(
-        sample_rate=int(sample_rate), channels=tuple(channels),
+        sample_rate=normalized_rate, channels=tuple(channels),
     )

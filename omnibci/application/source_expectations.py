@@ -7,7 +7,7 @@ def compare_source_expectations(binding: dict | None, metadata: dict) -> dict:
     parameters = (binding or {}).get("parameters", {})
     values = {
         "sample_rate": {"expected": parameters.get("sample_rate"), "actual": info.sample_rate},
-        "channel_count": {"expected": parameters.get("channel_count"), "actual": info.output_row_count},
+        "channel_count": {"expected": parameters.get("channel_count"), "actual": info.signal_channel_count + 1},
     }
     if metadata["provenance"] not in {"device-reported", "file-reported"}:
         status = "unverified"

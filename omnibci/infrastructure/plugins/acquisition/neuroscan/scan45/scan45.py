@@ -11,7 +11,15 @@ from enum import IntEnum
 
 import numpy as np
 
-from omnibci.sdk import ChannelDescriptor, PluginContext, SignalInfo, SignalSource, SourceObservation, TriggerEmitter
+from omnibci.sdk import (
+    ChannelDescriptor,
+    PluginContext,
+    SignalInfo,
+    SignalSource,
+    SourceChunk,
+    SourceObservation,
+    TriggerEmitter,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -202,7 +210,7 @@ class Scan45DataReader(SignalSource):
         await self.writer.drain()
         self._is_streaming = False
 
-    async def read_chunk(self):
+    async def read_chunk(self) -> SourceChunk:
         # load 1 package data and unpack it
         header, body = await self._load_package()
         if header.ID == 'DATA' and header.code == 2:
@@ -240,7 +248,7 @@ class Scan45DataReader(SignalSource):
             raise NotImplementedError('16 bit data parse method not implemented')
         raise ValueError(f"Unsupported Scan45 data format: {header.request}")
 
-    def _unpack_int32_eeg(self, data: bytes):
+    def _unpack_int32_eeg(self, data: bytes) -> SourceChunk:
         n_channels = self.channel_count
         if not data or len(data) % (4 * n_channels):
             raise ValueError(f"Scan45 packet must contain complete samples of {n_channels} channels")
@@ -248,10 +256,10 @@ class Scan45DataReader(SignalSource):
         iterable = (int.from_bytes(data[4 * x: 4 * x + 4], byteorder='little') if x % n_channels != n_channels - 1 else
                     int.from_bytes(data[4 * x: 4 * x + 1], byteorder='little', signed=False)
                     for x in range(0, int32_count))
-        int_data = np.fromiter(iterable, int)
+        int_data = np.fromiter(iterable, np.int64)
         n_samples = len(int_data) // n_channels
         packet = np.reshape(int_data, (n_channels, n_samples), order='F')
-        return packet
+        return SourceChunk(samples=packet[:-1, :].copy(), events=packet[-1, :].copy())
 
 
 class Scan45Trigger(TriggerEmitter):

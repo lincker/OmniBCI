@@ -10,6 +10,7 @@ from omnibci.domain.signal_info import (
     record,
     sequence,
 )
+from omnibci.domain.ports.acquisition import SourceChunk
 from omnibci.domain.signal import SignalChunk
 
 
@@ -120,9 +121,11 @@ class ResolvedSignalPlan:
         return not self.requires_data_mapping and self.output_channels == self.source.channels
 
     def apply(self, chunk: SignalChunk) -> SignalChunk:
-        rows = [*self.source_indices, self.source.trigger_row_index]
-        return SignalChunk(timestamp=chunk.timestamp, sequence_id=chunk.sequence_id,
-                           raw_data=chunk.raw_data[rows, :])
+        return SignalChunk(
+            timestamp=chunk.timestamp,
+            sequence_id=chunk.sequence_id,
+            chunk=SourceChunk(samples=chunk.samples[list(self.source_indices), :], events=chunk.events),
+        )
 
     def to_dict(self, *, include_fingerprint: bool = True) -> dict:
         result = {

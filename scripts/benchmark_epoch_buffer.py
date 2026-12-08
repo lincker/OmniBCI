@@ -26,25 +26,19 @@ _root = str(Path(__file__).resolve().parents[1])
 if _root not in sys.path:
     sys.path.insert(0, _root)
 
-from omnibci.domain.ports.algorithm import Decoder
+from omnibci.domain.ports.acquisition import SourceChunk
+from omnibci.domain.ports.algorithm import DecodeInfo, Decoder
+from omnibci.domain.ports.context import ProcessingContext
 from omnibci.domain.signal import SignalChunk
+from omnibci.domain.signal_info import ChannelDescriptor, SignalInfo
 from omnibci.infrastructure.signal_processing.epoch.epoch_processor import EpochProcessor
 
 
 class WaitingDecoder(Decoder):
-    def setup(self):
-        pass
-
-    def begin_epoch(self):
-        pass
-
-    def teardown(self):
-        pass
-
     def should_decode(self, window):
         return False
 
-    def decode(self, window, *, latest_raw_segment):
+    def decode(self, window, info: DecodeInfo):
         return None
 
 
@@ -52,7 +46,6 @@ class AppendReference(EpochProcessor):
     """Original append methods; all other processor behavior stays identical."""
 
     def append_chunk(self, chunk):
-        self._current_chunk_data = chunk.data
         self._epoch_data = np.append(self._epoch_data, chunk.data, axis=1)
         self._pending_decode = True
 
@@ -60,13 +53,20 @@ class AppendReference(EpochProcessor):
         if index < 0:
             raise ValueError(f"Invalid slice index: {index}")
         data_slice = chunk.data[:, :index]
-        self._current_chunk_data = data_slice
         self._epoch_data = np.append(self._epoch_data, data_slice, axis=1)
         self._pending_decode = True
 
 
-def run(processor_class, chunks):
-    decoder = WaitingDecoder()
+def _decoder_context(channels: int) -> ProcessingContext:
+    signal = SignalInfo(
+        sample_rate=1000.0,
+        channels=tuple(ChannelDescriptor(i, f"CH{i + 1}", channel_id=f"channel-{i}") for i in range(channels)),
+    )
+    return ProcessingContext(parameters={}, resource_root=Path(_root), input_signal=signal)
+
+
+def run(processor_class, chunks, context):
+    decoder = WaitingDecoder(context)
     try:
         decoder.setup()
         processor = processor_class(decoder=decoder)
@@ -78,14 +78,14 @@ def run(processor_class, chunks):
         decoder.teardown()
 
 
-def measure(processor_class, chunks, repeats):
-    processor = run(processor_class, chunks)
+def measure(processor_class, chunks, context, repeats):
+    processor = run(processor_class, chunks, context)
     del processor
     durations = []
     for _ in range(repeats):
         gc.collect()
         started = time.perf_counter()
-        processor = run(processor_class, chunks)
+        processor = run(processor_class, chunks, context)
         durations.append(time.perf_counter() - started)
         del processor
 
@@ -93,7 +93,7 @@ def measure(processor_class, chunks, repeats):
     gc.collect()
     tracemalloc.start()
     try:
-        processor = run(processor_class, chunks)
+        processor = run(processor_class, chunks, context)
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -107,23 +107,30 @@ def measure(processor_class, chunks, repeats):
 
 
 def benchmark(channels, total_samples, chunk_samples, repeats):
-    raw = np.random.default_rng(12).normal(size=(channels + 1, total_samples))
-    raw[-1] = 0
+    samples = np.random.default_rng(12).normal(size=(channels, total_samples))
+    events = np.zeros(total_samples, dtype=np.int64)
     chunks = [
-        SignalChunk(0, index, raw[:, start:start + chunk_samples].copy())
+        SignalChunk(
+            0, index,
+            SourceChunk(
+                samples=samples[:, start:start + chunk_samples].copy(),
+                events=events[start:start + chunk_samples].copy(),
+            ),
+        )
         for index, start in enumerate(range(0, total_samples, chunk_samples))
     ]
-    del raw
+    del samples, events
+    context = _decoder_context(channels)
 
     # Correctness checks and their temporary arrays are outside both measurements.
-    reference = run(AppendReference, chunks)
-    capacity = run(EpochProcessor, chunks)
+    reference = run(AppendReference, chunks, context)
+    capacity = run(EpochProcessor, chunks, context)
     np.testing.assert_array_equal(capacity._epoch_data, reference._epoch_data)
     assert capacity._epoch_data.dtype == reference._epoch_data.dtype
     del reference, capacity
 
-    reference_result = measure(AppendReference, chunks, repeats)
-    capacity_result = measure(EpochProcessor, chunks, repeats)
+    reference_result = measure(AppendReference, chunks, context, repeats)
+    capacity_result = measure(EpochProcessor, chunks, context, repeats)
     print(json.dumps({
         "channels": channels,
         "samples": total_samples,

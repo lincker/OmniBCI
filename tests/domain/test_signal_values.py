@@ -2,65 +2,54 @@
 import numpy as np
 import pytest
 
+from omnibci.domain.ports.acquisition import SourceChunk
 from omnibci.domain.signal import SignalChunk
+
+
+def _valid_source_chunk() -> SourceChunk:
+    return SourceChunk(samples=np.zeros((2, 3)), events=np.zeros(3, dtype=np.int64))
 
 
 @pytest.mark.parametrize("field", ["timestamp", "sequence_id"])
 @pytest.mark.parametrize("value", [True, np.bool_(False), -1, 0.0, 1.5, np.nan, np.inf, "1", np.array(1)])
 def test_chunk_requires_nonnegative_integer_metadata(field, value):
-    fields = {"timestamp": 0, "sequence_id": 0, "raw_data": np.zeros((2, 3))}
+    fields = {"timestamp": 0, "sequence_id": 0, "chunk": _valid_source_chunk()}
     fields[field] = value
 
     with pytest.raises(ValueError, match=field):
         SignalChunk(**fields)
 
 
-@pytest.mark.parametrize("data", [
-    [[1, 2], [3, 4]],
-    np.zeros((2, 3), dtype=bool),
-    np.zeros((2, 3), dtype=complex),
-    np.zeros((2, 3), dtype=object),
-    np.full((2, 3), "1"),
-])
-def test_signal_values_require_real_numeric_arrays(data):
-    with pytest.raises(TypeError, match="array|dtype"):
-        SignalChunk(0, 0, data)
-
-
-@pytest.mark.parametrize("shape", [(3,), (2, 2, 2)])
-def test_signal_values_reject_non_matrix_shapes(shape):
-    data = np.zeros(shape)
-    with pytest.raises(ValueError, match="2-D"):
-        SignalChunk(0, 0, data)
-
-
-def test_chunk_requires_a_signal_row_and_an_event_row():
-    with pytest.raises(ValueError, match="2 rows"):
-        SignalChunk(0, 0, np.zeros((1, 3)))
+def test_signal_chunk_requires_source_chunk():
+    with pytest.raises(TypeError, match="SourceChunk"):
+        SignalChunk(0, 0, np.zeros((2, 3)))
 
 
 @pytest.mark.parametrize("dtype", [np.int16, np.uint32, np.float32, np.float64])
 def test_chunk_keeps_borrowed_storage_and_views(dtype):
-    backing = np.arange(12, dtype=dtype).reshape(3, 4)
-    raw = backing[:, ::2]
-    raw.flags.writeable = False
+    backing = np.arange(8, dtype=dtype).reshape(2, 4)
+    samples = backing[:, ::2]
+    samples.flags.writeable = False
+    events = np.array([0, 7], dtype=np.int64)
+    events.flags.writeable = False
 
-    chunk = SignalChunk(1_700_000_000_000_000_001, 0, raw)
+    chunk = SignalChunk(1_700_000_000_000_000_001, 0, SourceChunk(samples=samples, events=events))
 
     assert chunk.timestamp == 1_700_000_000_000_000_001
-    assert chunk.raw_data is raw
+    assert chunk.samples is samples
+    assert chunk.events is events
     assert np.shares_memory(chunk.data, backing)
-    assert np.shares_memory(chunk.triggers, backing)
-    assert not chunk.raw_data.flags.writeable
+    assert np.shares_memory(chunk.triggers, events)
+    assert not chunk.samples.flags.writeable
 
 
-def test_chunk_allows_nan_samples_and_empty_internal_slices():
-    raw = np.array([[np.nan, 1.0], [0.0, 7.0]])
-    chunk = SignalChunk(0, 0, raw)
-    empty = SignalChunk(0, 0, raw[:, :0])
+def test_chunk_allows_nan_samples():
+    samples = np.array([[np.nan, 1.0]])
+    events = np.array([0, 7], dtype=np.int64)
+    chunk = SignalChunk(0, 0, SourceChunk(samples=samples, events=events))
 
     assert np.isnan(chunk.data[0, 0])
-    assert empty.raw_data.shape == (2, 0)
+    assert int(chunk.events[1]) == 7
 
 
 def _layout():
@@ -71,19 +60,29 @@ def _layout():
     ))
 
 
-def test_layout_contains_only_rate_and_channels_and_derives_event_row():
+def test_layout_contains_only_rate_and_channels_without_legacy_matrix_rows():
     from dataclasses import fields, replace
+    from omnibci.application.source_metadata import source_descriptor, source_fingerprint
     from omnibci.domain import signal_info
+    from omnibci.domain.ports.acquisition import SourceObservation
 
     info = _layout()
     assert {field.name for field in fields(info)} == {"sample_rate", "channels"}
-    assert info.signal_channel_count == info.trigger_row_index == 1
-    assert info.output_row_count == 2
+    assert info.signal_channel_count == 1
+    assert not hasattr(info, "trigger_row_index")
+    assert not hasattr(info, "output_row_count")
     assert signal_info.SignalInfo.from_dict(info.to_dict()) == info
     mapped = replace(info, channels=info.channels + (
         signal_info.ChannelDescriptor(channel_id="c4", index=1, name="C4"),
     ))
-    assert mapped.trigger_row_index == 2 and mapped.output_row_count == 3
+    assert mapped.signal_channel_count == 2
+
+    desc_float = source_descriptor(
+        SourceObservation(native_text="", signal_info=info, native_event="events", provenance="file-reported"),
+        source_id="src", connection_id="conn-1",
+    )
+    desc_int = {**desc_float, "sample_rate": 250, "connection_id": "conn-2"}
+    assert source_fingerprint(desc_float) == source_fingerprint(desc_int)
 
 
 def test_channel_identity_is_required_at_construction():

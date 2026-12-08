@@ -140,7 +140,7 @@ def main():
             phase = ((target_id - 1) % 4) * np.pi / 2
             data = sum(np.sin(h * (2 * np.pi * frequency * time + phase)) / h for h in range(1, 6))[None, :]
             decoder.begin_epoch()
-            assert decoder.decode(data, latest_raw_segment=data[:, -10:]).target_id == target_id
+            assert decoder.decode(data, sdk.DecodeInfo(is_final=False)).target_id == target_id
     finally:
         decoder.teardown()
     print(f"Installed wheel verified: {len(contributions)} API v1 contributions, 29 SDK exports, "

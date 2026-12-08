@@ -16,9 +16,9 @@ from omnibci.infrastructure.plugins.algorithms.decoders.classic40_fbcca import c
 from omnibci.infrastructure.plugins.algorithms.decoders.classic40_fbcca.classic_40_fbcca import Classic40FBCCA
 from omnibci.infrastructure.plugins.algorithms.epoch.detector import DefaultEpochDetector
 from omnibci.infrastructure.plugins.algorithms.filters.baseline_correction import BaselineCorrection
-from omnibci.sdk import EpochBoundary, ProcessingContext
+from omnibci.sdk import DecodeInfo, EpochBoundary, FilterInfo, ProcessingContext, SourceChunk
 from omnibci.shared.events import EventType
-from tests.processing_helpers import make_processor, prepared_signal
+from tests.processing_helpers import make_chunk, make_processor, prepared_signal
 
 DECODERS = (classic_40_cca.Classic40CCA, classic_40_fbcca.Classic40FBCCA)
 
@@ -45,7 +45,7 @@ def test_forced_window_declines_below_numerical_minimum(decoder_class, usable_sa
     window = np.sin(2 * np.pi * 8 * times)[None, :]
 
     assert not decoder.should_decode(window)
-    assert decoder.decode(window, latest_raw_segment=window) is None
+    assert decoder.decode(window, DecodeInfo(is_final=True)) is None
 
 
 @pytest.mark.parametrize("decoder_class,usable_samples", [
@@ -59,7 +59,7 @@ def test_forced_window_at_numerical_minimum_still_decodes(decoder_class, usable_
     window = np.sin(2 * np.pi * 8 * times)[None, :]
 
     assert not decoder.should_decode(window)
-    assert 1 <= decoder.decode(window, latest_raw_segment=window).target_id <= 40
+    assert 1 <= decoder.decode(window, DecodeInfo(is_final=True)).target_id <= 40
 
 
 @pytest.mark.asyncio
@@ -78,12 +78,13 @@ async def test_early_marker_keeps_processor_running_for_next_valid_epoch(decoder
         sample_rate=500,
     )
     times = np.arange(640) / 500
-    raw = np.vstack((np.sin(2 * np.pi * 12 * times), np.zeros(times.size)))
-    raw[-1, 0] = 7
-    raw[-1, 1] = second_event
+    samples = np.sin(2 * np.pi * 12 * times)[None, :]
+    markers = np.zeros(times.size, dtype=np.int64)
+    markers[0] = 7
+    markers[1] = second_event
 
     for sequence, (start, end) in enumerate(((0, first_chunk_size), (first_chunk_size, 128), (128, 640))):
-        processor.data_manager.put_data(SignalChunk(0, sequence, raw[:, start:end]))
+        processor.data_manager.put_data(make_chunk(samples[:, start:end], markers[start:end], timestamp=0, sequence_id=sequence))
         await processor._current_state.run()
 
     trials = [event.data for event in events if event.type is EventType.TrialCompleted]
@@ -104,8 +105,8 @@ def test_fbcca_short_window_limit_follows_filter_coefficients(monkeypatch, filte
     times = np.arange(decoder.OFFSET_LENGTH + 3 * filter_length + 1) / decoder.SAMPLE_RATE
     window = np.sin(2 * np.pi * 12 * times)[None, :]
 
-    assert decoder.decode(window[:, :-1], latest_raw_segment=window[:, :-1]) is None
-    assert 1 <= decoder.decode(window, latest_raw_segment=window).target_id <= 40
+    assert decoder.decode(window[:, :-1], DecodeInfo(is_final=True)) is None
+    assert 1 <= decoder.decode(window, DecodeInfo(is_final=True)).target_id <= 40
 
 
 @pytest.mark.parametrize("decoder_class", DECODERS)
@@ -161,7 +162,7 @@ def test_decoder_uses_explicit_window_slice(monkeypatch, decoder_class):
         classify = Mock(return_value=(7, 14.0, np.zeros(40)))
         monkeypatch.setattr(decoder, "classify", classify)
 
-    prediction = decoder.decode(window, latest_raw_segment=window[:, -10:])
+    prediction = decoder.decode(window, DecodeInfo(is_final=False))
 
     assert prediction.target_id == 7
     np.testing.assert_array_equal(classify.call_args.args[0], window[:, 20:120])
@@ -175,12 +176,12 @@ def test_implicit_decoder_configuration_is_rejected(decoder_class):
 
 def test_detector_accepts_explicit_empty_configuration():
     detector = DefaultEpochDetector(_ctx({}, prepared_signal(250)))
-    chunk = SignalChunk(
-        timestamp=0, sequence_id=0,
-        raw_data=np.array([[1.0, 2.0, 3.0], [0.0, 9.0, 0.0]]),
+    chunk = SourceChunk(
+        samples=np.array([[1.0, 2.0, 3.0]]),
+        events=np.array([0, 9, 0], dtype=np.int64),
     )
 
-    assert detector.detect(chunk.raw_data) == (EpochBoundary(offset=1, kind="start", event_id=9),)
+    assert detector.detect(chunk) == (EpochBoundary(offset=1, kind="start", event_id=9),)
 
 
 def test_parallel_filter_instances_do_not_share_inputs_or_runtime_state():
@@ -193,7 +194,7 @@ def test_parallel_filter_instances_do_not_share_inputs_or_runtime_state():
         np.array([[5.0, 7.0], [8.0, 10.0]]),
     )
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(lambda pair: pair[0].apply(data, pre_trigger_data=pair[1]),
+        results = list(pool.map(lambda pair: pair[0].apply(data, FilterInfo(pre_trigger_data=pair[1])),
                                 zip((first, second), contexts)))
 
     assert first is not second

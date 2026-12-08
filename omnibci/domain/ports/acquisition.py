@@ -135,11 +135,12 @@ class SignalSource(ABC):
         """Start delivery; a prior observation is not required."""
 
     @abstractmethod
-    async def read_chunk(self) -> npt.NDArray[Any] | None:
-        """Transfer a nonempty real matrix with a final event row, or None at EOF.
+    async def read_chunk(self) -> SourceChunk | None:
+        """Transfer a nonempty SourceChunk, or None at EOF.
 
         Only one read may be active. Cancellation must settle before stopping,
-        observing, checkpointing or disconnecting. Do not mutate returned data.
+        observing, checkpointing or disconnecting. The sample dtype stays fixed
+        for the duration of each start_stream() run. Do not mutate returned arrays.
         """
 
     @abstractmethod

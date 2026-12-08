@@ -13,6 +13,7 @@ import numpy as np
 from numpy import typing as npt
 
 from omnibci.domain.classification import _normalize_confidence, _normalize_target_id
+from omnibci.domain.ports.acquisition import SourceChunk
 from omnibci.domain.ports.context import ProcessingContext
 from omnibci.domain.signal_info import integer, safe_integer
 
@@ -61,8 +62,8 @@ class Filter(ABC):
         """Prepare reusable filter resources once for this binding."""
 
     @abstractmethod
-    def apply(self, data: npt.NDArray, *, pre_trigger_data: npt.NDArray | None) -> npt.NDArray:
-        """Use the original pre-trigger reference if needed; None/zero width means absent."""
+    def apply(self, data: npt.NDArray, info: FilterInfo) -> npt.NDArray:
+        """Transform a whole window using info.pre_trigger_data ((C, P); P == 0 when absent)."""
 
     def teardown(self) -> None:
         """Release filter resources, including after partially failed setup."""
@@ -132,14 +133,13 @@ class Decoder(ABC):
         return True
 
     @abstractmethod
-    def decode(self, filtered_window: npt.NDArray, *, latest_raw_segment: npt.NDArray) -> Optional[Prediction]:
-        """Decode an accumulated filtered window; None means no prediction this time.
+    def decode(self, filtered_window: npt.NDArray, info: DecodeInfo) -> DecodeResult:
+        """Decode an accumulated filtered window; return Prediction, Abstention, or None.
 
-        latest_raw_segment is only the most recently appended mapped segment,
-        before epoch filters, not all samples since the preceding decode. It can
-        be an empty (channels, 0) array. Neither input contains pre-trigger samples
-        or an event row. Closing markers bypass the gate: short windows may occur.
-        A Prediction completes collection. Either outcome may update working state.
+        Neither input contains pre-trigger samples or an event row. Closing
+        boundaries set info.is_final=True and bypass the readiness gate, so
+        short windows may occur. Prediction or Abstention closes the epoch;
+        None continues collecting when info.is_final is False.
         """
 
     def teardown(self) -> None:
@@ -147,16 +147,17 @@ class Decoder(ABC):
 
 
 class EpochDetector(ABC):
-    """Detect all boundaries in one mapped matrix, including its normalized event row."""
+    """Detect all boundaries in one mapped SourceChunk with int64 events."""
 
     def __init__(self, context: ProcessingContext) -> None:
         """Accept host-provided ProcessingContext; stateless detectors may omit overriding this."""
 
     @abstractmethod
-    def detect(self, raw_data: npt.NDArray) -> tuple[EpochBoundary, ...]:
+    def detect(self, chunk: SourceChunk) -> tuple[EpochBoundary, ...]:
         """Return at most 2*N boundaries with offsets in [0, N).
 
         Order by offset, end before start on ties, without duplicate kinds at an
         offset. The host includes opening samples and excludes closing samples.
-        Borrow the input read-only; input replacement creates a fresh detector.
+        Borrow chunk.samples and chunk.events (int64) read-only; input
+        replacement creates a fresh detector.
         """

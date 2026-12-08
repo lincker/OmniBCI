@@ -36,8 +36,8 @@ class EpochSummary(BaseModel):
     processing_revision: str | None
     acquisition_revision: str | None
     status: Literal["decoded", "no_result", "interrupted", "error"]
-    reason: Literal["prediction", "end_marker", "next_start", "stream_stop", "processor_stop",
-                    "processing_detached", "source_unavailable", "error"]
+    reason: Literal["prediction", "end_marker", "next_start", "decoder_abstained", "stream_stop",
+                    "processor_stop", "processing_detached", "source_unavailable", "error"]
     sample_rate: float | None
     channel_count: int
     sample_count: int
@@ -46,6 +46,7 @@ class EpochSummary(BaseModel):
     completed_at: datetime
     trial_number: int | None
     result: EpochResult | None
+    detail: str | None = None
     error: str | None
 
 

@@ -10,7 +10,16 @@ import numpy as np
 import pytest
 
 from omnibci.application.events import SignalPreparationReceipt, CommandRequest, ProcessingInputStart, StreamBarrier, StreamDrainReceipt
+from omnibci.domain.ports.acquisition import SourceChunk
 from omnibci.domain.signal import SignalChunk
+
+
+def _sc(rows=3, samples=3):
+    return SourceChunk(samples=np.zeros((rows, samples)), events=np.zeros(samples, dtype=np.int64))
+
+
+def _chunk(seq, rows=3, samples=3):
+    return SignalChunk(0, seq, _sc(rows, samples))
 from omnibci.infrastructure.acquisition.acquisition import AcquisitionCommand, AcquisitionRuntime
 from omnibci.infrastructure.ipc.data_manager import DataManager
 from omnibci.infrastructure.ipc.peer_gateway import PeerGateway
@@ -100,7 +109,7 @@ async def test_source_owner_rejects_stale_preparation_before_any_input_delivery(
     await acquisition.execute((AcquisitionCommand.attach_processing, CommandRequest("attach", stale)))
     assert events[-1].data.error_code == "PROCESSING_INPUT_REJECTED"
     assert not data.has_consumer
-    data.put_data(SignalChunk(0, 1, np.zeros((4, 3))))
+    data.put_data(_chunk(1))
     assert data.get_data(0) is None
     assert processor._signal_receipt.to_dict() == receipt
 
@@ -114,14 +123,14 @@ async def test_attach_and_detach_use_fifo_without_stopping_source_or_replaying_g
     await processor.next_chunk()
     assert events.pop().data.data == {**receipt, "attached": True, "last_sequence": 4}
     assert processor._last_sequence == 4
-    data.put_data(SignalChunk(0, 5, np.zeros((4, 3))))
+    data.put_data(_chunk(5))
     acquisition._last_sequence = acquisition._last_processing_sequence = 5
     identity = {"generation": acquisition.generation, "engine_revision": acquisition.engine_revision,
                 "expected_revision": acquisition.acquisition_revision}
     await acquisition.execute((AcquisitionCommand.detach_processing, CommandRequest("detach", identity)))
     assert not data.has_consumer
     # A keeps advancing after the boundary. This sample is never queued for P.
-    data.put_data(SignalChunk(0, 6, np.zeros((4, 3))))
+    data.put_data(_chunk(6))
     acquisition._last_sequence = 6
     assert (await processor.next_chunk()).sequence_id == 5
     await processor.next_chunk()
@@ -147,7 +156,7 @@ async def test_unprepared_or_stale_input_does_not_reach_processing(monkeypatch):
     data.buffer.put(ProcessingInputStart("stale", SignalPreparationReceipt.from_value({**receipt, "input_id": "old-input"}), 10))
     await processor.next_chunk()
     assert not events.pop().data.ok
-    data.buffer.put(SignalChunk(0, 11, np.zeros((4, 3))))
+    data.buffer.put(_chunk(11))
     assert await processor.next_chunk() is None
     assert not processor._input_attached
     await acquisition.execute((AcquisitionCommand.attach_processing,
@@ -229,7 +238,7 @@ async def test_full_processing_queue_does_not_stop_acquisition_or_preview():
     data = DataManager(Queue(maxsize=1), gate)
     events = []
     source = SimpleNamespace(trigger_mode="events", resume_mode="restart-only",
-                             read_chunk=AsyncMock(side_effect=[np.zeros((2, 3)) for _ in range(3)] + [None]),
+                             read_chunk=AsyncMock(side_effect=[_sc(1, 3) for _ in range(3)] + [None]),
                              stop_stream=AsyncMock())
     source.stop_stream.side_effect = lambda: setattr(source, "is_streaming", False)
     acquisition = AcquisitionRuntime(source, Queue(), data, SimpleNamespace(put_event=events.append),
@@ -373,7 +382,7 @@ async def test_source_only_read_does_not_accumulate_processing_data_and_confirms
     counters = [0, 0, -1]
     source = SimpleNamespace(
         trigger_mode="events", resume_mode="restart-only",
-        read_chunk=AsyncMock(side_effect=[np.zeros((2, 4)), np.zeros((2, 3)), None]),
+        read_chunk=AsyncMock(side_effect=[_sc(1, 4), _sc(1, 3), None]),
         stop_stream=AsyncMock(),
     )
     events = []
@@ -482,12 +491,12 @@ def test_builder_bounds_signal_and_boundary_messages_in_one_fifo(bounded_data):
     barrier = StreamBarrier("detach", "engine", "acquisition", 0)
     data.put_data(start)
     data.processing_active.set()
-    data.put_data(SignalChunk(0, 0, np.zeros((4, 3))))
+    data.put_data(_chunk(0))
     with pytest.raises(Full):
         data.put_data(barrier)
     assert data.get_data(timeout=1) == start
     data.processing_active.clear()
-    assert data.put_data(SignalChunk(0, 1, np.zeros((4, 3)))) is False
+    assert data.put_data(_chunk(1)) is False
     data.put_data(barrier)
     assert data.get_data(timeout=1).sequence_id == 0
     assert data.get_data(timeout=1) == barrier
@@ -506,7 +515,7 @@ async def test_full_signal_queue_preserves_source_reading_and_preview(monkeypatc
     await acquisition.execute((AcquisitionCommand.attach_processing, CommandRequest("attach", receipt)))
     await processor.next_chunk(timeout=1)
     events.clear()
-    acquisition.data_source.read_chunk = AsyncMock(side_effect=[np.zeros((4, 3)) for _ in range(4)] + [None])
+    acquisition.data_source.read_chunk = AsyncMock(side_effect=[_sc(3, 3) for _ in range(4)] + [None])
     acquisition.data_source.stop_stream.side_effect = lambda: setattr(acquisition.data_source, "is_streaming", False)
     acquisition.preview = SimpleNamespace(active=True, offer=MagicMock(), finish=MagicMock())
 
@@ -530,7 +539,7 @@ async def test_new_attachment_discards_old_backlog_and_recovers_after_full_bound
     acquisition, processor, data, old_receipt, events = input_pair(monkeypatch, bounded_data)
     plan = processor._signal_plan
     await acquisition.execute((AcquisitionCommand.attach_processing, CommandRequest("old-attach", old_receipt)))
-    data.put_data(SignalChunk(0, 0, np.zeros((4, 3))))
+    data.put_data(_chunk(0))
     acquisition._last_sequence = acquisition._last_processing_sequence = 0
     identity = {"generation": acquisition.generation, "engine_revision": acquisition.engine_revision,
                 "expected_revision": acquisition.acquisition_revision}
@@ -577,7 +586,7 @@ async def test_new_attachment_discards_old_backlog_and_recovers_after_full_bound
     assert not events[-1].data.ok
     assert processor._input_attached and data.has_consumer
 
-    data.put_data(SignalChunk(0, 5, np.zeros((4, 3))))
+    data.put_data(_chunk(5))
     acquisition._last_sequence = acquisition._last_processing_sequence = 5
     await acquisition.execute((AcquisitionCommand.detach_processing, CommandRequest("detach", identity)))
     assert (await processor.next_chunk(timeout=1)).sequence_id == 5
@@ -596,7 +605,7 @@ async def test_full_queue_never_confirms_a_missing_boundary_on_retry(monkeypatch
     await processor.next_chunk(timeout=1)
     events.clear()
     for sequence in range(2):
-        data.put_data(SignalChunk(0, sequence, np.zeros((4, 3))))
+        data.put_data(_chunk(sequence))
     acquisition._last_sequence = acquisition._last_processing_sequence = 1
     identity = {"generation": acquisition.generation, "engine_revision": acquisition.engine_revision,
                 "expected_revision": acquisition.acquisition_revision}

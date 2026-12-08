@@ -52,17 +52,17 @@ class Source(Base, SignalSource):
     async def disconnect(self): pass
 
 class Gain(Input, Filter):
-    def apply(self, data, *, pre_trigger_data): return data.copy()
+    def apply(self, data, info): return data.copy()
 
 class Model(Input, Decoder):
     def setup(self): pass
     def begin_epoch(self): pass
     def should_decode(self, raw_window): return True
-    def decode(self, filtered_window, *, latest_raw_segment): return Prediction(0)
+    def decode(self, filtered_window, info): return Prediction(0)
     def teardown(self): pass
 
 class Detector(Input, EpochDetector):
-    def detect(self, raw_data): return ()
+    def detect(self, chunk): return ()
 
 class Stimulus(Base, Paradigm):
     def setup(self, *, renderer, trigger): pass

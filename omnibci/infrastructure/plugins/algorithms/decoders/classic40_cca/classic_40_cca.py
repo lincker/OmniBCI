@@ -9,13 +9,12 @@ Description:
 Copyright (c) 2025 by lincker, All Rights Reserved.
 '''
 import math
-from typing import Optional
 
 import numpy as np
 from numpy import typing as npt
 from sklearn.cross_decomposition import CCA as skCCA
 
-from omnibci.sdk import Decoder, Prediction, ProcessingContext, SignalInfo
+from omnibci.sdk import DecodeInfo, DecodeResult, Decoder, Prediction, ProcessingContext, SignalInfo
 
 
 class Classic40CCA(Decoder):
@@ -82,8 +81,8 @@ class Classic40CCA(Decoder):
     def decode(
         self,
         filtered_window: npt.NDArray,
-        *, latest_raw_segment: npt.NDArray,
-    ) -> Optional[Prediction]:
+        info: DecodeInfo,
+    ) -> DecodeResult:
         calc_data = filtered_window[
             :,
             self.OFFSET_LENGTH:int(self.SAMPLE_COUNT + self.OFFSET_LENGTH),

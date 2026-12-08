@@ -14,6 +14,7 @@ from omnibci.domain.channel_mapping import (
     compile_processing_plan,
 )
 from omnibci.domain.decoder_input import DecoderChannelRequirements
+from omnibci.domain.ports.acquisition import SourceChunk
 from omnibci.domain.signal import SignalChunk
 
 
@@ -29,20 +30,22 @@ def test_mapping_preserves_values_trigger_dtype_and_source_metadata():
     mapping = ProcessingInput(outputs=(ChannelBinding("Right", "id-C4", "eeg"),
                                        ChannelBinding("Left", "id-C3", "eeg")))
     plan = compile_processing_plan(observed, mapping, "revision")
-    raw = np.array([[1, 2, 3], [4, 5, 6], [20, 30, 40], [0, 7, 0]], dtype=np.int16)
-    before = raw.copy()
-    chunk = SignalChunk(123, 17, raw)
+    samples = np.array([[1, 2, 3], [4, 5, 6], [20, 30, 40]], dtype=np.int16)
+    events = np.array([0, 7, 0], dtype=np.int64)
+    before = samples.copy()
+    chunk = SignalChunk(123, 17, SourceChunk(samples=samples, events=events))
     result = plan.apply(chunk)
     assert plan.source_indices == (1, 0)
     assert [c.name for c in plan.output_channels] == ["Right", "Left"]
     assert [c.signal_type for c in plan.output_channels] == ["eeg", "eeg"]
     assert [c.signal_type for c in observed.channels] == ["unknown"] * 3
     assert all(c.unit == "uV" for c in plan.output_channels)
-    np.testing.assert_array_equal(result.raw_data, before[[1, 0, 3], :])
-    np.testing.assert_array_equal(raw, before)
-    assert result.raw_data.dtype == raw.dtype
+    np.testing.assert_array_equal(result.samples, before[[1, 0], :])
+    np.testing.assert_array_equal(result.events, events)
+    np.testing.assert_array_equal(samples, before)
+    assert result.samples.dtype == samples.dtype
     assert (result.timestamp, result.sequence_id) == (123, 17)
-    assert not np.shares_memory(result.raw_data, raw)
+    assert not np.shares_memory(result.samples, samples)
     assert not plan.is_identity
     DecoderChannelRequirements(signal_type="eeg", min_count=2).validate_channels(plan.output_channels)
 
@@ -68,9 +71,11 @@ def test_manual_rows_resolve_custom_channel_ids_and_preserve_the_event_row():
     assert plan.source_indices == (1, 0)
     assert [channel.channel_id for channel in plan.output_channels] == ["id-C4", "id-C3"]
     assert [channel.name for channel in plan.output_channels] == ["Right", "Left"]
-    raw = np.array([[1, 2, 3], [4, 5, 6], [20, 30, 40], [0, 7, 255]])
-    chunk = plan.apply(SignalChunk(123, 17, raw))
-    np.testing.assert_array_equal(chunk.raw_data, raw[[1, 0, 3], :])
+    samples = np.array([[1, 2, 3], [4, 5, 6], [20, 30, 40]])
+    events = np.array([0, 7, 255], dtype=np.int64)
+    chunk = plan.apply(SignalChunk(123, 17, SourceChunk(samples=samples, events=events)))
+    np.testing.assert_array_equal(chunk.samples, samples[[1, 0], :])
+    np.testing.assert_array_equal(chunk.events, events)
     assert ResolvedSignalPlan.from_dict(plan.to_dict()) == plan
     assert ProcessingInput.from_dict(mapping.to_dict()) == mapping
     assert all("source_channel_id" not in row for row in mapping.to_dict()["outputs"])
@@ -133,14 +138,17 @@ def test_data_mapping_requirement_depends_only_on_complete_physical_order(channe
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_identity_preserves_nan_infinity_and_trigger_bits(dtype):
+def test_identity_preserves_nan_infinity_and_large_event_codes(dtype):
     observed = source(("C3",))
     plan = compile_processing_plan(observed, ProcessingInput())
-    raw = np.array([[np.nan, np.inf, -0.0], [0, 255, -1]], dtype=dtype)
-    mapped = plan.apply(SignalChunk(1, 2, raw))
+    samples = np.array([[np.nan, np.inf, -0.0]], dtype=dtype)
+    events = np.array([0, 16_777_217, 2**53 - 1], dtype=np.int64)
+    mapped = plan.apply(SignalChunk(1, 2, SourceChunk(samples=samples, events=events)))
     assert plan.is_identity
     assert plan.output_channels == observed.channels
-    assert mapped.raw_data.tobytes() == raw.tobytes()
+    assert mapped.samples.dtype == dtype
+    assert mapped.samples.tobytes() == samples.tobytes()
+    np.testing.assert_array_equal(mapped.events, events)
 
 
 def test_type_declaration_fills_unknown_without_overriding_reported_type():

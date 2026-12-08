@@ -383,7 +383,7 @@ def test_decoder_min_sample_rate_is_enforced_in_domain_preview_and_loader(tmp_pa
         "    def teardown(self): pass\n"
         "    def begin_epoch(self): pass\n"
         "    def should_decode(self, data): return False\n"
-        "    def decode(self, data, *, latest_raw_segment): return None\n",
+        "    def decode(self, data, info): return None\n",
         encoding="utf-8",
     )
     selection = PluginSelection("test.example", "default", "1")

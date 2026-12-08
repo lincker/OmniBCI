@@ -161,3 +161,139 @@ def test_failed_setup_and_cleanup_prevents_new_binding_and_successful_reset(monk
     assert not events[-1].data.ok
     owner._stage_configuration(CommandRequest("another", request.payload))
     assert calls.count(("new", "setup")) == 1 and not events[-1].data.ok
+
+
+class FilterStage:
+    def __init__(self, name, calls, *, fail_setup=False, fail_close=False):
+        self.name, self.calls = name, calls
+        self.fail_setup, self.fail_close = fail_setup, fail_close
+
+    def setup(self):
+        self.calls.append((self.name, "setup"))
+        if self.fail_setup:
+            raise ValueError(f"{self.name} setup failed")
+
+    def apply(self, data, info):
+        return data
+
+    def teardown(self):
+        self.calls.append((self.name, "close"))
+        if self.fail_close:
+            raise RuntimeError(f"{self.name} cleanup failed")
+
+
+@pytest.mark.asyncio
+async def test_filter_and_decoder_setup_order_and_reverse_teardown_on_stop():
+    calls = []
+    f1 = FilterStage("f1", calls)
+    f2 = FilterStage("f2", calls)
+    dec = Decoder("dec", calls)
+    owner = SignalProcessor(None, dec, Queue(), MagicMock(), MagicMock(), sample_rate=250, filters=[f1, f2])
+    assert calls == [("f1", "setup"), ("f2", "setup"), ("dec", "setup")]
+    owner._execute((SignalProcessorCommand.should_stop, None))
+    await owner.serve()
+    assert calls == [
+        ("f1", "setup"), ("f2", "setup"), ("dec", "setup"),
+        ("dec", "close"), ("f2", "close"), ("f1", "close"),
+    ]
+
+
+def test_filter_and_decoder_partial_setup_failure_tears_down_entered_in_reverse():
+    calls = []
+    f1 = FilterStage("f1", calls)
+    f2 = FilterStage("f2", calls, fail_setup=True)
+    dec = Decoder("dec", calls)
+    with pytest.raises(ValueError, match="f2 setup failed"):
+        SignalProcessor(None, dec, Queue(), MagicMock(), MagicMock(), sample_rate=250, filters=[f1, f2])
+    assert calls == [("f1", "setup"), ("f2", "setup"), ("f2", "close"), ("f1", "close")]
+
+
+def test_filter_and_decoder_replacement_prepares_new_then_tears_down_old_in_reverse(monkeypatch):
+    calls, events = [], []
+    old_f1 = FilterStage("old_f1", calls)
+    old_f2 = FilterStage("old_f2", calls)
+    old_dec = Decoder("old_dec", calls)
+    new_f1 = FilterStage("new_f1", calls)
+    new_dec = Decoder("new_dec", calls)
+    snapshot = {"CONFIG.generation": "run", "CONFIG.engine_revision": "engine",
+                "CONFIG.module_revisions": {"processing": "old", "acquisition": "source"}}
+    owner = SignalProcessor(None, old_dec, Queue(), MagicMock(), SimpleNamespace(put_event=events.append),
+                            sample_rate=250, filters=[old_f1, old_f2], settings_snapshot=snapshot)
+    candidate = ConfiguredPipeline(new_dec, (new_f1,),
+                                   {**snapshot, "CONFIG.module_revisions": {"processing": "new", "acquisition": "source"}})
+    monkeypatch.setattr(configuration_transactions, "build_pipeline_update", lambda *args, **kwargs: candidate)
+    owner._stage_configuration(CommandRequest("stage", {
+        "generation": "run", "engine_revision": "engine", "expected_revision": "old",
+        "boundary": "trial", "settings_snapshot": candidate.settings_snapshot,
+    }))
+    assert calls == [
+        ("old_f1", "setup"), ("old_f2", "setup"), ("old_dec", "setup"),
+        ("new_f1", "setup"), ("new_dec", "setup"),
+        ("old_dec", "close"), ("old_f2", "close"), ("old_f1", "close"),
+    ]
+    assert events[-1].data.ok
+    owner._close_pipelines()
+    assert calls[-2:] == [("new_dec", "close"), ("new_f1", "close")]
+
+
+@pytest.mark.parametrize("mode", ["stop", "replacement"])
+def test_multi_stage_cleanup_failures_preserve_all_stage_diagnostics(monkeypatch, mode):
+    calls, events = [], []
+
+    class NamedFailFilter(FilterStage):
+        def __init__(self, name, error_message=None):
+            super().__init__(name, calls, fail_close=error_message is not None)
+            self._error_message = error_message
+
+        def teardown(self):
+            self.calls.append((self.name, "close"))
+            if self._error_message is not None:
+                raise RuntimeError(self._error_message)
+
+    class NamedFailDecoder(Decoder):
+        def __init__(self, name, error_message=None):
+            super().__init__(name, calls, fail_close=error_message is not None)
+            self._error_message = error_message
+
+        def teardown(self):
+            self.calls.append((self.name, "close"))
+            if self._error_message is not None:
+                raise RuntimeError(self._error_message)
+
+    f0 = NamedFailFilter("f0")
+    f1 = NamedFailFilter("f1", "filter release failed")
+    dec = NamedFailDecoder("dec", "decoder release failed")
+    snapshot = {"CONFIG.generation": "run", "CONFIG.engine_revision": "engine",
+                "CONFIG.module_revisions": {"processing": "old", "acquisition": "source"}}
+    owner = SignalProcessor(None, dec, Queue(), MagicMock(), SimpleNamespace(put_event=events.append),
+                            sample_rate=250, filters=[f0, f1], settings_snapshot=snapshot)
+
+    if mode == "stop":
+        owner._execute((SignalProcessorCommand.should_stop, CommandRequest("stop")))
+        assert calls == [
+            ("f0", "setup"), ("f1", "setup"), ("dec", "setup"),
+            ("dec", "close"), ("f1", "close"), ("f0", "close"),
+        ]
+    else:
+        new_dec = NamedFailDecoder("new_dec")
+        candidate = ConfiguredPipeline(new_dec, (), {**snapshot, "CONFIG.module_revisions": {"processing": "new", "acquisition": "source"}})
+        monkeypatch.setattr(configuration_transactions, "build_pipeline_update", lambda *args, **kwargs: candidate)
+        owner._stage_configuration(CommandRequest("stage", {
+            "generation": "run", "engine_revision": "engine", "expected_revision": "old",
+            "boundary": "trial", "settings_snapshot": candidate.settings_snapshot,
+        }))
+        assert calls == [
+            ("f0", "setup"), ("f1", "setup"), ("dec", "setup"),
+            ("new_dec", "setup"),
+            ("dec", "close"), ("f1", "close"), ("f0", "close"),
+            ("new_dec", "close"),
+        ]
+
+    result = events[-1].data
+    assert not result.ok
+    assert result.error_code == "PROCESSING_CLEANUP_FAILED"
+    assert "decoder: decoder release failed" in result.message
+    assert "filter[1]: filter release failed" in result.message
+    assert owner._should_stop
+    with pytest.raises(RuntimeError, match="decoder: decoder release failed"):
+        owner._require_healthy_binding()

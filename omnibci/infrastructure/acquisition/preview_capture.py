@@ -3,6 +3,8 @@ import logging
 from queue import Full
 from time import monotonic
 
+import numpy as np
+
 from omnibci.application.acquisition_preview import (
     CAPTURE_TIMEOUT_SECONDS, MAX_CACHE_BYTES, MAX_FRAME_BYTES, MAX_ROWS, MAX_SAMPLES,
     MAX_VALUES, PreviewSelection, limits,
@@ -11,6 +13,21 @@ from omnibci.infrastructure.acquisition.preview_codec import encode_preview_fram
 
 
 logger = logging.getLogger(__name__)
+
+
+def _preview_values_dtype(sample_dtype: np.dtype, events: np.ndarray) -> np.dtype:
+    """Keep sample_dtype when events fit losslessly; otherwise promote without losing precision."""
+    if events.size == 0:
+        return sample_dtype
+    max_event = int(np.asarray(events).max())
+    if sample_dtype.kind in "iu":
+        if max_event <= np.iinfo(sample_dtype).max:
+            return sample_dtype
+        return np.dtype(np.int64)
+    if sample_dtype.itemsize == 8:
+        return sample_dtype
+    exact_float_limit = 1 << (24 if sample_dtype.itemsize == 4 else 11)
+    return sample_dtype if max_event <= exact_float_limit else np.dtype(np.float64)
 
 
 class PreviewCapture:
@@ -75,37 +92,57 @@ class PreviewCapture:
         ):
             return
         self._state["observed"] += 1
-        raw = chunk.raw_data
-        if raw.dtype.kind not in "biuf" or raw.dtype.itemsize > 8:
+        samples_arr = chunk.samples
+        events_arr = chunk.events
+        if (not isinstance(samples_arr, np.ndarray) or isinstance(samples_arr, np.ma.MaskedArray)
+                or samples_arr.dtype.kind not in "biuf" or samples_arr.dtype.itemsize > 8):
             self._state["dropped"] += 1
             self.finish("unsupported_dtype")
             return
+        channel_count, total_samples = samples_arr.shape
+        trigger_row_index = channel_count
         if self._selection is None:
-            rows = tuple(range(min(MAX_ROWS, raw.shape[0] - 1)))
+            rows = tuple(range(min(MAX_ROWS, channel_count)))
             self._selection = PreviewSelection(
                 rows=rows, sample_count=min(MAX_SAMPLES, MAX_VALUES // (len(rows) + 1)),
             )
         selection = self._selection
-        if any(row >= raw.shape[0] - 1 for row in selection.rows):
+        if any(row >= channel_count for row in selection.rows):
             self._state["dropped"] += 1
             self.finish("invalid_selection")
             return
-        rows = list(selection.rows) + ([raw.shape[0] - 1] if selection.include_trigger else [])
+        rows = list(selection.rows) + ([trigger_row_index] if selection.include_trigger else [])
         start = selection.sample_start
-        stop = min(start + selection.sample_count, raw.shape[1])
+        stop = min(start + selection.sample_count, total_samples)
         samples = max(0, stop - start)
+        slice_start = min(start, total_samples)
         try:
-            if len(rows) * samples * raw.dtype.itemsize > MAX_FRAME_BYTES:
-                self._state["oversized"] += 1
-                self._state["dropped"] += 1
-                return
+            sig_slice = samples_arr[list(selection.rows), slice_start:stop]
+            if selection.include_trigger:
+                evt_slice = events_arr[slice_start:stop]
+                values_dtype = _preview_values_dtype(samples_arr.dtype, evt_slice)
+                if len(rows) * samples * values_dtype.itemsize > MAX_FRAME_BYTES:
+                    self._state["oversized"] += 1
+                    self._state["dropped"] += 1
+                    return
+                values = np.empty((len(rows), samples), dtype=values_dtype)
+                if selection.rows:
+                    values[:-1, :] = sig_slice
+                values[-1, :] = evt_slice
+            else:
+                values_dtype = samples_arr.dtype
+                if len(rows) * samples * values_dtype.itemsize > MAX_FRAME_BYTES:
+                    self._state["oversized"] += 1
+                    self._state["dropped"] += 1
+                    return
+                values = sig_slice.copy()
             frame = {
                 "capture_id": self._state["capture_id"], **identity,
                 "sequence_id": chunk.sequence_id, "timestamp_ns": str(chunk.timestamp),
-                "original_shape": list(raw.shape), "dtype": str(raw.dtype),
+                "original_shape": [channel_count + 1, total_samples], "dtype": str(values.dtype),
                 "row_indices": rows, "sample_start": start, "sample_count": samples,
-                "trigger_row_index": raw.shape[0] - 1,
-                "values": raw[rows, min(start, raw.shape[1]):stop].copy(), "descriptor": descriptor,
+                "trigger_row_index": trigger_row_index,
+                "values": values, "descriptor": descriptor,
             }
             encoded = encode_preview_frame(frame)
             if len(encoded) > MAX_FRAME_BYTES:

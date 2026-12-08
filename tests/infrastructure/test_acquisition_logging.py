@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from omnibci.domain.ports.acquisition import SourceChunk
 from omnibci.domain.signal import SignalChunk
 from omnibci.infrastructure.acquisition.logging import AcquisitionLogForwarder, AcquisitionLogListener
 from omnibci.infrastructure.acquisition.preprocessing import TriggerEdgePreprocessor
@@ -23,7 +24,9 @@ def emit_from_child(queue, stop):
     with AcquisitionLogForwarder(queue, source_id="scan45", generation="run-1"):
         logging.getLogger(PREFIX + ".acquisition").info("Trigger preprocessing reset: reason=stream_start")
         processor = TriggerEdgePreprocessor()
-        processor.process(SignalChunk(123, 42, np.array([[1, 2, 3, 4], [7, 7, 8, 8]])))
+        processor.process(SignalChunk(
+            123, 42, SourceChunk(samples=np.array([[1, 2, 3, 4]]), events=np.array([7, 7, 8, 8], dtype=np.int64)),
+        ))
         logging.getLogger("omnibci.unrelated").info("unrelated child record")
         # Real acquisition stays alive after delivering a chunk. Exit is a
         # best-effort boundary and may discard a pending queue feeder backlog.

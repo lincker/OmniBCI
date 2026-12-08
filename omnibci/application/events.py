@@ -50,6 +50,7 @@ class EpochProcessed:
     trial_number: int | None = None
     error: str | None = None
     acquisition_revision: str | None = None
+    detail: str | None = None
 
 
 @dataclass(frozen=True)

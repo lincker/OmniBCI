@@ -4,15 +4,15 @@
 # @Date     : 2026-01-15 13:59
 import numpy as np
 
-from omnibci.sdk import EpochBoundary, EpochDetector, ProcessingContext
+from omnibci.sdk import EpochBoundary, EpochDetector, ProcessingContext, SourceChunk
 
 
 class DefaultEpochDetector(EpochDetector):
     def __init__(self, context: ProcessingContext) -> None:
-        pass
+        super().__init__(context)
 
-    def detect(self, raw_data: np.ndarray) -> tuple[EpochBoundary, ...]:
-        events = raw_data[-1]
+    def detect(self, chunk: SourceChunk) -> tuple[EpochBoundary, ...]:
+        events = chunk.events
         positions = np.nonzero(events)[0]
         if not positions.size:
             return ()

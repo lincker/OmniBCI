@@ -6,7 +6,7 @@ import math
 import numpy as np
 from numpy.typing import NDArray
 
-from omnibci.sdk import Decoder, Prediction, ProcessingContext, SignalInfo
+from omnibci.sdk import DecodeInfo, DecodeResult, Decoder, Prediction, ProcessingContext, SignalInfo
 
 
 class OzPolarityDemo(Decoder):
@@ -39,15 +39,12 @@ class OzPolarityDemo(Decoder):
         # The host checks the accumulated post-trigger window before epoch filters.
         return window.shape[1] >= self.sample_count
 
-    def decode(self, window: NDArray, *, latest_raw_segment: NDArray) -> Prediction | None:
+    def decode(self, window: NDArray, info: DecodeInfo) -> DecodeResult:
         # window is filtered post-trigger data accumulated so far, not necessarily
-        # a complete trial. A closing boundary can bypass the readiness gate.
+        # a complete trial. A closing boundary sets info.is_final=True and bypasses
+        # the readiness gate. Never modify the borrowed window in place.
         if not self.should_decode(window):
             return None
-        # latest_raw_segment is required: the most recent mapped epoch
-        # fragment, without epoch filters, or shape (channels, 0) when absent.
-        # It is not all samples since the last decode. This stateless whole-window
-        # decoder ignores it and never modifies either input array in place.
         mean = float(np.mean(window[self.oz_index, :self.sample_count]))
         if not math.isfinite(mean):
             return None

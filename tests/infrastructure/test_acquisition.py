@@ -16,8 +16,15 @@ from omnibci.application.events import (
     CommandRequest,
     CommandResult,
 )
+from omnibci.domain.ports.acquisition import SourceChunk
 from omnibci.domain.signal import SignalChunk
 from omnibci.shared.events import EventType
+
+
+def _sc(samples, events=None) -> SourceChunk:
+    arr = np.asarray(samples)
+    evt = np.zeros(arr.shape[1], dtype=np.int64) if events is None else np.asarray(events, dtype=np.int64)
+    return SourceChunk(samples=arr, events=evt)
 
 
 def _run(coro):
@@ -80,7 +87,7 @@ class _FakeDataSource:
             chunk = self._chunks[self._read_idx]
             self._read_idx += 1
             return chunk
-        return np.zeros((2, 3))
+        return _sc(np.zeros((2, 3)))
 
     async def observe(self):
         from omnibci.domain.ports.acquisition import SourceObservation
@@ -311,7 +318,7 @@ class TestAcquisitionCommandDispatch:
 
 class TestAcquisitionFetch:
     def test_fetch_wraps_chunks_into_signalchunk_with_increasing_sequence(self):
-        chunks = [np.ones((2, 3)) * i for i in range(3)]
+        chunks = [_sc(np.ones((2, 3)) * i) for i in range(3)]
         dm = _FakeDataManager()
         a = _acq(
             data_source=_FakeDataSource(chunks=chunks, fail_after=3),
@@ -322,6 +329,50 @@ class TestAcquisitionFetch:
         assert all(isinstance(c, SignalChunk) for c in dm.pushed)
         assert [c.sequence_id for c in dm.pushed] == [0, 1, 2]
         assert all(c.timestamp > 0 for c in dm.pushed)
+
+    def test_fetch_enforces_fixed_sample_dtype_per_stream_run(self):
+        chunks = [
+            _sc(np.ones((2, 3), dtype=np.float32)),
+            _sc(np.ones((2, 3), dtype=np.float64)),
+        ]
+        dm = _FakeDataManager()
+        a = _acq(data_source=_EOFDataSource(chunks=chunks), data_manager=dm)
+        a._connected = a._streaming = True
+        _run(a.fetch())
+        assert len(dm.pushed) == 1
+        assert dm.pushed[0].samples.dtype == np.float32
+        assert a._fetch_failure and "sample dtype" in a._fetch_failure
+
+        # Starting a fresh stream resets the expected sample dtype.
+        fresh_source = _EOFDataSource(chunks=[_sc(np.ones((2, 3), dtype=np.int32))])
+        fresh_dm = _FakeDataManager()
+        fresh = _acq(data_source=fresh_source, data_manager=fresh_dm)
+        async def run_two():
+            await fresh._on_connect()
+            await fresh._on_start_stream()
+            await fresh.fetch_task
+            fresh_source._chunks = [_sc(np.ones((2, 3), dtype=np.float64))]
+            fresh_source._read_idx = 0
+            await fresh._on_start_stream()
+            await fresh.fetch_task
+        _run(run_two())
+        assert [c.samples.dtype for c in fresh_dm.pushed] == [np.dtype(np.int32), np.dtype(np.float64)]
+
+    def test_fetch_preserves_fortran_strided_nan_and_float32_large_event(self):
+        base = np.asfortranarray(np.arange(24, dtype=np.float32).reshape(2, 12))
+        strided = base[:, ::3]  # shape (2, 4), Fortran & strided
+        strided[0, 1] = np.nan
+        events = np.array([0, 16_777_217, 0, 2**53 - 1], dtype=np.int64)
+        dm = _FakeDataManager()
+        a = _acq(data_source=_EOFDataSource(chunks=[SourceChunk(samples=strided, events=events)]), data_manager=dm)
+        a._connected = a._streaming = True
+        _run(a.fetch())
+        assert a._fetch_failure is None
+        assert len(dm.pushed) == 1
+        delivered = dm.pushed[0]
+        assert delivered.samples.dtype == np.float32
+        assert np.isnan(delivered.samples[0, 1])
+        assert delivered.events.tolist() == [0, 16_777_217, 0, 2**53 - 1]
 
     def test_fetch_stops_silently_on_cancel(self):
         dm = _FakeDataManager()
@@ -430,7 +481,7 @@ class TestStateProjectionEmission:
 
     def test_eof_closes_stream_and_emits_truth(self):
         """EOF stops the source and projects streaming=False to clients."""
-        source = _EOFDataSource(chunks=[np.ones((2, 3))])
+        source = _EOFDataSource(chunks=[_sc(np.ones((2, 3)))])
         acq, bus = self._make(source)
         _run(acq._on_connect())
 
@@ -482,10 +533,10 @@ def _counter_runtime(chunks, sink=None):
 async def test_stream_counts_reset_but_chunk_sequence_continues():
     from unittest.mock import AsyncMock
 
-    acq = _counter_runtime([np.zeros((3, 4)), np.zeros((3, 1))])
+    acq = _counter_runtime([_sc(np.zeros((2, 4))), _sc(np.zeros((2, 1)))])
     await acq.fetch()
     assert (acq.stream_chunk_count, acq.stream_sample_count, acq._last_sequence) == (2, 5, 1)
-    acq.data_source.read_chunk = AsyncMock(side_effect=[np.zeros((3, 2)), None])
+    acq.data_source.read_chunk = AsyncMock(side_effect=[_sc(np.zeros((2, 2))), None])
     await acq.fetch()
     assert (acq.stream_chunk_count, acq.stream_sample_count, acq._last_sequence) == (1, 2, 2)
     fresh = _counter_runtime([])
@@ -499,7 +550,7 @@ async def test_rejected_main_delivery_does_not_increment_counts():
     def reject(_):
         raise RuntimeError("main queue rejected the chunk")
 
-    acq = _counter_runtime([np.zeros((2, 7))], SimpleNamespace(put_data=reject))
+    acq = _counter_runtime([_sc(np.zeros((2, 7)))], SimpleNamespace(put_data=reject))
     await acq.fetch()
     assert (acq.stream_chunk_count, acq.stream_sample_count, acq._last_sequence) == (0, 0, -1)
     assert "main queue rejected" in acq._fetch_failure
@@ -519,11 +570,12 @@ async def test_eof_boundary_separates_reads_without_waiting_for_processing(recon
     from tests.infrastructure.test_stream_drain import _Decoder, _processor
 
     from omnibci.sdk import PluginContext
-    raw = np.array([[10, 11, 12, 13], [1, 0, 0, 0]])
+    samples = np.array([[10, 11, 12, 13]], dtype=np.float64)
+    markers = np.array([1, 0, 0, 0], dtype=np.int64)
     source = FileReader(PluginContext(parameters={"data_file_path": "test.cnt", "file_reader_chunk_size": 2}, resource_root=Path(__file__).parent))
 
     async def read_chunk(*, start, end):
-        return raw[:, start:end] if start < raw.shape[1] else None
+        return SourceChunk(samples=samples[:, start:end], events=markers[start:end]) if start < samples.shape[1] else None
 
     async def connect():
         source.reader_adapter = SimpleNamespace(read_chunk=read_chunk, close=AsyncMock())

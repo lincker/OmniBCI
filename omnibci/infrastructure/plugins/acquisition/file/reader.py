@@ -5,23 +5,9 @@
 # @Date     : 2025-04-17 07:05
 import asyncio
 from copy import deepcopy
-import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
-from platformdirs import user_config_path
-
-from omnibci.sdk import PluginContext, SignalSource, SourceCheckpoint, SourceObservation
-
-
-def _recording_base_dir() -> Path:
-    """Resolve the active configuration directory without importing host internals."""
-    override = os.environ.get("OMNIBCI_CONFIG_DIR")
-    if override:
-        path = Path(override).expanduser()
-        if not path.is_absolute():
-            raise ValueError("OMNIBCI_CONFIG_DIR must be an absolute path")
-        return path.resolve()
-    return Path(user_config_path("OmniBCI", appauthor=False, roaming=False)).resolve()
+from omnibci.sdk import PluginContext, SignalSource, SourceCheckpoint, SourceChunk, SourceObservation
 
 
 class FileReader(SignalSource):
@@ -41,13 +27,8 @@ class FileReader(SignalSource):
         file_path = parameters.get('data_file_path', '')
         if not isinstance(file_path, (str, Path)) or not str(file_path).strip():
             raise ValueError("Select a recording file before starting acquisition")
-        expanded = Path(file_path).expanduser()
-        if expanded.is_absolute():
-            resolved = expanded.resolve()
-        else:
-            native_relative = Path(*PurePosixPath(str(file_path)).parts)
-            resolved = (_recording_base_dir() / native_relative).resolve()
-        self.file_path = str(resolved)
+        # The executing node resolves relative format="path" parameters before construction.
+        self.file_path = str(Path(file_path).expanduser().resolve())
 
     async def connect(self) -> None:
         """Open the signal file."""
@@ -82,21 +63,21 @@ class FileReader(SignalSource):
             self._resume_checkpoint = None
         self._is_streaming = True
 
-    async def read_chunk(self):
+    async def read_chunk(self) -> SourceChunk | None:
         """Read one chunk, returning ``None`` at the end of the file."""
         self._read_in_progress = True
         try:
             # Pace before delivery: cancellation must not skip an unreturned chunk.
             await asyncio.sleep(0.01)
-            raw_data = await self.reader_adapter.read_chunk(
+            chunk = await self.reader_adapter.read_chunk(
                 start=self.file_pointer, end=self.file_pointer + self._chunk_size,
             )
-            if raw_data is None:
+            if chunk is None:
                 self._is_streaming = False
                 return None
-            self.file_pointer += raw_data.shape[1]
+            self.file_pointer += chunk.samples.shape[1]
             # No await between cursor advancement and returning the delivered data.
-            return raw_data
+            return chunk
         finally:
             self._read_in_progress = False
 
@@ -144,7 +125,7 @@ class FileReader(SignalSource):
         if (checkpoint.resource_id != identity["path"]
                 or checkpoint.resource_revision != f'{identity["size"]}:{identity["mtime_ns"]}'):
             raise ValueError("Checkpoint source file differs or has changed")
-        if checkpoint.state["next_sample"] > self.reader_adapter.data.shape[1]:
+        if checkpoint.state["next_sample"] > self.reader_adapter.samples.shape[1]:
             raise ValueError("Checkpoint sample position exceeds the signal file length")
 
     async def stop_stream(self) -> None:

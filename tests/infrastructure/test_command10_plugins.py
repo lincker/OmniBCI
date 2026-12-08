@@ -21,11 +21,14 @@ from omnibci.infrastructure.plugins.algorithms.decoders.command10_fbcca.decoder 
 from omnibci.infrastructure.plugins.algorithms.decoders.command10_fbcca.targets import TARGETS
 from omnibci.infrastructure.signal_processing.epoch.epoch_processor import EpochProcessor
 from omnibci.sdk import (
+    Abstention,
     ChannelDescriptor,
+    DecodeInfo,
     Decoder,
     Paradigm,
     RenderSurface,
     SignalInfo,
+    SourceChunk,
     TextureHandle,
     TriggerOutput,
 )
@@ -95,7 +98,7 @@ def test_all_ten_noisy_delayed_targets_decode_to_matching_ids(target_id, rate):
         instance.begin_epoch()
         data = synthetic(target_id, rate)
         assert instance.should_decode(data)
-        result = instance.decode(data, latest_raw_segment=data[:, -23:])
+        result = instance.decode(data, DecodeInfo(is_final=False))
         assert result is not None
         assert result.target_id == target_id
         assert 0.3 <= result.confidence <= 1
@@ -117,9 +120,10 @@ def test_exact_readiness_and_forced_short_windows(decoder):
     data = synthetic(10)
     end = 35 + 750
     assert not decoder.should_decode(data[:, :end - 1])
-    assert decoder.decode(data[:, :end - 1], latest_raw_segment=data[:, :0]) is None
+    assert decoder.decode(data[:, :end - 1], DecodeInfo(is_final=False)) is None
+    assert decoder.decode(data[:, :end - 1], DecodeInfo(is_final=True)) is None
     assert decoder.should_decode(data[:, :end])
-    assert decoder.decode(data[:, :end], latest_raw_segment=data[:, :0]).target_id == 10
+    assert decoder.decode(data[:, :end], DecodeInfo(is_final=False)).target_id == 10
 
 
 @pytest.mark.parametrize("target_id", range(1, 11))
@@ -129,7 +133,7 @@ def test_minimum_window_and_single_eeg_channel(target_id):
         instance.setup()
         instance.begin_epoch()
         data = synthetic(target_id, 200, channels=1)[:, :200]
-        assert instance.decode(data, latest_raw_segment=data[:, :0]).target_id == target_id
+        assert instance.decode(data, DecodeInfo(is_final=False)).target_id == target_id
     finally:
         instance.teardown()
 
@@ -138,7 +142,7 @@ def test_offset_and_fixed_window_ignore_excluded_samples(decoder):
     data = synthetic(6)
     data[:, :35] = 1e6
     data[:, 785:] = synthetic(1)[:, 785:]
-    assert decoder.decode(data, latest_raw_segment=data[:, -10:]).target_id == 6
+    assert decoder.decode(data, DecodeInfo(is_final=False)).target_id == 6
 
 
 @pytest.mark.parametrize("kind", ["zero", "constant", "noise", "nan", "inf", "shared_harmonic"])
@@ -154,8 +158,9 @@ def test_unusable_or_ambiguous_windows_abstain(decoder, kind):
         data[0, 200] = float(kind)
     else:
         data[:] = np.sin(2 * np.pi * 24 * np.arange(data.shape[1]) / 250)
-    assert decoder.decode(data, latest_raw_segment=data[:, :0]) is None
-    assert not decoder.should_decode(data)
+    result = decoder.decode(data, DecodeInfo(is_final=False))
+    assert isinstance(result, Abstention)
+    assert result.detail
 
 
 @pytest.mark.parametrize("parameter", ["min_score", "min_margin"])
@@ -165,7 +170,9 @@ def test_explicit_rejection_thresholds_are_applied(parameter):
         instance.setup()
         instance.begin_epoch()
         data = synthetic(7)
-        assert instance.decode(data, latest_raw_segment=data[:, :0]) is None
+        result = instance.decode(data, DecodeInfo(is_final=False))
+        assert isinstance(result, Abstention)
+        assert parameter in result.detail
     finally:
         instance.teardown()
 
@@ -175,7 +182,7 @@ def test_duplicate_and_flat_channels_do_not_create_spurious_cca_dimensions(decod
     data = np.vstack((signal, signal, np.full(signal.size, 123.0)))
     assert _basis(data).shape[1] == 1
     assert _basis(np.zeros_like(data)).shape[1] == 0
-    assert decoder.decode(data, latest_raw_segment=data[:, :0]).target_id == 4
+    assert decoder.decode(data, DecodeInfo(is_final=False)).target_id == 4
 
 
 def test_readonly_inputs_are_unchanged_and_epoch_reset_reuses_resources(decoder):
@@ -185,9 +192,7 @@ def test_readonly_inputs_are_unchanged_and_epoch_reset_reuses_resources(decoder)
     references, filters = decoder._references, decoder._filters
     for _ in range(2):
         decoder.begin_epoch()
-        assert decoder.decode(data, latest_raw_segment=data[:, -5:]).target_id == 9
-        assert not decoder.should_decode(data)
-        assert decoder.decode(data, latest_raw_segment=data[:, :0]) is None
+        assert decoder.decode(data, DecodeInfo(is_final=False)).target_id == 9
     np.testing.assert_array_equal(data, before)
     assert decoder._references is references and decoder._filters is filters
 
@@ -195,7 +200,7 @@ def test_readonly_inputs_are_unchanged_and_epoch_reset_reuses_resources(decoder)
 @pytest.mark.parametrize("scale", [1e-6, 1e6])
 def test_channel_units_and_order_do_not_change_prediction(decoder, scale):
     data = synthetic(8)[::-1] * scale
-    assert decoder.decode(data, latest_raw_segment=data[:, :0]).target_id == 8
+    assert decoder.decode(data, DecodeInfo(is_final=False)).target_id == 8
 
 
 @pytest.mark.parametrize("parameters", [
@@ -225,13 +230,13 @@ def test_invalid_window_shape_or_dtype_is_rejected(decoder, data):
     with pytest.raises(ValueError):
         decoder.should_decode(data)
     with pytest.raises(ValueError):
-        decoder.decode(data, latest_raw_segment=np.zeros((3, 0)))
+        decoder.decode(data, DecodeInfo(is_final=False))
 
 
-def test_latest_segment_requires_the_sdk_matrix_contract(decoder):
+def test_decode_requires_decode_info(decoder):
     data = synthetic(1)
-    with pytest.raises(ValueError):
-        decoder.decode(data, latest_raw_segment=None)
+    with pytest.raises(TypeError, match="DecodeInfo"):
+        decoder.decode(data, None)
 
 
 def test_setup_teardown_and_reinitialization():
@@ -249,15 +254,16 @@ def test_setup_teardown_and_reinitialization():
     instance.setup()
     instance.begin_epoch()
     data = synthetic(1)
-    assert instance.decode(data, latest_raw_segment=data[:, :0]).target_id == 1
+    assert instance.decode(data, DecodeInfo(is_final=False)).target_id == 1
     instance.teardown()
 
 
 def test_rejected_epoch_can_be_followed_by_a_valid_epoch(decoder):
-    assert decoder.decode(np.zeros((3, 1000)), latest_raw_segment=np.zeros((3, 0))) is None
+    result = decoder.decode(np.zeros((3, 1000)), DecodeInfo(is_final=False))
+    assert isinstance(result, Abstention)
     decoder.begin_epoch()
     data = synthetic(3)
-    assert decoder.decode(data, latest_raw_segment=data[:, :0]).target_id == 3
+    assert decoder.decode(data, DecodeInfo(is_final=False)).target_id == 3
 
 
 def test_partial_setup_failure_can_be_cleaned_up_and_retried(monkeypatch):
@@ -322,7 +328,7 @@ def test_standalone_zip_installs_with_all_protocol_files_and_decodes(tmp_path):
         for target_id in range(1, 11):
             instance.begin_epoch()
             data = synthetic(target_id)
-            result = instance.decode(data, latest_raw_segment=data[:, -25:])
+            result = instance.decode(data, DecodeInfo(is_final=False))
             assert result.target_id == target_id
     finally:
         instance.teardown()
@@ -335,13 +341,14 @@ def test_epoch_host_keeps_cue_labels_separate_and_resets_repeated_free_choice():
         dec.setup()
         for event_id, target_id in ((1, 9), (11, 5), (11, 10)):
             data = synthetic(target_id)
-            markers = np.zeros(data.shape[1])
+            markers = np.zeros(data.shape[1], dtype=np.int64)
             markers[0] = event_id
-            raw = np.vstack((data, markers))
             epoch = EpochProcessor(dec, sample_rate=250)
-            epoch.initialize_epoch(SignalChunk(1, 0, raw[:, :300]), 0, event_id)
+            epoch.initialize_epoch(SignalChunk(1, 0, SourceChunk(samples=data[:, :300], events=markers[:300])), 0, event_id)
             assert epoch.decode_if_ready() == (False, None)
-            complete, classification = epoch.process_chunk(SignalChunk(2, 1, raw[:, 300:785]))
+            complete, classification = epoch.process_chunk(
+                SignalChunk(2, 1, SourceChunk(samples=data[:, 300:785], events=markers[300:785])),
+            )
             assert complete
             assert classification.event_id == event_id
             assert classification.target_id == target_id
@@ -349,10 +356,83 @@ def test_epoch_host_keeps_cue_labels_separate_and_resets_repeated_free_choice():
             assert not classification.forced
             assert epoch.decode_if_ready() == (False, None)
         short = EpochProcessor(dec, sample_rate=250)
-        short.initialize_epoch(SignalChunk(3, 0, raw[:, :100]), 0, 11)
+        short.initialize_epoch(SignalChunk(3, 0, SourceChunk(samples=data[:, :100], events=markers[:100])), 0, 11)
         assert short.force_decode_at_boundary() == (False, None)
     finally:
         dec.teardown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("splits", [(250,), (100, 150)])
+async def test_command10_abstains_on_250_sample_window_in_real_processor(splits):
+    from queue import Queue
+    from types import SimpleNamespace
+    from omnibci.infrastructure.ipc.data_manager import DataManager
+    from omnibci.infrastructure.plugins.algorithms.epoch.detector import DefaultEpochDetector
+    from omnibci.infrastructure.signal_processing.signal_processor import SignalProcessor, SignalProcessorCommand
+    from omnibci.sdk import PluginContext
+    from omnibci.shared.events import EventType
+
+    dec = make_decoder(rate=250, channels=3, window_duration=1.0, offset_time=0.0)
+    detector = DefaultEpochDetector(PluginContext(parameters={}, resource_root=PACKAGE))
+    events = []
+    data = DataManager(Queue())
+    processor = SignalProcessor(
+        detector, dec, Queue(), data, SimpleNamespace(put_event=events.append),
+        sample_rate=250.0,
+    )
+    processor._input_attached = True
+    try:
+        flat = np.zeros((3, 250), dtype=np.float64)
+        markers = np.zeros(250, dtype=np.int64)
+        markers[0] = 5
+        offset = 0
+        seq = 0
+        for size in splits:
+            data.put_data(SignalChunk(1, seq, SourceChunk(
+                samples=flat[:, offset:offset + size], events=markers[offset:offset + size],
+            )))
+            await processor._current_state.run()
+            offset += size
+            seq += 1
+
+        # Closed immediately at 250 samples with buffer released.
+        assert processor.current_epoch is None
+        assert processor._current_state is processor._awaiting_state
+        epochs = [e.data for e in events if e.type is EventType.EpochProcessed]
+        trials = [e.data for e in events if e.type is EventType.TrialCompleted]
+        assert len(epochs) == 1 and not trials
+        assert epochs[0].status == "no_result"
+        assert epochs[0].reason == "decoder_abstained"
+        assert epochs[0].detail == "Flat signal in decode window"
+        assert epochs[0].sample_count == 250
+
+        # Four more unmarked blocks + stop produce zero additional records or interruptions.
+        for _ in range(4):
+            data.put_data(SignalChunk(2, seq, SourceChunk(
+                samples=np.zeros((3, 25), dtype=np.float64), events=np.zeros(25, dtype=np.int64),
+            )))
+            await processor._current_state.run()
+            seq += 1
+        assert len([e for e in events if e.type is EventType.EpochProcessed]) == 1
+
+        # A new start still opens a fresh epoch and decodes cleanly.
+        valid = synthetic(3, rate=250)[:, :250]
+        next_markers = np.zeros(250, dtype=np.int64)
+        next_markers[0] = 6
+        data.put_data(SignalChunk(3, seq, SourceChunk(samples=valid, events=next_markers)))
+        await processor._current_state.run()
+        trials = [e.data for e in events if e.type is EventType.TrialCompleted]
+        assert len(trials) == 1 and trials[0].classification.target_id == 3
+        assert processor.current_epoch is None
+
+        processor._execute((SignalProcessorCommand.should_stop, None))
+        await processor.serve()
+        all_epochs = [e.data for e in events if e.type is EventType.EpochProcessed]
+        assert len(all_epochs) == 2
+        assert all(item.status != "interrupted" for item in all_epochs)
+    finally:
+        processor._close_pipelines()
 
 
 def test_builtin_is_a_standalone_paradigm_with_generic_trial_controls():

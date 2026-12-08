@@ -19,7 +19,7 @@ from enum import IntEnum
 
 import numpy as np
 
-from omnibci.sdk import ChannelDescriptor, PluginContext, SignalInfo, SignalSource, SourceObservation
+from omnibci.sdk import ChannelDescriptor, PluginContext, SignalInfo, SignalSource, SourceChunk, SourceObservation
 
 logger = logging.getLogger(__name__)
 
@@ -297,7 +297,7 @@ class Curry8DataReader(SignalSource):
         finally:
             self._is_streaming = False
 
-    async def read_chunk(self) -> np.ndarray:
+    async def read_chunk(self) -> SourceChunk:
         if not self._is_streaming:
             raise RuntimeError("Start the CURRY stream before reading data")
 
@@ -456,7 +456,7 @@ class Curry8DataReader(SignalSource):
             )
         return tuple(labels)
 
-    def _parse_eeg(self, body: bytes) -> np.ndarray:
+    def _parse_eeg(self, body: bytes) -> SourceChunk:
         metadata = self._metadata
         if metadata is None:
             raise Curry8ProtocolError("Received CURRY EEG data before metadata")
@@ -472,11 +472,11 @@ class Curry8DataReader(SignalSource):
                 f"Invalid CURRY EEG body size {len(body)} for "
                 f"{metadata.channel_count} channels"
             )
-        samples = np.frombuffer(body, dtype=dtype)
-        packet = samples.reshape(-1, metadata.channel_count).T.copy()
-        # Select the stimulus byte from decoded values, including float32 triggers.
-        packet[-1] = packet[-1].astype(np.int64) & 0xFF
-        return packet
+        raw = np.frombuffer(body, dtype=dtype).reshape(-1, metadata.channel_count).T
+        eeg = raw[:-1, :].copy()
+        # Select the low stimulus byte from decoded values, including float32 triggers.
+        events = raw[-1, :].astype(np.int64) & 0xFF
+        return SourceChunk(samples=eeg, events=events)
 
     def _detach_transport(
         self,

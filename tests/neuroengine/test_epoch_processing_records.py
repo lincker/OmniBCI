@@ -18,7 +18,8 @@ from omnibci.infrastructure.ipc.event_bus import EventBus
 from omnibci.infrastructure.signal_processing.signal_processor import (
     SignalProcessorCommand,
 )
-from tests.processing_helpers import marker_boundaries, make_processor as SignalProcessor
+from tests.processing_helpers import make_chunk, marker_boundaries, make_processor as SignalProcessor
+from omnibci.domain.ports.algorithm import Abstention, Filter
 from omnibci.shared.events import EventType
 
 
@@ -26,8 +27,8 @@ class Markers(EpochDetector):
     def __init__(self):
         pass
 
-    def detect(self, raw_data):
-        return marker_boundaries(raw_data)
+    def detect(self, chunk):
+        return marker_boundaries(chunk)
 
 
 class OptionalResult(Decoder):
@@ -48,7 +49,7 @@ class OptionalResult(Decoder):
     def should_decode(self, window):
         return self.ready
 
-    def decode(self, window, *, latest_raw_segment):
+    def decode(self, window, info):
         if self.fail:
             raise RuntimeError("decoder failed")
         return self.result
@@ -66,10 +67,10 @@ def processor(decoder=None, *, event_bus=None):
 
 
 async def feed(value, values, markers, sequence=0):
-    raw = np.vstack((values, markers))
-    value.data_manager.put_data(SignalChunk(0, sequence, raw))
+    samples = np.asarray([values])
+    value.data_manager.put_data(make_chunk(samples, markers, timestamp=0, sequence_id=sequence))
     await value._current_state.run()
-    return raw
+    return samples
 
 
 def records(events):
@@ -149,8 +150,10 @@ async def test_boundary_result_keeps_forced_classification_and_signal_counts():
 async def test_drain_records_epoch_before_receipt_and_does_not_repeat_on_stop(
     ready, result, status, trial_number,
 ):
-    value, events = processor(OptionalResult(ready=ready, result=result))
+    decoder = OptionalResult(ready=False, result=result)
+    value, events = processor(decoder)
     await feed(value, [1, 2], [7, 0])
+    decoder.ready = ready
     value.data_manager.put_data(StreamBarrier("drain", "generation", "revision", 0))
     await value._current_state.run()
     value.command_queue.put((SignalProcessorCommand.should_stop, None))
@@ -204,8 +207,10 @@ async def test_per_epoch_decoder_reset_failure_is_recorded_without_signal_data()
 
 @pytest.mark.asyncio
 async def test_drain_error_is_recorded_once_even_if_drain_is_retried():
-    value, events = processor(OptionalResult(ready=True, fail=True))
+    decoder = OptionalResult(ready=False, fail=True)
+    value, events = processor(decoder)
     await feed(value, [1, 2], [7, 0])
+    decoder.ready = True
     for command in ("first", "retry"):
         value.data_manager.put_data(StreamBarrier(command, "generation", "revision", 0))
         await value._current_state.run()
@@ -235,7 +240,7 @@ async def test_direct_processor_stop_records_interrupted_active_epoch():
 @pytest.mark.asyncio
 async def test_first_success_remains_when_second_epoch_in_same_chunk_fails():
     class SecondFails(OptionalResult):
-        def decode(self, window, *, latest_raw_segment):
+        def decode(self, window, info):
             if window[0, 0] == 3:
                 raise RuntimeError("second epoch failed")
             return Prediction(2)
@@ -280,8 +285,108 @@ async def test_terminal_record_never_builds_or_retains_signal_snapshot():
     assert set(asdict(captured)) == {
         "generation", "epoch_number", "event_id", "processing_revision", "acquisition_revision", "sample_rate",
         "channel_count", "sample_count", "pre_trigger_samples", "started_at", "completed_at",
-        "status", "reason", "classification", "trial_number", "error",
+        "status", "reason", "classification", "trial_number", "error", "detail",
     }
+    assert captured.detail is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["ordinary", "end_marker", "next_start", "drain"])
+async def test_decoder_abstention_closes_immediately_with_detail_and_never_interrupts(mode):
+    decoder = OptionalResult(ready=(mode in {"ordinary", "drain"}), result=Abstention(detail="low snr"))
+    value, events = processor(decoder)
+    if mode == "ordinary":
+        await feed(value, [1, 2], [7, 0], sequence=0)
+        await feed(value, [3, 4], [0, 0], sequence=1)
+    elif mode == "end_marker":
+        await feed(value, [1, 2], [7, 255], sequence=0)
+    elif mode == "next_start":
+        await feed(value, [1, 2], [7, 9], sequence=0)
+    else:
+        await feed(value, [1, 2], [7, 0], sequence=0)
+        value.data_manager.put_data(StreamBarrier("drain", "generation", "revision", 0))
+        await value._current_state.run()
+
+    captured = records(events)
+    assert len(captured) == 1
+    assert captured[0].status == "no_result"
+    assert captured[0].reason == "decoder_abstained"
+    assert captured[0].detail == "low snr"
+    assert captured[0].classification is None
+    assert captured[0].trial_number is None
+    assert captured[0].error is None
+    assert value.completed_trials == 0
+    assert not any(event.type is EventType.TrialCompleted for event in events)
+    if mode == "drain":
+        receipt = [event.data for event in events if event.type is EventType.CommandResult][-1]
+        assert receipt.ok and receipt.data["interrupted_epoch"] is False
+    if mode != "next_start":
+        assert value.current_epoch is None
+
+
+@pytest.mark.asyncio
+async def test_filter_and_decoder_setup_runs_in_order_and_tears_down_in_reverse():
+    log = []
+
+    class StageFilter(Filter):
+        def __init__(self, label, *, fail_setup=False):
+            self.label = label
+            self.fail_setup = fail_setup
+
+        def setup(self):
+            log.append(f"setup:{self.label}")
+            if self.fail_setup:
+                raise RuntimeError(f"{self.label} setup failed")
+
+        def apply(self, data, info):
+            return data
+
+        def teardown(self):
+            log.append(f"teardown:{self.label}")
+
+    class StageDecoder(OptionalResult):
+        def __init__(self, *, fail_setup=False):
+            super().__init__()
+            self.fail_setup = fail_setup
+
+        def setup(self):
+            log.append("setup:decoder")
+            if self.fail_setup:
+                raise RuntimeError("decoder setup failed")
+
+        def teardown(self):
+            log.append("teardown:decoder")
+
+    # Happy path: F0 -> F1 -> Decoder setup, then Decoder -> F1 -> F0 teardown on stop.
+    proc = SignalProcessor(
+        Markers(), StageDecoder(), Queue(), DataManager(Queue()),
+        SimpleNamespace(put_event=lambda e: None),
+        sample_rate=10, filters=[StageFilter("f0"), StageFilter("f1")],
+    )
+    assert log == ["setup:f0", "setup:f1", "setup:decoder"]
+    proc.command_queue.put((SignalProcessorCommand.should_stop, None))
+    await proc.serve()
+    assert log == ["setup:f0", "setup:f1", "setup:decoder", "teardown:decoder", "teardown:f1", "teardown:f0"]
+
+    # Partial setup failure at F1: tears down F1 then F0, never touches Decoder.
+    log.clear()
+    with pytest.raises(RuntimeError, match="f1 setup failed"):
+        SignalProcessor(
+            Markers(), StageDecoder(), Queue(), DataManager(Queue()),
+            SimpleNamespace(put_event=lambda e: None),
+            sample_rate=10, filters=[StageFilter("f0"), StageFilter("f1", fail_setup=True)],
+        )
+    assert log == ["setup:f0", "setup:f1", "teardown:f1", "teardown:f0"]
+
+    # Partial setup failure at Decoder: tears down Decoder, F1, F0 in reverse.
+    log.clear()
+    with pytest.raises(RuntimeError, match="decoder setup failed"):
+        SignalProcessor(
+            Markers(), StageDecoder(fail_setup=True), Queue(), DataManager(Queue()),
+            SimpleNamespace(put_event=lambda e: None),
+            sample_rate=10, filters=[StageFilter("f0"), StageFilter("f1")],
+        )
+    assert log == ["setup:f0", "setup:f1", "setup:decoder", "teardown:decoder", "teardown:f1", "teardown:f0"]
 
 
 @pytest.mark.asyncio

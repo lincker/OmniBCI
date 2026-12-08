@@ -29,7 +29,7 @@ import asyncio
 import json
 from pathlib import Path
 import numpy as np
-from omnibci.sdk import ChannelDescriptor, SignalInfo, SignalSource, SourceCheckpoint, SourceObservation
+from omnibci.sdk import ChannelDescriptor, SignalInfo, SignalSource, SourceCheckpoint, SourceChunk, SourceObservation
 class Replay(SignalSource):
     trigger_mode = "events"
     resume_mode = "checkpoint"
@@ -52,7 +52,7 @@ class Replay(SignalSource):
     async def read_chunk(self):
         await asyncio.sleep(.01)
         self.cursor += self.size
-        return np.zeros((2,self.size))
+        return SourceChunk(samples=np.zeros((1, self.size)), events=np.zeros(self.size, dtype=np.int64))
     async def observe(self):
         return SourceObservation(native_text='Test recording', signal_info=SignalInfo(self.sample_rate,
             (ChannelDescriptor(0, 'CH1', 'eeg', 'V', channel_id='channel-0'),)),

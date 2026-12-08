@@ -32,9 +32,9 @@ class ValueDecoder(Decoder):
         pass
 
     def should_decode(self, window):
-        return True
+        return window.shape[1] >= 4
 
-    def decode(self, window, *, latest_raw_segment):
+    def decode(self, window, info):
         return Prediction(int(window[0, 0]))
 
 
@@ -42,7 +42,7 @@ class Add(Filter):
     def __init__(self, value):
         self.value = value
 
-    def apply(self, data, *, pre_trigger_data):
+    def apply(self, data, info):
         return data + self.value
 
 
@@ -50,7 +50,7 @@ class Multiply(Filter):
     def __init__(self, value):
         self.value = value
 
-    def apply(self, data, *, pre_trigger_data):
+    def apply(self, data, info):
         return data * self.value
 
 
@@ -58,12 +58,13 @@ class Markers(EpochDetector):
     def __init__(self):
         pass
 
-    def detect(self, raw_data):
-        return marker_boundaries(raw_data)
+    def detect(self, chunk):
+        return marker_boundaries(chunk)
 
 
 def _chunk(markers, sequence=1):
-    return SignalChunk(1, sequence, np.vstack((np.ones(len(markers)), markers)))
+    from omnibci.domain.ports.acquisition import SourceChunk
+    return SignalChunk(1, sequence, SourceChunk(samples=np.ones((1, len(markers))), events=np.asarray(markers, dtype=np.int64)))
 
 
 @pytest.fixture

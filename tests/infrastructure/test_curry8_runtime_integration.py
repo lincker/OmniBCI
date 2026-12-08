@@ -15,6 +15,7 @@ from omnibci.application.events import CommandRequest, ProcessingInputStart, Sig
 from omnibci.application.configuration.models import ProfileBinding
 from omnibci.domain.channel_mapping import ChannelBinding, ProcessingInput, compile_processing_plan
 from omnibci.domain.ports.acquisition import SignalSource
+from omnibci.domain.signal import SignalChunk
 from omnibci.application.source_metadata import descriptor_layout, source_fingerprint
 from omnibci.infrastructure.acquisition.acquisition import AcquisitionCommand, AcquisitionRuntime
 from omnibci.infrastructure.ipc.data_manager import DataManager
@@ -128,7 +129,7 @@ async def test_simulated_curry_decodes_selected_eeg_without_lifecycle_commands(m
     put_data = data.put_data
 
     def capture(chunk):
-        if hasattr(chunk, "raw_data"):
+        if isinstance(chunk, SignalChunk):
             received.append(chunk)
         return put_data(chunk)
 
@@ -161,7 +162,7 @@ async def test_simulated_curry_decodes_selected_eeg_without_lifecycle_commands(m
         metadata = await acquisition_command(AcquisitionCommand.get_metadata, "metadata")
         descriptor = descriptor_layout(metadata["descriptor"])
         assert descriptor.sample_rate == sample_rate
-        assert descriptor.output_row_count == len(labels)
+        assert descriptor.signal_channel_count == len(labels) - 1
         assert [channel.name for channel in descriptor.channels] == list(labels[:-1])
         assert all(channel.signal_type == "unknown" for channel in descriptor.channels)
         assert json.loads(metadata["metadata"])["channel_labels"] == list(labels)
@@ -200,9 +201,10 @@ async def test_simulated_curry_decodes_selected_eeg_without_lifecycle_commands(m
         result("stop")
         assert [chunk.sequence_id for chunk in received] == list(range(len(blocks)))
         for chunk, expected in zip(received, normalized_blocks, strict=True):
-            np.testing.assert_array_equal(chunk.raw_data, expected)
-            np.testing.assert_array_equal(chunk.triggers, expected[-1])
-            assert chunk.raw_data.dtype == expected.dtype
+            np.testing.assert_array_equal(chunk.samples, expected[:-1])
+            np.testing.assert_array_equal(chunk.events, expected[-1].astype(np.int64))
+            assert chunk.samples.dtype == expected.dtype
+            assert chunk.events.dtype == np.int64
         assert data.empty()
         await asyncio.wait_for(server_done, timeout=2)
         assert requests == [1, 6, 3, 8, 9]

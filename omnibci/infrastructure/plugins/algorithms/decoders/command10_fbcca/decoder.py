@@ -7,7 +7,7 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.signal import cheby1, sosfiltfilt
 
-from omnibci.sdk import Decoder, Prediction, ProcessingContext, SignalInfo
+from omnibci.sdk import Abstention, DecodeInfo, DecodeResult, Decoder, Prediction, ProcessingContext, SignalInfo
 from .targets import REFRESH_RATE_HZ, STIM_FRAMES, TARGETS
 
 
@@ -71,7 +71,6 @@ class Command10FBCCA(Decoder):
                 or self._required_samples > self._sample_rate * STIM_FRAMES // REFRESH_RATE_HZ):
             raise ValueError('Offset and decode window must fit inside the four-second stimulus')
         self._filters = self._references = None
-        self._attempted = False
 
     def setup(self) -> None:
         if self._filters is not None:
@@ -82,7 +81,6 @@ class Command10FBCCA(Decoder):
             target, self._sample_rate, self._sample_count, self._offset_samples,
         )) for target in TARGETS)
         self._filters, self._references = filters, references
-        self._attempted = False
 
     def _require_ready(self):
         if self._filters is None:
@@ -90,11 +88,9 @@ class Command10FBCCA(Decoder):
 
     def begin_epoch(self) -> None:
         self._require_ready()
-        self._attempted = False
 
     def teardown(self) -> None:
         self._filters = self._references = None
-        self._attempted = False
 
     def _check_matrix(self, data):
         if (not isinstance(data, np.ndarray) or data.ndim != 2 or data.shape[0] != self._channels
@@ -104,25 +100,24 @@ class Command10FBCCA(Decoder):
     def should_decode(self, raw_window: NDArray) -> bool:
         self._require_ready()
         self._check_matrix(raw_window)
-        return not self._attempted and raw_window.shape[1] >= self._required_samples
+        return raw_window.shape[1] >= self._required_samples
 
-    def decode(self, filtered_window: NDArray, *, latest_raw_segment: NDArray) -> Prediction | None:
+    def decode(self, filtered_window: NDArray, info: DecodeInfo) -> DecodeResult:
         self._require_ready()
         self._check_matrix(filtered_window)
-        self._check_matrix(latest_raw_segment)
-        if not self.should_decode(filtered_window):
+        if not isinstance(info, DecodeInfo):
+            raise TypeError('decode info must be a DecodeInfo')
+        if filtered_window.shape[1] < self._required_samples:
             return None
-        # One fixed analysis window per epoch, including an abstained decision.
-        self._attempted = True
         data = np.array(filtered_window[:, self._offset_samples:self._required_samples], dtype=float, copy=True)
         if not np.isfinite(data).all():
-            return None
+            return Abstention(detail='Non-finite samples in decode window')
         # Normalize before filtering to avoid dependence on V/uV scale or large DC.
         scale = np.max(np.abs(data), axis=1, keepdims=True)
         data /= np.where(scale > 0, scale, 1)
         data -= data.mean(axis=1, keepdims=True)
         if not np.any(data):
-            return None
+            return Abstention(detail='Flat signal in decode window')
 
         scores = np.zeros(len(TARGETS))
         try:
@@ -135,13 +130,15 @@ class Command10FBCCA(Decoder):
                     rho = np.linalg.svd(basis.T @ reference, compute_uv=False)[0]
                     scores[index] += weight * min(float(rho), 1.0) ** 2
         except np.linalg.LinAlgError:
-            return None
+            return Abstention(detail='Numerical failure during CCA')
         if not np.isfinite(scores).all():
-            return None
+            return Abstention(detail='Non-finite CCA scores')
         ranking = np.argsort(scores)
         best, runner_up = scores[ranking[-1]], scores[ranking[-2]]
-        if (best < self._min_score or best - runner_up < self._min_margin
+        if best < self._min_score:
+            return Abstention(detail='Score below min_score threshold')
+        if (best - runner_up < self._min_margin
                 or np.isclose(best, runner_up, rtol=1e-9, atol=1e-12)):
-            return None
+            return Abstention(detail='Score margin below min_margin threshold')
         # The SDK confidence field carries similarity, not a calibrated probability.
         return Prediction(target_id=TARGETS[int(ranking[-1])].target_id, confidence=float(np.clip(best, 0, 1)))

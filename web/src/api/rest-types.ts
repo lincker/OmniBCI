@@ -1949,7 +1949,7 @@ export interface components {
              * Reason
              * @enum {string}
              */
-            reason: "prediction" | "end_marker" | "next_start" | "stream_stop" | "processor_stop" | "processing_detached" | "source_unavailable" | "error";
+            reason: "prediction" | "end_marker" | "next_start" | "decoder_abstained" | "stream_stop" | "processor_stop" | "processing_detached" | "source_unavailable" | "error";
             /** Sample Rate */
             sample_rate: number | null;
             /** Channel Count */
@@ -1971,6 +1971,8 @@ export interface components {
             /** Trial Number */
             trial_number: number | null;
             result: components["schemas"]["EpochResult"] | null;
+            /** Detail */
+            detail?: string | null;
             /** Error */
             error: string | null;
         };

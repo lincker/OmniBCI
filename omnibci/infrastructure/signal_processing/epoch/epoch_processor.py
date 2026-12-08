@@ -13,7 +13,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 
 from omnibci.domain.classification import Classification
-from omnibci.domain.ports.algorithm import Decoder, Filter, Prediction
+from omnibci.domain.ports.algorithm import Abstention, Decoder, Filter, Prediction
 from omnibci.infrastructure.signal_processing.epoch.pipeline import ProcessingPipeline
 from omnibci.domain.signal import SignalChunk
 from omnibci.infrastructure.signal_processing.arrays import readonly
@@ -35,7 +35,7 @@ class EpochProcessor:
     def __init__(
         self,
         decoder: Decoder,
-        sample_rate: int = 1000,
+        sample_rate: float = 1000.0,
         filters: Optional[List[Filter]] = None,
         processing_revision: str | None = None,
         acquisition_revision: str | None = None,
@@ -56,7 +56,6 @@ class EpochProcessor:
         # Pre-trigger samples captured at epoch open (channels × trigger_offset).
         # Empty when pre-trigger capture is disabled or no history is available.
         self._pre_trigger_data: np.ndarray = np.empty((0, 0))
-        self._current_chunk_data: np.ndarray = self._epoch_data
         self._event_id: Optional[int] = None
         self._pending_decode = False
 
@@ -80,6 +79,8 @@ class EpochProcessor:
         start_idx: int,
         event_id: int,
         pre_trigger_data: Optional[np.ndarray] = None,
+        *,
+        end_idx: Optional[int] = None,
     ) -> None:
         """
         Start a new epoch buffer from *start_idx* within *chunk*.
@@ -93,14 +94,20 @@ class EpochProcessor:
         window so filters can inspect pre-trigger reference samples while the
         decoder sees only post-trigger samples.
 
+        *end_idx* optionally bounds the initial slice to ``[start_idx:end_idx]``
+        without reconstructing a ``SourceChunk`` when another boundary follows
+        in the same chunk.
+
         Raises:
-            ValueError: if *start_idx* is negative.
+            ValueError: if *start_idx* is negative or *end_idx* precedes *start_idx*.
         """
         if start_idx < 0:
             raise ValueError(f"Cannot initialize epoch: invalid start index {start_idx}")
+        if end_idx is not None and end_idx < start_idx:
+            raise ValueError(f"Cannot initialize epoch: invalid end index {end_idx} < {start_idx}")
 
         self.decoder.begin_epoch()
-        self._epoch_data = chunk.data[:, start_idx:]
+        self._epoch_data = chunk.data[:, start_idx:] if end_idx is None else chunk.data[:, start_idx:end_idx]
         # Borrow the initial slice; the first nonempty append allocates storage.
         self._epoch_storage = self._epoch_data
         # Default to empty pre-trigger data with the correct channel count.
@@ -108,7 +115,6 @@ class EpochProcessor:
             pre_trigger_data = chunk.data[:, :0]
         self._pre_trigger_data = pre_trigger_data
         self._event_id = event_id
-        self._current_chunk_data = self._epoch_data
         self._pending_decode = True
         logger.info(
             "Epoch initialised: event_id=%d, window_shape=%s, pre_trigger_samples=%d",
@@ -149,7 +155,6 @@ class EpochProcessor:
             self._epoch_storage[:, size:total] = samples
         # A new view fixes each borrowed window's shape while only the suffix changes.
         self._epoch_data = self._epoch_storage[:, :total]
-        self._current_chunk_data = samples
         self._pending_decode = True
 
     # ------------------------------------------------------------------
@@ -168,29 +173,29 @@ class EpochProcessor:
             raise TypeError(f"{type(self.decoder).__qualname__}.should_decode must return a boolean scalar")
         return bool(ready)
 
-    def process_chunk(self, chunk: SignalChunk) -> Tuple[bool, Optional[Classification]]:
+    def process_chunk(self, chunk: SignalChunk) -> Tuple[bool, Optional[Classification | Abstention]]:
         """
         Ingest one chunk, then decode **only if** should_decode() is satisfied.
 
-        Returns (is_complete, classification). (False, None) means "keep
-        collecting" — either the gate is not met, or the decoder declined.
+        Returns (is_complete, result). (False, None) means "keep collecting" —
+        either the gate is not met, or the decoder returned None.
         """
         self.append_chunk(chunk)
         if not self.should_decode():
             return False, None
         return self._run_pipeline()
 
-    def force_decode_at_boundary(self) -> Tuple[bool, Optional[Classification]]:
+    def force_decode_at_boundary(self) -> Tuple[bool, Optional[Classification | Abstention]]:
         """Attempt decoding at a closing boundary, bypassing the readiness gate."""
         return self._run_pipeline(forced=True)
 
-    def decode_if_ready(self) -> Tuple[bool, Optional[Classification]]:
+    def decode_if_ready(self) -> Tuple[bool, Optional[Classification | Abstention]]:
         """Decode newly buffered data only when the decoder's readiness gate is met."""
         if not self._pending_decode or not self.should_decode():
             return False, None
         return self._run_pipeline()
 
-    def _run_pipeline(self, forced: bool = False) -> Tuple[bool, Optional[Classification]]:
+    def _run_pipeline(self, forced: bool = False) -> Tuple[bool, Optional[Classification | Abstention]]:
         """
         Decode the current buffer. Used by marker-forced paths
         (end / unexpected-start), which bypass the should_decode() gate.
@@ -199,10 +204,10 @@ class EpochProcessor:
             return False, None
         self._pending_decode = False
         try:
-            prediction = self.pipeline.run(
+            outcome = self.pipeline.run(
                 self._epoch_data,
                 pre_trigger_data=self._pre_trigger_data,
-                latest_raw_segment=self._current_chunk_data,  # most recently appended segment
+                is_final=forced,
             )
         except Exception as exc:
             decoder_type = type(self.decoder)
@@ -211,15 +216,20 @@ class EpochProcessor:
                 f"(event_id={self._event_id}, processing_revision={self.processing_revision!r})"
             )
             raise
-        if prediction is None:
+        if outcome is None:
             return False, None
+        if isinstance(outcome, Abstention):
+            logger.info("Decoder abstained (forced=%s, detail=%r)", forced, outcome.detail)
+            return True, outcome
         try:
-            if not isinstance(prediction, Prediction):
-                raise TypeError(f"Decoder must return Prediction or None, got {type(prediction).__name__}")
+            if not isinstance(outcome, Prediction):
+                raise TypeError(
+                    f"Decoder must return Prediction, Abstention, or None, got {type(outcome).__name__}"
+                )
             classification = Classification(
-                target_id=prediction.target_id,
+                target_id=outcome.target_id,
                 event_id=self._event_id,
-                confidence=prediction.confidence,
+                confidence=outcome.confidence,
                 forced=forced,
             )
         except (TypeError, ValueError) as exc:

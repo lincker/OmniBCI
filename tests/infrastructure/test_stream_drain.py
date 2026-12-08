@@ -20,7 +20,8 @@ from omnibci.application.events import (
 )
 from omnibci.application.services.acquisition_service import AcquisitionAppService
 from omnibci.application.services.command_result_service import CommandResultBroker
-from omnibci.domain.ports.algorithm import Decoder, EpochDetector, EpochBoundary, Prediction
+from omnibci.domain.ports.acquisition import SourceChunk
+from omnibci.domain.ports.algorithm import Abstention, DecodeInfo, Decoder, EpochDetector, EpochBoundary, Prediction
 from omnibci.domain.signal import SignalChunk
 from omnibci.infrastructure.acquisition.acquisition import AcquisitionRuntime, AcquisitionCommand
 from omnibci.infrastructure.ipc.data_manager import DataManager
@@ -54,9 +55,9 @@ class _Detector(EpochDetector):
     def __init__(self):
         pass
 
-    def detect(self, raw_data):
+    def detect(self, chunk: SourceChunk):
         return tuple(EpochBoundary(offset=int(index), kind="start", event_id=1)
-                     for index in np.flatnonzero(raw_data[-1] == 1))
+                     for index in np.flatnonzero(chunk.events == 1))
 
 
 class _Decoder(Decoder):
@@ -69,31 +70,33 @@ class _Decoder(Decoder):
     def teardown(self):
         pass
 
-    def __init__(self, samples=4, delay=0, decline=False, fail=False):
+    def __init__(self, samples=4, delay=0, decline=False, fail=False, abstain=None):
         self.samples = samples
         self.delay = delay
         self.decline = decline
         self.fail = fail
+        self.abstain = abstain
         self.calls = 0
 
     def should_decode(self, window):
         return window.shape[1] >= self.samples
 
-    def decode(self, window, *, latest_raw_segment):
+    def decode(self, window, info: DecodeInfo):
         self.calls += 1
         if self.delay:
             time.sleep(self.delay)
         if self.fail:
             raise RuntimeError("decoder failed")
+        if self.abstain is not None:
+            return Abstention(detail=self.abstain)
         return None if self.decline else Prediction(1)
 
 
 def _chunk(sequence, *, start=False, samples=2):
-    raw = np.ones((2, samples))
-    raw[-1] = 0
+    events = np.zeros(samples, dtype=np.int64)
     if start:
-        raw[-1, 0] = 1
-    return SignalChunk(0, sequence, raw)
+        events[0] = 1
+    return SignalChunk(0, sequence, SourceChunk(samples=np.ones((1, samples)), events=events))
 
 
 def _processor(*, decoder=None, bus=None, data=None):
@@ -202,13 +205,14 @@ async def test_acquisition_shutdown_cancellation_emits_failure_not_success():
 
 @pytest.mark.asyncio
 async def test_barrier_finishes_first_chunk_when_ready_without_forcing_partial_data():
-    decoder = _Decoder(samples=2)
+    decoder = _Decoder(samples=10)
     processor = _processor(decoder=decoder)
     processor.data_manager.put_data(_chunk(0, start=True))
     processor.data_manager.put_data(_barrier(0))
 
     await processor._current_state.run()
     assert decoder.calls == 0
+    decoder.samples = 2
     await processor._current_state.run()
 
     assert decoder.calls == 1
@@ -247,10 +251,11 @@ async def test_stream_restart_keeps_result_numbers_monotonic_without_lifecycle_c
 
 @pytest.mark.asyncio
 async def test_trial_publication_failure_at_barrier_cannot_be_retried_as_success(monkeypatch):
-    decoder = _Decoder(samples=2)
+    decoder = _Decoder(samples=10)
     processor = _processor(decoder=decoder)
     processor.data_manager.put_data(_chunk(0, start=True))
     await processor._current_state.run()
+    decoder.samples = 2
     current_epoch = processor.current_epoch
     put_event = processor.event_bus.put_event
     publication_failed = True
@@ -316,6 +321,32 @@ async def test_barrier_does_not_feed_an_incremental_decoder_the_same_latest_raw_
 
 
 @pytest.mark.asyncio
+async def test_barrier_abstention_records_decoder_abstained_and_not_interrupted():
+    decoder = _Decoder(samples=10, abstain="signal below threshold")
+    processor = _processor(decoder=decoder)
+    processor.data_manager.put_data(_chunk(0, start=True))
+    processor.data_manager.put_data(_barrier(0))
+
+    await processor._current_state.run()
+    assert decoder.calls == 0
+    decoder.samples = 2
+    await processor._current_state.run()
+
+    assert decoder.calls == 1
+    assert processor.completed_trials == 0
+    assert processor.current_epoch is None
+    events = processor.event_bus.events
+    assert [event.type for event in events] == [EventType.EpochProcessed, EventType.CommandResult]
+    record = events[0].data
+    assert record.status == "no_result"
+    assert record.reason == "decoder_abstained"
+    assert record.detail == "signal below threshold"
+    receipt = StreamDrainReceipt.from_value(events[-1].data.data)
+    assert receipt.interrupted_epoch is False
+    assert receipt.completed_trials == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("overrides", [
     {"generation": "stale"}, {"engine_revision": "stale"},
     {"last_sequence": 9},
@@ -351,9 +382,11 @@ async def test_new_source_revision_barrier_drains_old_pipeline_before_source_rep
 
 @pytest.mark.asyncio
 async def test_decoder_error_at_barrier_returns_execution_failure():
-    processor = _processor(decoder=_Decoder(samples=2, fail=True))
+    decoder = _Decoder(samples=10, fail=True)
+    processor = _processor(decoder=decoder)
     processor.data_manager.put_data(_chunk(0, start=True))
     await processor._current_state.run()
+    decoder.samples = 2
     processor.data_manager.put_data(_barrier(0))
 
     await processor._current_state.run()
@@ -387,7 +420,7 @@ async def test_acquisition_sequence_remains_monotonic_across_stream_restarts():
     )
     acquisition._connected = acquisition._streaming = True
     for _ in range(2):
-        source.pending = np.zeros((2, 2))
+        source.pending = SourceChunk(samples=np.zeros((1, 2)), events=np.zeros(2, dtype=np.int64))
         await acquisition.fetch()
 
     assert data.get_data(0).sequence_id == 0

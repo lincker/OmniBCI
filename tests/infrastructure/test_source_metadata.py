@@ -3,7 +3,7 @@ from pathlib import Path
 from copy import deepcopy
 from dataclasses import replace
 from omnibci.domain.ports.acquisition import SourceObservation
-from omnibci.application.source_metadata import source_fingerprint
+from omnibci.application.source_metadata import source_descriptor, source_fingerprint
 from threading import Event as ThreadEvent
 from unittest.mock import AsyncMock, MagicMock
 
@@ -28,10 +28,11 @@ def test_processing_description_preserves_explicit_channel_details(sample_rate, 
               "channel_units": sequence(["V", "uV"]), "channel_ids": sequence(["left", "right"])}
     original = deepcopy(fields)
     metadata = signal_info(**fields)
-    assert metadata.sample_rate == 250
+    assert metadata.sample_rate == 250.0
+    assert isinstance(metadata.sample_rate, float)
     assert metadata.signal_channel_count == 2
-    assert metadata.output_row_count == 3
-    assert metadata.trigger_row_index == 2
+    assert not hasattr(metadata, "output_row_count")
+    assert not hasattr(metadata, "trigger_row_index")
     assert [channel.channel_id for channel in metadata.channels] == ["left", "right"]
     assert [channel.name for channel in metadata.channels] == ["C3", "C4"]
     assert [channel.signal_type for channel in metadata.channels] == ["eeg", "eog"]
@@ -90,8 +91,10 @@ def test_processing_description_requires_explicit_required_fields(missing):
 
 
 @pytest.mark.parametrize("fields, message", [
-    ({**FIELDS, "sample_rate": 249.5}, "positive integer"),
-    ({**FIELDS, "sample_rate": float("inf")}, "positive integer"),
+    ({**FIELDS, "sample_rate": 0}, "positive finite"),
+    ({**FIELDS, "sample_rate": -1.5}, "positive finite"),
+    ({**FIELDS, "sample_rate": True}, "positive finite"),
+    ({**FIELDS, "sample_rate": float("inf")}, "positive finite"),
     ({**FIELDS, "signal_channel_count": 0}, "signal channel count"),
     ({**FIELDS, "channel_labels": ["C3"]}, "exactly 2"),
     ({**FIELDS, "channel_labels": "C3"}, "must be a sequence"),
@@ -104,6 +107,30 @@ def test_processing_description_requires_explicit_required_fields(missing):
 def test_invalid_processing_description_is_rejected(fields, message):
     with pytest.raises(ValueError, match=message):
         signal_info(**fields)
+
+
+def test_processing_description_accepts_fractional_rate_and_normalizes_microvolt():
+    metadata = signal_info(
+        sample_rate=1925.926,
+        signal_channel_count=2,
+        channel_labels=["C3", "C4"],
+        channel_units=["\u00b5V", "\u03bcV"],
+    )
+    assert metadata.sample_rate == pytest.approx(1925.926)
+    assert [channel.unit for channel in metadata.channels] == ["uV", "uV"]
+
+
+def test_source_fingerprint_is_canonical_for_int_and_float_sample_rate():
+    observation = SourceObservation(
+        native_text="native",
+        signal_info=signal_info(sample_rate=250, signal_channel_count=2, channel_labels=["C3", "C4"]),
+        native_event="final-row",
+        provenance="device-reported",
+    )
+    base = source_descriptor(observation, source_id="test-source", connection_id="conn-1")
+    as_int = {**base, "sample_rate": 250}
+    as_float = {**base, "sample_rate": 250.0}
+    assert source_fingerprint(as_int) == source_fingerprint(as_float)
 
 
 def _worker():
@@ -338,7 +365,7 @@ async def test_scan45_metadata_reports_unsupported_query_separately_from_configu
     metadata = await source.observe()
     assert "not implemented" in metadata.native_text.lower()
     descriptor = metadata.signal_info
-    assert descriptor.output_row_count == 3
+    assert not hasattr(descriptor, "output_row_count")
     assert descriptor.signal_channel_count == 2
-    assert descriptor.sample_rate == 250
+    assert descriptor.sample_rate == 250.0
     assert metadata.provenance == "user-declared"

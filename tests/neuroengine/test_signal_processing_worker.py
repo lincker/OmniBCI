@@ -145,7 +145,7 @@ class TestProcessorWiring:
             def should_decode(self, window):
                 return False
 
-            def decode(self, window, *, latest_raw_segment):
+            def decode(self, window, info):
                 reporter.ready.assert_called_once_with()
                 return Prediction(1.9)
 
@@ -181,7 +181,8 @@ class TestProcessorWiring:
                 if event.data.command_id == "prepare":
                     data_manager.put_data(ProcessingInputStart("attach", SignalPreparationReceipt.from_value(receipt), 0))
                 elif event.data.command_id == "attach":
-                    data_manager.put_data(SignalChunk(1, 1, np.array([[1., 2., 3.], [7., 0., 9.]])))
+                    from omnibci.domain.ports.acquisition import SourceChunk
+                    data_manager.put_data(SignalChunk(1, 1, SourceChunk(samples=np.array([[1., 2., 3.]]), events=np.array([7, 0, 9], dtype=np.int64))))
 
         worker.event_bus.put_event.side_effect = feed_after_preparation
         next_data = data_manager.get_data

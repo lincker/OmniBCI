@@ -68,6 +68,7 @@ class ResultsService:
                     "confidence": classification.confidence,
                     "forced": classification.forced,
                 },
+                "detail": record.detail,
                 "error": record.error,
             })
 

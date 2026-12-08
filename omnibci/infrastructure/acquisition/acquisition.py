@@ -23,7 +23,7 @@ from omnibci.application.events import (
     StreamDrainReceipt,
 )
 from omnibci.application.source_metadata import source_descriptor, source_fingerprint
-from omnibci.domain.ports.acquisition import SignalSource, SourceObservation, SourceCheckpoint
+from omnibci.domain.ports.acquisition import SignalSource, SourceCheckpoint, SourceChunk, SourceObservation
 from omnibci.domain.signal import SignalChunk
 from omnibci.application.acquisition_preview import PreviewSelection
 from omnibci.infrastructure.acquisition.preprocessing import ChunkPreprocessor, TriggerEdgePreprocessor
@@ -146,6 +146,7 @@ class AcquisitionRuntime:
         self._last_processing_sequence = self._last_sequence
         self.stream_chunk_count = 0
         self.stream_sample_count = 0
+        self._stream_sample_dtype: np.dtype | None = None
         self._fetch_failure: str | None = None
         self.preview = PreviewCapture(preview_queue)
         self._clear_metadata()
@@ -480,6 +481,7 @@ class AcquisitionRuntime:
             self._fetch_failure = f"{type(exc).__name__}: {exc}"
             raise
         self._streaming = True
+        self._stream_sample_dtype = None
         self._reset_preprocessors("stream_start")
         try:
             if self.preview.queue is not None:
@@ -690,26 +692,32 @@ class AcquisitionRuntime:
         try:
             while True:
                 read_identity = self._preview_identity()
-                raw_data = await self.data_source.read_chunk()
-                if raw_data is None:
+                source_chunk = await self.data_source.read_chunk()
+                if source_chunk is None:
                     # EOF is a clean stream transition and must update the projection.
                     logger.info('Data source end of stream after %d chunks; fetch task finished',
                                 self.stream_chunk_count)
                     await self._finish_stream()
                     break
+                if not isinstance(source_chunk, SourceChunk):
+                    raise TypeError("Source read_chunk must return a SourceChunk or None at EOF")
+                # Re-validate at the host boundary in case arrays were mutated or subclassed.
+                source_chunk = SourceChunk(samples=source_chunk.samples, events=source_chunk.events)
+                if self._stream_sample_dtype is None:
+                    self._stream_sample_dtype = source_chunk.samples.dtype
+                elif source_chunk.samples.dtype != self._stream_sample_dtype:
+                    raise ValueError(
+                        f"Source sample dtype changed mid-stream from {self._stream_sample_dtype} "
+                        f"to {source_chunk.samples.dtype}"
+                    )
+                info = self._observation.signal_info if self._observation is not None else None
+                if info is not None and source_chunk.samples.shape[0] != info.signal_channel_count:
+                    raise ValueError("Source rows do not match the observed signal layout")
                 chunk = SignalChunk(
                     timestamp=time.time_ns(),
-                    raw_data=raw_data,
                     sequence_id=self._last_sequence + 1,
+                    chunk=source_chunk,
                 )
-                if raw_data.shape[1] == 0:
-                    raise ValueError("Source read must return a nonempty matrix or None at EOF")
-                info = self._observation.signal_info if self._observation is not None else None
-                if info is not None and raw_data.shape[0] != info.output_row_count:
-                    raise ValueError("Source rows do not match the observed signal layout")
-                events = raw_data[-1]
-                if not np.all(np.isfinite(events) & (events >= 0) & (events == np.floor(events))):
-                    raise ValueError("Source events must be finite nonnegative integers")
                 for preprocessor in self._preprocessors:
                     chunk = preprocessor.process(chunk)
                 if self._runtime_counters is not None:
@@ -722,7 +730,7 @@ class AcquisitionRuntime:
                         self._fail_processing_input("Processing input queue is full")
                 self._last_sequence = chunk.sequence_id
                 self.stream_chunk_count += 1
-                self.stream_sample_count += raw_data.shape[1]
+                self.stream_sample_count += source_chunk.samples.shape[1]
                 try:
                     if self.preview.active and read_identity == self._preview_identity():
                         self.preview.offer(chunk, read_identity, descriptor=(
