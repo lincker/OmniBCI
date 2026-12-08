@@ -338,4 +338,12 @@ test("domain validators run without loading React components, hooks, or CSS modu
     ),
     [t("processing.uniqueNames")],
   );
+
+  const pathSchema = {
+    type: "object",
+    properties: { data_file_path: { type: "string", title: "Recording path", format: "path" } },
+  };
+  assert.deepEqual(schemaErrors(pathSchema, { data_file_path: "" }, t), []);
+  assert.deepEqual(schemaErrors(pathSchema, { data_file_path: "data/run.cnt" }, t), []);
+  assert.match(schemaErrors(pathSchema, { data_file_path: "   \t" }, t)[0], /whitespace/);
 });

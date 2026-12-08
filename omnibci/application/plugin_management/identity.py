@@ -11,6 +11,9 @@ PLUGIN_KINDS = frozenset({
 SUPPORTED_PLATFORMS = frozenset({"darwin", "linux", "win32"})
 
 _IDENTIFIER_PATTERN = r"[a-z0-9][a-z0-9_-]{0,63}"
+IDENTIFIER_PATTERN = rf"^{_IDENTIFIER_PATTERN}$"
+PACKAGE_ID_PATTERN = rf"^{_IDENTIFIER_PATTERN}\.{_IDENTIFIER_PATTERN}$"
+VERSION_PATTERN = r"^[0-9]+(?:\.[0-9]+)*$"
 _IDENTIFIER_RE = re.compile(_IDENTIFIER_PATTERN)
 _PACKAGE_ID_RE = re.compile(rf"{_IDENTIFIER_PATTERN}\.{_IDENTIFIER_PATTERN}")
 _VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+)*")

@@ -43,10 +43,16 @@ test("offline Decoder guide downloads the executable starter and complete author
     assert.equal(decodeURIComponent(encoded.replaceAll("&#x27;", "'")), await readFile(new URL(expected.get(name), import.meta.url), "utf8"));
   }
   assert.match(html, /required_names/);
+  assert.match(html, /min_sample_rate/);
   assert.match(html, /API v1 constructor/);
-  assert.match(html, /input_signal.channels/);
-  assert.match(html, /decode\(window, \*, latest_raw_segment\)/);
-  assert.match(html, /latest_raw_segment<\/code> contains the most recently appended samples/);
+  assert.match(html, /context: ProcessingContext/);
+  assert.match(html, /context\.input_signal\.channels/);
+  assert.match(html, /decode\(window, info\)/);
+  assert.match(html, /Abstention\(detail=…\)/);
+  assert.match(html, /info\.is_final/);
+  assert.match(html, /end_marker or next_start/);
+  assert.match(html, /optional hooks/);
+  assert.match(html, /==1\.0\.0/);
   assert.match(html, /begin_epoch\(\)/);
   assert.match(html, /setup\(\)/);
   assert.match(html, /teardown\(\)/);
@@ -54,7 +60,7 @@ test("offline Decoder guide downloads the executable starter and complete author
   assert.match(html, /omnibci-plugin package/);
   assert.match(html, /Session → Signal Processing → Decoder/);
   assert.match(html, /package\.engines\.omnibci/);
-  assert.doesNotMatch(html, /API 2|signal_input_contract|for_new_epoch|latest_samples|not version ranges/);
+  assert.doesNotMatch(html, /API 2|signal_input_contract|for_new_epoch|latest_samples|latest_raw_segment|not version ranges/);
   assert.doesNotMatch(html, /href="https?:/);
 });
 

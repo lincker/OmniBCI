@@ -1,6 +1,8 @@
 from datetime import datetime
 from typing import Optional
-from pydantic import BaseModel, JsonValue, computed_field
+from pydantic import BaseModel, Field, JsonValue, StrictInt, computed_field
+
+from omnibci.domain.classification import MAX_SAFE_TARGET_ID
 
 
 class ActuationFaultResponse(BaseModel):
@@ -8,7 +10,7 @@ class ActuationFaultResponse(BaseModel):
     code: str
     source: Optional[str] = None
     command_id: Optional[str] = None
-    target_id: Optional[int] = None
+    target_id: Optional[StrictInt] = Field(None, ge=0, le=MAX_SAFE_TARGET_ID)
     message: Optional[str] = None
     quarantined: bool = False
     session: Optional[str] = None

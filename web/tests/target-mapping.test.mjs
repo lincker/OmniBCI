@@ -217,7 +217,7 @@ test("TargetMappingEditor resets manual action across effector switches and empt
   await view.settle();
 
   const manualSelect = () => findAll(view.tree, (node) => node.type === "select" && node.props["aria-label"] === "Action")[0];
-  const targetInput = () => findAll(view.tree, (node) => node.type === "input" && node.props.type === "number")[0];
+  const targetInput = () => findAll(view.tree, (node) => node.type === "input" && node.props["aria-label"] === "Add target ID")[0];
   const addButton = () => findAll(view.tree, (node) => node.type === "button" && node.props.children === "Add")[0];
 
   manualSelect().props.onChange({ target: { value: "confirm" } });
@@ -253,4 +253,48 @@ test("TargetMappingEditor resets manual action across effector switches and empt
   view.update({ actions: [] });
   await view.settle();
   assert.equal(addButton(), undefined);
+});
+
+test("TargetMappingEditor rejects fractional, scientific, negative and unsafe manual inputs without silent rounding", async () => {
+  let latest = emptyTargetMapping();
+  const view = renderEditor({
+    value: latest,
+    busy: false,
+    actions,
+    decoderSelection: null,
+    onChange: (next) => { latest = next; view.update({ value: next }); },
+  });
+  await view.settle();
+
+  const targetInput = () => findAll(view.tree, (node) => node.type === "input" && node.props["aria-label"] === "Add target ID")[0];
+  const addButton = () => findAll(view.tree, (node) => node.type === "button" && node.props.children === "Add")[0];
+  assert.equal(targetInput().props.type, "text");
+  assert.equal(targetInput().props.inputMode, "numeric");
+
+  for (const invalid of ["9007199254740990.9", "1.0000000000000001", "1e-400", "1.5", "-1", "9007199254740992"]) {
+    targetInput().props.onChange({ target: { value: invalid } });
+    await view.settle();
+    assert.equal(addButton().props.disabled, true, `Expected Add disabled for ${invalid}`);
+  }
+  assert.deepEqual(latest.bindings, []);
+
+  // Exact boundary values 0 and 9007199254740991 succeed and preserve exact integer IDs.
+  for (const valid of ["0", "9007199254740991"]) {
+    targetInput().props.onChange({ target: { value: valid } });
+    await view.settle();
+    assert.equal(addButton().props.disabled, false, `Expected Add enabled for ${valid}`);
+    addButton().props.onClick();
+    await view.settle();
+  }
+  assert.deepEqual(latest.bindings, [
+    { target_id: 0, action_id: "move_up" },
+    { target_id: 9007199254740991, action_id: "move_up" },
+  ]);
+
+  // Duplicate detection catches both identical text and leading-zero equivalents after parsing.
+  for (const duplicate of ["0", "00", "9007199254740991"]) {
+    targetInput().props.onChange({ target: { value: duplicate } });
+    await view.settle();
+    assert.equal(addButton().props.disabled, true, `Expected duplicate disabled for ${duplicate}`);
+  }
 });

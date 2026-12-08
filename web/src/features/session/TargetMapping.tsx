@@ -35,11 +35,12 @@ export function TargetMappingEditor({ value, busy, actions, decoderSelection, on
   const actionFor = (targetId: number) => bindings.find((binding) => binding.target_id === targetId)?.action_id ?? "";
   const targetName = (targetId: number) => labels.has(targetId) ? `${targetId} · ${labels.get(targetId)}` : String(targetId);
   const errors = targetMappingErrors(value, actions, t);
-  const manualId = Number(newTarget);
+  const trimmedTarget = newTarget.trim();
+  const manualId = /^\d+$/.test(trimmedTarget) ? Number(trimmedTarget) : Number.NaN;
   const manualAction = actions.some((action) => action.action_id === newAction)
     ? newAction
     : (actions[0]?.action_id ?? "");
-  const canAdd = !busy && newTarget.trim() !== "" && Number.isSafeInteger(manualId) && manualId >= 0
+  const canAdd = !busy && Number.isSafeInteger(manualId) && manualId >= 0
     && !targetIds.includes(manualId) && !!manualAction;
 
   return <div className="setting-group processing-input"><h2>{t("targets.heading")}</h2>
@@ -68,7 +69,7 @@ export function TargetMappingEditor({ value, busy, actions, decoderSelection, on
         <p className="setting-description" role="status">{t("targets.boundCount", { count: bindings.length, total: targetIds.length })}</p>
         <div className="mapping-add">
           <span>{t("targets.addTarget")}</span>
-          <input type="number" min={0} max={Number.MAX_SAFE_INTEGER} step={1} aria-label={t("targets.addTarget")} disabled={busy} value={newTarget}
+          <input type="text" inputMode="numeric" aria-label={t("targets.addTarget")} disabled={busy} value={newTarget}
             onChange={(event) => setNewTarget(event.target.value)} />
           <select aria-label={t("targets.action")} disabled={busy} value={manualAction} onChange={(event) => setNewAction(event.target.value)}>
             {actions.map((action) => <option key={action.action_id} value={action.action_id}>{action.label}</option>)}

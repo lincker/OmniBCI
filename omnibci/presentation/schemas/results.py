@@ -3,14 +3,16 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
+
+from omnibci.domain.classification import MAX_SAFE_TARGET_ID
 
 
 class TrialResponse(BaseModel):
     generation: str
     trial_number: int
-    target_id: int
-    event_id: int
+    target_id: StrictInt = Field(ge=0, le=MAX_SAFE_TARGET_ID)
+    event_id: StrictInt = Field(ge=1, le=MAX_SAFE_TARGET_ID)
     confidence: float | None = None
     forced: bool
     produced_at: datetime
@@ -24,7 +26,7 @@ class ResultsResponse(BaseModel):
 
 
 class EpochResult(BaseModel):
-    target_id: int
+    target_id: StrictInt = Field(ge=0, le=MAX_SAFE_TARGET_ID)
     confidence: float | None = None
     forced: bool
 
@@ -32,7 +34,7 @@ class EpochResult(BaseModel):
 class EpochSummary(BaseModel):
     generation: str
     epoch_number: int
-    event_id: int | None
+    event_id: StrictInt | None = Field(..., ge=1, le=MAX_SAFE_TARGET_ID)
     processing_revision: str | None
     acquisition_revision: str | None
     status: Literal["decoded", "no_result", "interrupted", "error"]
@@ -46,7 +48,7 @@ class EpochSummary(BaseModel):
     completed_at: datetime
     trial_number: int | None
     result: EpochResult | None
-    detail: str | None = None
+    detail: str | None = Field(default=None, max_length=256)
     error: str | None
 
 

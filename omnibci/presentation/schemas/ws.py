@@ -9,8 +9,9 @@ messages without inspecting payload shape.
 from datetime import datetime
 from typing import Literal, Optional, Union
 
+from omnibci.domain.classification import MAX_SAFE_TARGET_ID
 from omnibci.presentation.schemas.runtime_config import RuntimeSnapshotResponse
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import BaseModel, Field, JsonValue, StrictInt
 
 
 class TrialCompletedMessage(BaseModel):
@@ -26,8 +27,8 @@ class TrialCompletedMessage(BaseModel):
     trial_number: int
     processing_revision: Optional[str] = None
     acquisition_revision: Optional[str] = None
-    target_id: int = Field(..., description="Index of the recognised stimulus target")
-    event_id: int = Field(..., description="Trigger event that opened the epoch")
+    target_id: StrictInt = Field(..., ge=0, le=MAX_SAFE_TARGET_ID, description="Index of the recognised stimulus target")
+    event_id: StrictInt = Field(..., ge=1, le=MAX_SAFE_TARGET_ID, description="Trigger event that opened the epoch")
     confidence: Optional[float] = Field(
         None, ge=0.0, le=1.0,
         description="Decoder confidence in [0, 1]; None if unavailable"
@@ -71,7 +72,7 @@ class ActuationFaultMessage(BaseModel):
     code: str
     source: Optional[str] = None
     command_id: Optional[str] = None
-    target_id: Optional[int] = None
+    target_id: Optional[StrictInt] = Field(None, ge=0, le=MAX_SAFE_TARGET_ID)
     message: Optional[str] = None
     quarantined: bool = False
     session: Optional[str] = None

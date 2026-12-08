@@ -164,6 +164,7 @@ export function ProcessingInput({ value, busy, configurationRevision, decoderSel
       {channelRequirements ? <>
         {channelRequirements.description && <p>{channelRequirements.description}</p>}
         <p>{t("processing.requirements", { type: channelRequirements.signal_type?.toUpperCase() ?? t("processing.unrestricted"), count: channelRequirements.min_count ?? 1 })}</p>
+        {channelRequirements.min_sample_rate != null && <p>{t("processing.minSampleRate", { rate: channelRequirements.min_sample_rate })}</p>}
         <p>{t("processing.requiredNames", { names: channelRequirements.required_names?.join(", ") || t("processing.noRequiredNames") })}</p>
       </> : <p>{t("processing.noRequirements")}</p>}
     </section>

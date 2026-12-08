@@ -2,6 +2,7 @@
 from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
+from omnibci.application.plugin_management.identity import VERSION_PATTERN
 from omnibci.presentation.schemas.plugin_config import PluginKind, TargetMappingModel
 from omnibci.presentation.schemas.plugin_selection import PluginSelectionResponse
 from omnibci.presentation.schemas.signal_setup import ProcessingInputModel
@@ -48,7 +49,7 @@ class SetPackageEnabledRequest(BaseModel):
 class ProfileVersionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     source_profile_id: str
-    target_version: str = Field(min_length=1, max_length=128)
+    target_version: str = Field(min_length=1, max_length=128, pattern=VERSION_PATTERN)
     name: str | None = Field(default=None, min_length=1, max_length=64)
     parameters: dict[str, Any] | None = None
 

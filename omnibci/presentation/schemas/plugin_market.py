@@ -1,6 +1,7 @@
 """Data-only market catalog and exact installation requests."""
 from pydantic import BaseModel, ConfigDict, Field
 
+from omnibci.application.plugin_management.identity import PACKAGE_ID_PATTERN, VERSION_PATTERN
 from omnibci.presentation.schemas.plugin_config import PluginKind
 from omnibci.presentation.schemas.plugin_selection import PluginSelectionResponse
 
@@ -27,5 +28,5 @@ class MarketPackageResponse(BaseModel):
 
 class InstallMarketPackageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    package_id: str = Field(min_length=3, max_length=255)
-    version: str = Field(min_length=1, max_length=128)
+    package_id: str = Field(min_length=3, max_length=129, pattern=PACKAGE_ID_PATTERN)
+    version: str = Field(min_length=1, max_length=128, pattern=VERSION_PATTERN)

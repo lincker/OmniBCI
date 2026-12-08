@@ -573,3 +573,13 @@ test("reconnecting with unchanged configuration revisions refreshes channels via
     assert.equal(previewShown(view), false, "Late preview from previous source is discarded");
   });
 });
+
+test("decoder requirements display optional min_sample_rate when declared", async () => {
+  await withInput(async (view) => {
+    assert.match(text(view.tree), /Minimum sample rate: 200\.5 Hz/);
+  }, { requirements: { ...channelRequirements, min_sample_rate: 200.5 } });
+
+  await withInput(async (view) => {
+    assert.doesNotMatch(text(view.tree), /Minimum sample rate/);
+  }, { requirements: channelRequirements });
+});

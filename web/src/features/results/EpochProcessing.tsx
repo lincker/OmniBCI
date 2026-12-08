@@ -53,7 +53,7 @@ export function EpochProcessing({ onResults, disabled = false }: { onResults?: (
           <th scope="col">{t("epoch.completedAt")}</th></tr></thead>
           <tbody>{current.epochs.map((epoch) => <tr key={`${epoch.generation}:${epoch.epoch_number}`}>
             <td>{epoch.epoch_number}</td><td>{t(`epoch.status.${epoch.status}`)}</td>
-            <td>{t(`epoch.reason.${epoch.reason}`)}{epoch.error && <span className="error epoch-error">{epoch.error}</span>}</td><td>{epoch.sample_count}</td>
+            <td>{t(`epoch.reason.${epoch.reason}`)}{epoch.detail && <span className="meta epoch-detail">{epoch.detail}</span>}{epoch.error && <span className="error epoch-error">{epoch.error}</span>}</td><td>{epoch.sample_count}</td>
             <td>{epoch.event_id ?? "—"}</td>
             <td>{epoch.result ? <>{t("run.target", { index: epoch.result.target_id })}
               <span className="meta" title={t("results.confidence")}> · {epoch.result.confidence == null ? "—" : String(epoch.result.confidence)}</span></> : t("epoch.noResult")}</td>

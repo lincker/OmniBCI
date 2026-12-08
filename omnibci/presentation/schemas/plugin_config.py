@@ -1,7 +1,7 @@
 """HTTP contracts for exact plugin profiles and accepted activation snapshots."""
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_serializer
 from pydantic_core import PydanticCustomError
 
 from omnibci.domain.classification import MAX_SAFE_TARGET_ID
@@ -23,7 +23,7 @@ class DecoderChannelRequirementsResponse(BaseModel):
 
 
 class DecoderTargetResponse(BaseModel):
-    target_id: int = Field(ge=0, le=MAX_SAFE_TARGET_ID)
+    target_id: StrictInt = Field(ge=0, le=MAX_SAFE_TARGET_ID)
     label: str
 
 

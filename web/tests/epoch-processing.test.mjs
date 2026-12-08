@@ -261,3 +261,40 @@ test("decoded-results navigation preserves the run console's busy guard", async 
     } finally { h.dispose(); }
   }
 });
+
+test("decoder abstentions display dedicated detail independently from error styling", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const css = await readFile(new URL("../src/features/results/EpochProcessing.css", import.meta.url), "utf8");
+  assert.match(css, /\.epoch-detail\s*\{[^}]*white-space:\s*pre-wrap/);
+
+  const multilineDetail = "Low  SNR\n<b>on Oz</b>";
+  const h = harness();
+  api.epochs = async () => snapshot([
+    epoch(3, { status: "error", reason: "error", detail: null, error: "Decoder crashed" }),
+    epoch(2, { status: "no_result", reason: "decoder_abstained", detail: multilineDetail, error: null }),
+    epoch(1, { status: "no_result", reason: "decoder_abstained", detail: "", error: null }),
+  ]);
+  try {
+    await h.settle();
+    const trs = rows(h.tree);
+    assert.equal(trs.length, 3);
+    assert.equal(translate("zh", "epoch.reason.decoder_abstained"), "解码器弃权");
+
+    // Row 0: error record renders error span and no detail span.
+    assert.equal(elements(trs[0]).filter((el) => el.props?.className?.includes("epoch-error")).length, 1);
+    assert.equal(elements(trs[0]).filter((el) => el.props?.className?.includes("epoch-detail")).length, 0);
+
+    // Row 1: abstention with non-empty detail preserves spacing/newlines verbatim without error styling.
+    const detailSpans = elements(trs[1]).filter((el) => el.props?.className?.includes("epoch-detail"));
+    assert.equal(detailSpans.length, 1);
+    assert.equal(text(detailSpans[0]), multilineDetail);
+    assert.doesNotMatch(detailSpans[0].props.className, /\berror\b/);
+    assert.match(text(trs[1]), /Decoder abstained/);
+    assert.equal(elements(trs[1]).filter((el) => el.props?.className?.includes("epoch-error")).length, 0);
+
+    // Row 2: abstention with empty detail renders reason without an empty detail or error span.
+    assert.match(text(trs[2]), /Decoder abstained/);
+    assert.equal(elements(trs[2]).filter((el) => el.props?.className?.includes("epoch-detail")).length, 0);
+    assert.equal(elements(trs[2]).filter((el) => el.props?.className?.includes("epoch-error")).length, 0);
+  } finally { h.dispose(); }
+});

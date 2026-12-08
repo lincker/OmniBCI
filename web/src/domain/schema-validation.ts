@@ -121,6 +121,7 @@ export function schemaErrors(
     if (typeof value !== "string") return [`${label}: ${t("schema.enterText")}`];
     if (schema.minLength !== undefined && value.length < schema.minLength) fail(t("schema.minLength", { count: schema.minLength }));
     if (schema.maxLength !== undefined && value.length > schema.maxLength) fail(t("schema.maxLength", { count: schema.maxLength }));
+    if (schema.format === "path" && value !== "" && !value.trim()) fail(t("schema.whitespacePath"));
   } else {
     if (typeof value !== "number" || !Number.isFinite(value)) return [`${label}: ${t("schema.finiteNumber")}`];
     if (schema.type === "integer" && !Number.isInteger(value)) fail(t("schema.wholeNumber"));
