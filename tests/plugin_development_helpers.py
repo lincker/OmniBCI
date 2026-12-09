@@ -26,63 +26,49 @@ def source_project(root, *, publisher="test"):
         "type": "object", "properties": {}, "additionalProperties": False,
     }))
     (project / "value.txt").write_text("first")
-    (project / "driver.py").write_text('''from omnibci.sdk import (SignalSource, SourceObservation, SignalInfo, ChannelDescriptor,
+    (project / "driver.py").write_text('''from omnibci.sdk import (
+    SignalSource, SignalInfo, ChannelDescriptor,
     Filter, Decoder, Prediction, EpochDetector, Paradigm, TriggerEmitter, Effector)
 
 class Base:
-    def __init__(self, *, parameters, resource_root):
-        self.resource_root = resource_root
-        self.value = (resource_root / "value.txt").read_text()
-
-class Input(Base):
-    def __init__(self, *, parameters, resource_root, input_signal):
-        super().__init__(parameters=parameters, resource_root=resource_root)
-        self.input_signal = input_signal
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.value = (self.resource_root / "value.txt").read_text()
 
 class Source(Base, SignalSource):
     trigger_mode = "events"
     resume_mode = "restart-only"
+    provenance = "protocol-defined"
     async def connect(self): pass
     async def observe(self):
-        return SourceObservation(native_text="fixture", native_event="observe", provenance="protocol-defined",
-            signal_info=SignalInfo(sample_rate=250, channels=(ChannelDescriptor(0, "Oz", channel_id="oz", signal_type="eeg"),)))
+        return SignalInfo(sample_rate=250, channels=(ChannelDescriptor("Oz", channel_id="oz"),))
     async def start_stream(self): pass
     async def read_chunk(self): return None
     async def stop_stream(self): pass
     async def disconnect(self): pass
 
-class Gain(Input, Filter):
-    def apply(self, data, *, pre_trigger_data): return data.copy()
+class Gain(Base, Filter):
+    def apply(self, data, pre_trigger_data): return data.copy()
 
-class Model(Input, Decoder):
-    def setup(self): pass
-    def begin_epoch(self): pass
-    def should_decode(self, raw_window): return True
-    def decode(self, filtered_window, *, latest_raw_segment): return Prediction(0)
-    def teardown(self): pass
+class Model(Base, Decoder):
+    def decode(self, filtered_window, is_final=False): return Prediction(0)
 
-class Detector(Input, EpochDetector):
-    def detect(self, raw_data): return ()
+class Detector(Base, EpochDetector):
+    def detect(self, chunk): return ()
 
 class Stimulus(Base, Paradigm):
-    def setup(self, *, renderer, trigger): pass
-    def teardown(self): pass
+    def setup(self, renderer, trigger): pass
     def present_trial(self, parameters): pass
-    def present_result(self, result): pass
     def render_frame(self, elapsed_seconds): pass
     def is_presenting(self): return False
 
 class Trigger(Base, TriggerEmitter):
-    def setup(self): pass
     def send(self, event_id): pass
     def clear(self): pass
-    def teardown(self): pass
 
 class Output(Base, Effector):
-    def setup(self): pass
-    def execute(self, command): pass
+    def execute(self, action_id, confidence=None): pass
     def quiesce(self): pass
-    def teardown(self): pass
 ''')
     return project
 

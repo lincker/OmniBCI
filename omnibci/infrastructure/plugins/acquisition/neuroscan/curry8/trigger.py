@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from collections.abc import Mapping
 import ctypes
 from numbers import Integral
+from pathlib import Path
 import sys
 import time
 
@@ -21,9 +21,13 @@ class Curry8Trigger(TriggerEmitter):
 
 
     def __init__(
-        self, *, parameters: Mapping[str, object], resource_root: Path,
+        self,
+        *,
+        parameters: Mapping[str, object] = {},
+        resource_root: Path = Path("."),
     ) -> None:
-        self.address = int(parameters.get("parallel_port_address", "0x3100"), 16)
+        super().__init__(parameters=parameters, resource_root=resource_root)
+        self.address = int(str(parameters.get("parallel_port_address", "0x3100")), 16)
         self._driver = None
         self._ready = False
 

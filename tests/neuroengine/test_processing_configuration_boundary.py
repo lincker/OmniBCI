@@ -19,6 +19,9 @@ from omnibci.shared.events import EventType
 
 
 class ValueDecoder(Decoder):
+    def __init__(self):
+        pass
+
     def setup(self):
         pass
 
@@ -29,9 +32,9 @@ class ValueDecoder(Decoder):
         pass
 
     def should_decode(self, window):
-        return True
+        return window.shape[1] >= 4
 
-    def decode(self, window, *, latest_raw_segment):
+    def decode(self, window, info):
         return Prediction(int(window[0, 0]))
 
 
@@ -39,7 +42,7 @@ class Add(Filter):
     def __init__(self, value):
         self.value = value
 
-    def apply(self, data, *, pre_trigger_data):
+    def apply(self, data, info):
         return data + self.value
 
 
@@ -47,17 +50,21 @@ class Multiply(Filter):
     def __init__(self, value):
         self.value = value
 
-    def apply(self, data, *, pre_trigger_data):
+    def apply(self, data, info):
         return data * self.value
 
 
 class Markers(EpochDetector):
-    def detect(self, raw_data):
-        return marker_boundaries(raw_data)
+    def __init__(self):
+        pass
+
+    def detect(self, chunk):
+        return marker_boundaries(chunk)
 
 
 def _chunk(markers, sequence=1):
-    return SignalChunk(1, sequence, np.vstack((np.ones(len(markers)), markers)))
+    from omnibci.domain.ports.acquisition import SourceChunk
+    return SignalChunk(1, sequence, SourceChunk(samples=np.ones((1, len(markers))), events=np.asarray(markers, dtype=np.int64)))
 
 
 @pytest.fixture
@@ -389,7 +396,7 @@ def selected_snapshot(revision="old"):
 
 
 def _build(before, after, boundary="module"):
-    channels = tuple(ChannelDescriptor(index, name, signal_type="eeg", unit="V", channel_id=f"channel-{index}")
+    channels = tuple(ChannelDescriptor(name, signal_type="eeg", unit="V", index=index, channel_id=f"channel-{index}")
                      for index, name in enumerate(("O1", "O2")))
     source = SignalInfo(sample_rate=before["ACQUISITION.sample_rate"], channels=channels)
     plan = compile_processing_plan(source, ProcessingInput.from_dict(
@@ -435,8 +442,8 @@ def test_trial_update_uses_prepared_source_rate_instead_of_legacy_flat_mirror(pr
     after["CONFIG.module_revisions"]["processing"] = "new"
     after["PLUGINS.bindings"][1]["parameters"]["window_duration"] = 1.5
     source = SignalInfo(sample_rate=500, channels=(
-        ChannelDescriptor(0, "O1", signal_type="eeg", unit="V", channel_id="channel-0"),
-        ChannelDescriptor(1, "O2", signal_type="eeg", unit="V", channel_id="channel-1"),
+        ChannelDescriptor("O1", signal_type="eeg", unit="V", index=0, channel_id="channel-0"),
+        ChannelDescriptor("O2", signal_type="eeg", unit="V", index=1, channel_id="channel-1"),
     ))
     plan = compile_processing_plan(source, ProcessingInput(), acquisition_revision="source-revision")
 

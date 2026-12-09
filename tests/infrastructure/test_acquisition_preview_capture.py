@@ -11,6 +11,7 @@ from omnibci.application.acquisition_preview import (
     MAX_CACHE_BYTES, MAX_ROWS, MAX_SAMPLES, MAX_VALUES, PreviewSelection,
 )
 from omnibci.application.events import CommandRequest
+from omnibci.domain.ports.acquisition import SourceChunk
 from omnibci.domain.signal import SignalChunk
 from omnibci.infrastructure.acquisition.acquisition import AcquisitionCommand, AcquisitionRuntime
 from omnibci.infrastructure.acquisition.preview_capture import PreviewCapture
@@ -22,8 +23,13 @@ IDENTITY = {"generation": "run", "acquisition_revision": "revision", "engine_rev
             "source_id": "source"}
 
 
+def source_chunk(samples=5, dtype=np.int32, *, channels=2):
+    raw = np.arange((channels + 1) * samples, dtype=dtype).reshape(channels + 1, samples)
+    return SourceChunk(samples=raw[:-1].copy(), events=raw[-1].astype(np.int64, copy=True))
+
+
 def chunk(sequence=0, samples=5, dtype=np.int32):
-    return SignalChunk(1234567890123456789, sequence, np.arange(3 * samples, dtype=dtype).reshape(3, samples))
+    return SignalChunk(1234567890123456789, sequence, source_chunk(samples, dtype))
 
 
 def capture(*, queue=None, selection=None, clock=None):
@@ -46,9 +52,10 @@ def test_capture_stops_after_32_observed_chunks_even_if_queue_is_full():
 def test_selection_is_owned_bounded_and_preserves_trigger_and_short_tail():
     producer, frames = capture(selection=PreviewSelection(rows=(1, 0), sample_start=3, sample_count=5))
     original = chunk()
-    expected = original.raw_data[[1, 0, 2], 3:].copy()
+    expected = np.vstack((original.samples[[1, 0], 3:], original.events[3:].astype(original.samples.dtype)))
     producer.offer(original, IDENTITY, descriptor={"source_id": "source"})
-    original.raw_data[:] = -1
+    original.samples[:] = -1
+    original.events[:] = 0
     frame = decode_preview_frame(frames.get_nowait())
     assert frame["row_indices"] == [1, 0, 2]
     assert frame["original_shape"] == [3, 5]
@@ -102,7 +109,11 @@ def test_frames_from_a_read_started_in_another_context_are_ignored(field):
 def test_invalid_rows_and_unsupported_dtype_only_finish_preview(selection, dtype, reason):
     producer, frames = capture(selection=selection)
     # Exercise preview's defensive boundary without constructing an invalid domain value.
-    payload = SimpleNamespace(timestamp=0, sequence_id=0, raw_data=np.zeros((3, 4), dtype=dtype))
+    payload = SimpleNamespace(
+        timestamp=0, sequence_id=0,
+        samples=np.zeros((2, 4), dtype=dtype),
+        events=np.zeros(4, dtype=np.int64),
+    )
     producer.offer(payload, IDENTITY)
     assert producer.snapshot()["reason"] == reason
     assert frames.empty()
@@ -128,9 +139,26 @@ def test_extended_precision_is_rejected_without_silently_narrowing_values():
     if np.dtype(np.longdouble).itemsize <= 8:
         pytest.skip("This platform aliases longdouble to float64")
     producer, frames = capture()
-    producer.offer(chunk(dtype=np.longdouble), IDENTITY)
+    payload = SimpleNamespace(
+        timestamp=0, sequence_id=0,
+        samples=np.zeros((2, 4), dtype=np.longdouble),
+        events=np.zeros(4, dtype=np.int64),
+    )
+    producer.offer(payload, IDENTITY)
     assert producer.snapshot()["reason"] == "unsupported_dtype"
     assert frames.empty()
+
+
+def test_float32_samples_with_large_event_preserves_event_precision_in_preview():
+    producer, frames = capture()
+    sc = SourceChunk(
+        samples=np.array([[1.5, 2.5], [3.5, 4.5]], dtype=np.float32),
+        events=np.array([0, 16_777_217], dtype=np.int64),
+    )
+    producer.offer(SignalChunk(123, 0, sc), IDENTITY)
+    frame = decode_preview_frame(frames.get_nowait())
+    assert frame["values"].dtype == np.float64
+    assert int(frame["values"][-1, 1]) == 16_777_217
 
 
 class Source:
@@ -146,7 +174,7 @@ class Source:
         if not self.reads:
             return None
         self.reads -= 1
-        return chunk().raw_data
+        return source_chunk()
 
     async def start_stream(self):
         self.is_streaming = True
@@ -216,7 +244,8 @@ async def test_disabled_preview_does_not_copy_encode_or_describe_samples(monkeyp
         if not source.reads:
             return None
         source.reads -= 1
-        return chunk().raw_data.view(NoCopy)
+        sc = source_chunk()
+        return SourceChunk(samples=sc.samples.view(NoCopy), events=sc.events)
     source.read_chunk = read
     acquisition._descriptor = SimpleNamespace(to_dict=Mock(side_effect=AssertionError("metadata copy")))
     encode = Mock(side_effect=AssertionError("preview frame encode"))
@@ -272,7 +301,7 @@ async def test_chunk_whose_read_precedes_arm_is_captured_if_context_is_unchanged
         source.reads -= 1
         entered.set()
         await release.wait()
-        return chunk().raw_data
+        return source_chunk()
     source.read_chunk = read
     frames = Queue()
     acquisition, _, main = runtime(source, frames)
@@ -294,7 +323,7 @@ async def test_connection_change_discards_pending_preview_before_end_of_stream()
         source.reads -= 1
         entered.set()
         await release.wait()
-        return chunk().raw_data
+        return source_chunk()
     source.read_chunk = read
     frames = Queue()
     acquisition, _, main = runtime(source, frames)
@@ -312,10 +341,11 @@ def test_continuous_capture_survives_chunk_time_and_cumulative_byte_limits():
     now, frames = [0.0], Queue()
     producer = PreviewCapture(frames, clock=lambda: now[0])
     producer.start("continuous", None, IDENTITY, continuous=True)
-    raw = np.arange(17 * 600, dtype=np.float64).reshape(17, 600)
+    raw_samples = np.arange(16 * 600, dtype=np.float64).reshape(16, 600)
+    raw_events = np.arange(600, dtype=np.int64)
     for sequence in range(70):
         now[0] += 1
-        producer.offer(SignalChunk(sequence, sequence, raw), IDENTITY)
+        producer.offer(SignalChunk(sequence, sequence, SourceChunk(samples=raw_samples, events=raw_events)), IDENTITY)
         frame = decode_preview_frame(frames.get_nowait())
         assert frame["row_indices"] == list(range(MAX_ROWS + 1))
         assert frame["sample_count"] == min(MAX_SAMPLES, MAX_VALUES // 17)
@@ -336,8 +366,11 @@ def test_automatic_selection_preserves_small_matrices_and_original_trigger_row(r
     raw = np.arange(rows * 5, dtype=np.int32).reshape(rows, 5)
     expected_rows = list(range(min(MAX_ROWS, rows - 1))) + [rows - 1]
     expected = raw[expected_rows].copy()
-    producer.offer(SignalChunk(123, 0, raw), IDENTITY)
-    raw[:] = -1
+    samples = raw[:-1].copy()
+    events = raw[-1].astype(np.int64, copy=True)
+    producer.offer(SignalChunk(123, 0, SourceChunk(samples=samples, events=events)), IDENTITY)
+    samples[:] = -1
+    events[:] = 0
     frame = decode_preview_frame(frames.get_nowait())
     assert frame["row_indices"] == expected_rows
     assert frame["sample_count"] == 5
@@ -442,7 +475,7 @@ async def test_stopping_stream_retains_its_automatic_capture():
     async def read():
         if source.reads:
             source.reads -= 1
-            return chunk().raw_data
+            return source_chunk()
         waiting.set()
         await asyncio.Event().wait()
 

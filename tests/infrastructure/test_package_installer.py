@@ -28,7 +28,7 @@ def _manifest(**package_fields):
         "manifest_version": 1,
         "package": {
             "id": "device", "publisher": "acme", "version": "1.0.0",
-            "api_version": "1", "domain": "acquisition", **package_fields,
+            "api_version": "1", **package_fields,
         },
         "contributions": [{
             "id": "reader", "kind": "acquisition", "entrypoint": "driver:Driver",
@@ -316,15 +316,20 @@ def test_copy_pins_input_bytes_even_if_original_is_changed(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("fields", [
-    {"api_version": "999"}, {"platforms": ["win32"]},
-    {"host_version": "2.0.0"}, {"host_version": 1},
-    {"requires": {"numpy": "99.0"}}, {"requires": {"unlisted-library": "1.0"}},
-    {"requires": {"numpy": "~=2.0"}}, {"requires": {"numpy": ">=99.0"}}, {"requires": {"numpy": 2}},
-    {"requires": {"scikit-learn": "1.8.0", "scikit_learn": "1.8.0"}},
+    {"api_version": "999"},
+    {"domain": "acquisition"},
+    {"host_version": "1.0.0"}, {"host_version": "2.0.0"}, {"host_version": 1},
+    {"engines": {"omnibci": "1.0.0"}},
+    {"requires": {"numpy": "2.4.4"}},
+    {"requires": {"fastapi": ">=0.100"}}, {"requires": {"omnibci": ">=0.1"}},
+    {"requires": {"numpy": "~=2.0"}}, {"requires": {"numpy": 2}},
+    {"requires": {"scikit-learn": "==1.8.0", "scikit_learn": "==1.8.0"}},
     {"requires": ["numpy"]}, {"version": "../../elsewhere"},
-    {"dependencies": {"numpy": "2.4.4"}},
+    {"dependencies": {"numpy": "==2.4.4"}},
     {"version": "C:\\elsewhere"}, {"version": "1.0."}, {"version": "latest"},
-    {"publisher": "con"},
+    {"version": "1.0.0rc1"}, {"version": "1.0.0+local"}, {"version": ">=1.0.0"},
+    {"publisher": "con"}, {"publisher": "ACME"}, {"id": "Device"},
+    {"publisher": "a" * 65}, {"id": "d" * 65},
 ])
 def test_incompatible_or_nonportable_metadata_is_rejected(tmp_path, fields):
     installer = _installer(tmp_path)
@@ -335,8 +340,23 @@ def test_incompatible_or_nonportable_metadata_is_rejected(tmp_path, fields):
     _assert_no_package(installer.root)
 
 
+@pytest.mark.parametrize("fields", [
+    {"platforms": ["win32"]},
+    {"engines": {"omnibci": ">=2.0.0"}},
+    {"requires": {"numpy": ">=99.0"}},
+    {"requires": {"uninstalled-library": ">=1.0"}},
+])
+def test_static_install_admits_cross_os_engine_and_dependency_constraints(tmp_path, fields):
+    installer = _installer(tmp_path)
+
+    installed = installer.install(_archive(tmp_path, manifest=_manifest(**fields)))
+
+    assert installed.package_id == "acme.device"
+    assert installed.version == "1.0.0"
+
+
 def test_exact_host_dependency_constraints_and_partial_platform_support(tmp_path):
-    manifest = _manifest(host_version="1.0.0", requires={"NumPy": "2.4.4", "scikit_learn": "1.8.0"})
+    manifest = _manifest(engines={"omnibci": "==1.0.0"}, requires={"NumPy": "==2.4.4", "scikit_learn": "==1.8.0"})
     manifest["contributions"].append({
         "id": "trigger", "kind": "trigger", "entrypoint": "driver:Trigger", "platforms": ["win32"],
     })
@@ -348,20 +368,46 @@ def test_exact_host_dependency_constraints_and_partial_platform_support(tmp_path
     assert not result.contributions[1].supports_platform("linux")
 
 
-def test_host_dependency_ranges_and_scientific_rendering_allowlist(tmp_path):
-    from omnibci.infrastructure.plugin_management.compatibility import installed_host_libraries
+def test_host_dependency_ranges_pep440_local_tags_and_reserved_names(tmp_path):
+    from omnibci.infrastructure.plugin_management.compatibility import (
+        RESERVED_DISTRIBUTIONS,
+        installed_host_libraries,
+    )
 
     host_libs = installed_host_libraries()
     assert "scipy" in host_libs
-    assert "fastapi" not in host_libs
+    for reserved in RESERVED_DISTRIBUTIONS:
+        assert reserved not in host_libs
     installer = PluginPackageInstaller(
         tmp_path / "installed",
         host_version="1.0.0",
-        host_dependencies={"numpy": "2.4.4", "scipy": "1.17.1", "pillow": "11.0.0"},
+        host_dependencies={"numpy": "2.4.4", "scipy": "1.17.1", "torch": "2.6.0+cu124", "custom-dsp": "1.2.0rc1"},
         platform_name="linux",
     )
-    manifest = _manifest(requires={"numpy": ">=2.0,<3", "scipy": ">=1.17.0", "Pillow": ">=10.1"})
+    manifest = _manifest(requires={
+        "numpy": ">=2.0,<3", "scipy": ">=1.17.0", "torch": ">=2.6.0,<3", "custom-dsp": ">=1.1,<2",
+    })
     result = installer.install(_archive(tmp_path, manifest=manifest))
+    assert result.package_id == "acme.device"
+
+    for reserved in sorted(RESERVED_DISTRIBUTIONS):
+        with pytest.raises(PackageInstallError, match="Reserved"):
+            installer.install(_archive(tmp_path, manifest=_manifest(version="1.0.1", requires={reserved: ">=0.1"})))
+
+
+def test_dynamic_importlib_metadata_accepts_arbitrary_installed_distribution(tmp_path, monkeypatch):
+    from importlib import metadata as importlib_metadata
+
+    original_version = importlib_metadata.version
+
+    def fake_version(name):
+        if name.lower().replace("_", "-") == "pylsl":
+            return "1.16.2"
+        return original_version(name)
+
+    monkeypatch.setattr(importlib_metadata, "version", fake_version)
+    installer = PluginPackageInstaller(tmp_path / "installed", host_version="1.0.0", platform_name="linux")
+    result = installer.install(_archive(tmp_path, manifest=_manifest(requires={"pylsl": ">=1.16"})))
     assert result.package_id == "acme.device"
 
 
@@ -526,10 +572,77 @@ def test_symlink_destinations_are_rejected(tmp_path, target):
     assert list(outside.iterdir()) == []
 
 
-def test_identity_case_collision_is_rejected_portably(tmp_path):
+def test_uppercase_publisher_is_rejected_preventing_case_collisions(tmp_path):
     installer = _installer(tmp_path)
-    installer.install(_archive(tmp_path))
     archive = _archive(tmp_path, manifest=_manifest(publisher="ACME"), name="case.zip")
 
-    with pytest.raises(PackageInstallError, match="collides across platforms"):
+    with pytest.raises(PackageInstallError, match="identifier|manifest"):
         installer.install(archive)
+
+
+@pytest.mark.parametrize("code", [
+    "import omnibci\n",
+    "import omnibci.domain\n",
+    "import omnibci.sdk.internal\n",
+    "from omnibci import domain\n",
+    "from omnibci import *\n",
+    "from omnibci.domain.signal import SignalChunk\n",
+    "from omnibci.infrastructure.plugin_management import manifest\n",
+    "from .. import outside\n",
+    "def broken(:\n",
+])
+def test_static_import_check_rejects_private_or_escaping_imports_without_executing(tmp_path, code):
+    marker = tmp_path / "executed.txt"
+    payload = f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n{code}"
+    archive = _archive(tmp_path, entries=[("helper.py", payload)])
+
+    with pytest.raises(PackageInstallError, match="private OmniBCI import|escapes|invalid Python source"):
+        _installer(tmp_path).install(archive)
+    assert not marker.exists()
+    _assert_no_package(tmp_path / "installed")
+
+
+def test_static_import_check_allows_omnibci_sdk_and_in_package_relative_imports(tmp_path):
+    archive = _archive(tmp_path, entries=[
+        ("helper.py", "import omnibci.sdk\nfrom omnibci import sdk\nfrom omnibci.sdk import Decoder\n"),
+        ("sub/mod.py", "from .. import helper\nfrom . import sibling\n"),
+        ("sub/sibling.py", "VALUE = 1\n"),
+    ])
+    result = _installer(tmp_path).install(archive)
+    assert result.package_id == "acme.device"
+
+
+def test_static_import_check_matches_python_source_byte_decoding(tmp_path):
+    from omnibci.infrastructure.plugin_management.project_tools import package_project, validate_project
+
+    def make_project(name: str, helper_bytes: bytes) -> Path:
+        project = tmp_path / name
+        project.mkdir()
+        (project / "manifest.toml").write_text(tomlkit.dumps(_manifest()), encoding="utf-8")
+        marker = tmp_path / f"{name}.sentinel"
+        (project / "driver.py").write_text(
+            f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n",
+            encoding="utf-8",
+        )
+        (project / "helper.py").write_bytes(helper_bytes)
+        return project
+
+    # Valid UTF-8 BOM-prefixed source passes both validate and package without executing code.
+    bom_project = make_project("bom", b"\xef\xbb\xbffrom omnibci.sdk import SignalSource\n")
+    validated = validate_project(bom_project)
+    packaged = package_project(bom_project, tmp_path / "bom.zip")
+    assert validated == packaged
+    assert not (tmp_path / "bom.sentinel").exists()
+
+    # Unknown PEP 263 encoding, Latin-1 private OmniBCI import, and Latin-1 escaping relative import all fail.
+    for case, payload in (
+        ("unknown-encoding", b"# -*- coding: nonexistent-codec -*-\nVALUE = 1\n"),
+        ("latin1-private", b"# -*- coding: latin-1 -*-\n# caf\xe9\nfrom omnibci.domain import signal\n"),
+        ("latin1-escape", b"# -*- coding: latin-1 -*-\n# caf\xe9\nfrom .. import outside\n"),
+    ):
+        project = make_project(case, payload)
+        with pytest.raises(PackageInstallError, match="private OmniBCI import|escapes|invalid Python source"):
+            validate_project(project)
+        with pytest.raises(PackageInstallError, match="private OmniBCI import|escapes|invalid Python source"):
+            package_project(project, tmp_path / f"{case}.zip")
+        assert not (tmp_path / f"{case}.sentinel").exists()

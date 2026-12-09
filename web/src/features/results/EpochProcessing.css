@@ -3,4 +3,5 @@
 .epoch-toolbar { justify-content: space-between; }
 .epoch-pagination { margin-top: 0.75rem; font-size: 0.75rem; }
 .epoch-error { display: block; max-width: 32rem; white-space: normal; overflow-wrap: anywhere; }
+.epoch-detail { display: block; max-width: 32rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .epoch-generation { overflow-wrap: anywhere; }

@@ -8,13 +8,15 @@ import re
 PLUGIN_KINDS = frozenset({
     "acquisition", "decoder", "epoch_detector", "filter", "paradigm", "trigger", "effector",
 })
-PACKAGE_DOMAINS = frozenset({"acquisition", "processing", "stimulation", "actuation"})
 SUPPORTED_PLATFORMS = frozenset({"darwin", "linux", "win32"})
 
-_IDENTIFIER_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_-]*"
+_IDENTIFIER_PATTERN = r"[a-z0-9][a-z0-9_-]{0,63}"
+IDENTIFIER_PATTERN = rf"^{_IDENTIFIER_PATTERN}$"
+PACKAGE_ID_PATTERN = rf"^{_IDENTIFIER_PATTERN}\.{_IDENTIFIER_PATTERN}$"
+VERSION_PATTERN = r"^[0-9]+(?:\.[0-9]+)*$"
 _IDENTIFIER_RE = re.compile(_IDENTIFIER_PATTERN)
 _PACKAGE_ID_RE = re.compile(rf"{_IDENTIFIER_PATTERN}\.{_IDENTIFIER_PATTERN}")
-_VERSION_RE = re.compile(r"[0-9][A-Za-z0-9._+-]{0,127}")
+_VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+)*")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
@@ -27,7 +29,7 @@ def is_valid_package_id(value: object) -> bool:
 
 
 def is_valid_version(value: object) -> bool:
-    return isinstance(value, str) and bool(_VERSION_RE.fullmatch(value)) and not value.endswith(".")
+    return isinstance(value, str) and len(value) <= 128 and bool(_VERSION_RE.fullmatch(value))
 
 
 def is_valid_sha256(value: object, *, ignore_case: bool = False) -> bool:
@@ -50,11 +52,10 @@ class PluginSelection:
     version: str
 
     def __post_init__(self) -> None:
-        for name in ("package_id", "contribution_id", "version"):
-            value = getattr(self, name)
-            if not isinstance(value, str) or not value or value != value.strip():
-                raise ValueError(f"{name} must be a non-empty, trimmed string")
-
+        if not is_valid_package_id(self.package_id):
+            raise ValueError("package_id must be a valid publisher-qualified package ID")
+        if not is_valid_identifier(self.contribution_id):
+            raise ValueError("contribution_id must be a valid plugin identifier")
         if not is_valid_version(self.version):
             raise ValueError("version must be an exact package version")
 

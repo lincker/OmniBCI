@@ -33,8 +33,8 @@ def descriptor(tmp_path):
 
 
 def context(*names):
-    source = SignalInfo(sample_rate=4, channels=tuple(
-        ChannelDescriptor(index, name, signal_type="eeg", unit="uV", channel_id=f"channel-{index}")
+    source = SignalInfo(sample_rate=4, channels=("Oz", "O2", "O1") and tuple(
+        ChannelDescriptor(name, channel_id=f"channel-{index}")
         for index, name in enumerate(("Oz", "O2", "O1"))
     ))
     mapped = replace(source, channels=tuple(
@@ -55,8 +55,8 @@ def test_starter_installs_and_decodes_mapped_named_input(descriptor):
     # Oz was source row 0 and is mapped row 1. The unrelated row has the opposite sign.
     window = np.array([[-100.0] * 4, [2.0] * 4])
     assert decoder.should_decode(window)
-    assert decoder.decode(window, latest_raw_segment=window[:, -1:]).target_id == 1
-    assert decoder.decode(-window, latest_raw_segment=-window[:, -1:]).target_id == 2
+    assert decoder.decode(window, False).target_id == 1
+    assert decoder.decode(-window, False).target_id == 2
     decoder.teardown()
 
 
@@ -66,9 +66,9 @@ def test_starter_declines_forced_short_and_nonfinite_windows(descriptor):
     decoder.begin_epoch()
     short = np.ones((1, 3))
     assert not decoder.should_decode(short)
-    assert decoder.decode(short, latest_raw_segment=short) is None
+    assert decoder.decode(short, True) is None
     invalid = np.full((1, 4), np.nan)
-    assert decoder.decode(invalid, latest_raw_segment=invalid) is None
+    assert decoder.decode(invalid, True) is None
     decoder.teardown()
 
 

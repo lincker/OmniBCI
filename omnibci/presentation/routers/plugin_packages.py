@@ -76,6 +76,8 @@ def propose_profile(body: ProfileVersionRequest, svc: ConfigurationService = Dep
         data = asdict(proposal)
         if proposal.processing_input is not None:
             data["processing_input"] = proposal.processing_input.to_dict()
+        if proposal.target_mapping is not None:
+            data["target_mapping"] = proposal.target_mapping.to_dict()
         return ApiResponse(data=data)
 
 

@@ -7,9 +7,11 @@ import weakref
 import numpy as np
 import pytest
 
+from omnibci.domain.ports.acquisition import TriggerOutput
+from omnibci.domain.ports.renderer import RenderSurface, TextureHandle
 from omnibci.infrastructure.plugins.paradigms.command10SSVEP.paradigm import Command10SSVEP
 from omnibci.infrastructure.plugins.paradigms.command10SSVEP.targets import TARGETS
-from omnibci.sdk import Rect, RenderSurface, TextureHandle, TriggerOutput
+from omnibci.sdk import Prediction
 
 
 PACKAGE = Path(__file__).resolve().parents[2] / 'omnibci/infrastructure/plugins/paradigms/command10SSVEP'
@@ -38,8 +40,8 @@ def tick(paradigm, count=1):
 
 
 def target_rect(row, column):
-    return Rect(x=((column - 3) * 360 - 100) / 960,
-                y=((2 - row) * 300 - 100) / 540, w=200 / 960, h=200 / 540)
+    return (((column - 3) * 360 - 100) / 960,
+            ((2 - row) * 300 - 100) / 540, 200 / 960, 200 / 540)
 
 
 @pytest.fixture
@@ -57,7 +59,7 @@ def trigger():
 @pytest.fixture
 def paradigm(surface, trigger):
     instance = Command10SSVEP(parameters={}, resource_root=PACKAGE)
-    instance.setup(renderer=surface, trigger=trigger)
+    instance.setup(surface, trigger)
     yield instance
     instance.teardown()
 
@@ -85,7 +87,7 @@ def test_all_target_luminances_follow_display_refreshes(paradigm, surface, trigg
     for _, _, row, column, frequency, phase_pi in EXPECTED:
         color = rectangles[target_rect(row, column)]
         brightness = .5 + .5 * math.sin(2 * math.pi * frequency * index / 60 + phase_pi * math.pi)
-        assert (color.r, color.g, color.b) == pytest.approx((brightness,) * 3)
+        assert color[:3] == pytest.approx((brightness,) * 3)
     trigger.send.assert_called_once_with(11)
 
 
@@ -100,7 +102,7 @@ def test_cue_marker_is_requested_at_stimulus_start(paradigm, trigger):
 def test_early_result_is_cached_until_fixed_stimulus_end(paradigm, surface, trigger):
     paradigm.present_trial({'cue_target_id': 0})
     tick(paradigm, 1)
-    paradigm.present_result({'target_id': 8})
+    paradigm.present_result(Prediction(8))
     tick(paradigm, 238)
     surface.reset_mock()
     tick(paradigm, 1)
@@ -129,12 +131,12 @@ def test_no_result_finishes_after_feedback_interval(paradigm, trigger):
 def test_result_can_arrive_during_feedback(paradigm, surface):
     paradigm.present_trial({'cue_target_id': 0})
     tick(paradigm, 241)
-    paradigm.present_result({'target_id': 9})
+    paradigm.present_result(Prediction(9))
     surface.reset_mock()
     tick(paradigm, 1)
     assert surface.draw_texture.call_count == 12
     with pytest.raises(ValueError, match='already'):
-        paradigm.present_result({'target_id': 9})
+        paradigm.present_result(Prediction(9))
 
 
 def test_repeated_cued_trials_reset_marker_and_phase(paradigm, surface, trigger):
@@ -144,8 +146,8 @@ def test_repeated_cued_trials_reset_marker_and_phase(paradigm, surface, trigger)
         surface.draw_rect.reset_mock()
         tick(paradigm, 1)
         rectangles = {entry.args[0]: entry.args[1] for entry in surface.draw_rect.call_args_list}
-        assert rectangles[target_rect(1, 3)].r == pytest.approx(.5)
-        assert rectangles[target_rect(2, 4)].r == pytest.approx(0)
+        assert rectangles[target_rect(1, 3)][0] == pytest.approx(.5)
+        assert rectangles[target_rect(2, 4)][0] == pytest.approx(0)
         tick(paradigm, 330)
         assert not paradigm.is_presenting()
     assert trigger.mock_calls == [call.clear(), call.send(3), call.clear()] * 2
@@ -162,22 +164,27 @@ def test_invalid_trial_cannot_send_or_change_state(paradigm, trigger, payload):
     trigger.send.assert_not_called()
 
 
-@pytest.mark.parametrize('payload', [{}, {'target_id': 0}, {'target_id': 11}, {'target_id': True},
-                                   {'target_id': 1.0}, {'target_id': '1'}, {'target_id': 1, 'extra': 2}])
-def test_invalid_result_keeps_trial_active(paradigm, payload):
+@pytest.mark.parametrize('payload,exc_type', [
+    (Prediction(0), ValueError),
+    (Prediction(11), ValueError),
+    ({}, TypeError),
+    ({'target_id': 1}, TypeError),
+    (None, TypeError),
+])
+def test_invalid_result_keeps_trial_active(paradigm, payload, exc_type):
     paradigm.present_trial({'cue_target_id': 0})
     paradigm.render_frame(0.0)
-    with pytest.raises(ValueError):
+    with pytest.raises(exc_type):
         paradigm.present_result(payload)
     assert paradigm.is_presenting()
 
 
 def test_result_requires_an_active_started_trial(paradigm):
     with pytest.raises(ValueError, match='active'):
-        paradigm.present_result({'target_id': 1})
+        paradigm.present_result(Prediction(1))
     paradigm.present_trial({'cue_target_id': 1})
     with pytest.raises(ValueError, match='active'):
-        paradigm.present_result({'target_id': 1})
+        paradigm.present_result(Prediction(1))
 
 
 def test_busy_trial_cannot_be_overwritten(paradigm, trigger):
@@ -211,7 +218,7 @@ def test_assets_upload_once_without_runtime_font_lookup(paradigm, surface):
 
 def test_texture_cleanup_is_complete_and_repeatable(surface, trigger):
     instance = Command10SSVEP(parameters={}, resource_root=PACKAGE)
-    instance.setup(renderer=surface, trigger=trigger)
+    instance.setup(surface, trigger)
     instance.teardown()
     assert surface.release_texture.call_count == 11
     assert len({entry.args[0] for entry in surface.release_texture.call_args_list}) == 11
@@ -225,7 +232,7 @@ def test_partial_setup_and_failed_release_can_be_cleaned_up(surface, trigger):
     surface.upload_texture.side_effect = [*handles, RuntimeError('upload failed')]
     instance = Command10SSVEP(parameters={}, resource_root=PACKAGE)
     with pytest.raises(RuntimeError, match='upload failed'):
-        instance.setup(renderer=surface, trigger=trigger)
+        instance.setup(surface, trigger)
     surface.release_texture.side_effect = [RuntimeError('release failed'), None]
     with pytest.raises(ExceptionGroup, match='cleanup'):
         instance.teardown()
@@ -241,9 +248,9 @@ def test_unconfigured_or_unready_usage_is_rejected(surface, trigger):
     instance = Command10SSVEP(parameters={}, resource_root=PACKAGE)
     with pytest.raises(RuntimeError, match='setup'):
         instance.present_trial({'cue_target_id': 0})
-    instance.setup(renderer=surface, trigger=trigger)
+    instance.setup(surface, trigger)
     with pytest.raises(RuntimeError, match='initialized'):
-        instance.setup(renderer=surface, trigger=trigger)
+        instance.setup(surface, trigger)
     instance.teardown()
 
 
@@ -256,7 +263,7 @@ def test_short_gap_preserves_sinusoidal_phase_and_records_misses(paradigm, surfa
     for _, _, row, column, frequency, phase_pi in EXPECTED:
         color = rectangles[target_rect(row, column)]
         brightness = .5 + .5 * math.sin(2 * math.pi * frequency * 3 / 60 + phase_pi * math.pi)
-        assert (color.r, color.g, color.b) == pytest.approx((brightness,) * 3)
+        assert color[:3] == pytest.approx((brightness,) * 3)
     assert paradigm.missed_frames == 2
 
 
@@ -281,7 +288,7 @@ def test_gap_across_cue_boundary_emits_single_delayed_marker(paradigm, surface, 
     surface.draw_rect.reset_mock()
     paradigm.render_frame(63 / 60)
     rectangles = {entry.args[0]: entry.args[1] for entry in surface.draw_rect.call_args_list}
-    assert rectangles[target_rect(1, 3)].r == pytest.approx(.5 + .5 * math.sin(2 * math.pi * 8 * 3 / 60))
+    assert rectangles[target_rect(1, 3)][0] == pytest.approx(.5 + .5 * math.sin(2 * math.pi * 8 * 3 / 60))
     trigger.send.assert_called_once_with(5)
     assert paradigm.missed_frames == 3
 
@@ -302,7 +309,7 @@ def test_gap_past_entire_stimulus_omits_expired_start_marker(paradigm, trigger):
     paradigm.render_frame(5.5)
     trigger.send.assert_not_called()
     with pytest.raises(ValueError, match='active'):
-        paradigm.present_result({'target_id': 1})
+        paradigm.present_result(Prediction(1))
     paradigm.render_frame(6.5)
     assert not paradigm.is_presenting()
 
@@ -321,7 +328,7 @@ def test_duplicate_or_regressed_timestamp_redraws_without_advancing(paradigm, su
     ]
     assert len(target_1_colors) == 2
     for color in target_1_colors:
-        assert (color.r, color.g, color.b) == pytest.approx((0.5, 0.5, 0.5))
+        assert color[:3] == pytest.approx((0.5, 0.5, 0.5))
     trigger.send.assert_called_once_with(11)
 
 
@@ -389,14 +396,14 @@ def _presented_target_color(frame: list[object], row: int, column: int):
 
 def _has_cue_border(frame: list[object], row: int, column: int) -> bool:
     cx, cy = (column - 3) * 360, (2 - row) * 300
-    border = Rect(x=(cx - 107) / 960, y=(cy - 107) / 540, w=214 / 960, h=214 / 540)
+    border = ((cx - 107) / 960, (cy - 107) / 540, 214 / 960, 214 / 540)
     return any(kind == "rect" and item_rect == border for kind, item_rect, _ in frame)
 
 
 def test_double_buffer_duplicate_and_regressed_slots_never_replay_stale_frame(trigger, monkeypatch):
     renderer = _DoubleBufferedRenderer()
     instance = Command10SSVEP(parameters={}, resource_root=PACKAGE)
-    instance.setup(renderer=renderer, trigger=trigger)
+    instance.setup(renderer, trigger)
     try:
         instance.present_trial({'cue_target_id': 0})
         # Exact Codex 7.1 reproduction plus a regressed timestamp:
@@ -408,7 +415,7 @@ def test_double_buffer_duplicate_and_regressed_slots_never_replay_stale_frame(tr
     slot0 = 0.5
     slot1 = 0.5 + 0.5 * math.sin(2 * math.pi * 8.0 * 1 / 60)
     assert all("UNINITIALIZED_FRONT" not in f and "UNINITIALIZED_BACK" not in f for f in renderer.presented)
-    brightnesses = [_presented_target_color(f, 1, 3).r for f in renderer.presented]
+    brightnesses = [_presented_target_color(f, 1, 3)[0] for f in renderer.presented]
     assert brightnesses == pytest.approx([slot0, slot1, slot1, slot1])
     trigger.send.assert_called_once_with(11)
 
@@ -416,12 +423,12 @@ def test_double_buffer_duplicate_and_regressed_slots_never_replay_stale_frame(tr
 def test_double_buffer_boundaries_preserve_scene_and_single_shot_markers(trigger, monkeypatch):
     renderer = _DoubleBufferedRenderer()
     instance = Command10SSVEP(parameters={}, resource_root=PACKAGE)
-    instance.setup(renderer=renderer, trigger=trigger)
+    instance.setup(renderer, trigger)
     try:
         instance.present_trial({'cue_target_id': 5})
         # First cue frame, last cue frame + duplicate, first stim frame + duplicate.
         renderer.run_times(instance, [0.0, 59 / 60, 59 / 60 + 0.002, 1.0, 1.002], monkeypatch)
-        instance.present_result({'target_id': 5})
+        instance.present_result(Prediction(5))
         # Last stim frame, first result frame + duplicate.
         renderer.run_times(instance, [1.0 + 239 / 60, 5.0, 5.002], monkeypatch)
     finally:
@@ -432,9 +439,9 @@ def test_double_buffer_boundaries_preserve_scene_and_single_shot_markers(trigger
     assert [_has_cue_border(f, 1, 1) for f in renderer.presented[:3]] == [True, True, True]
     # Frames 3..4: first stim slot (no cue border, target 1 brightness == 0.5 on both swaps).
     assert [_has_cue_border(f, 1, 1) for f in renderer.presented[3:5]] == [False, False]
-    assert [_presented_target_color(f, 1, 3).r for f in renderer.presented[3:5]] == pytest.approx([0.5, 0.5])
+    assert [_presented_target_color(f, 1, 3)[0] for f in renderer.presented[3:5]] == pytest.approx([0.5, 0.5])
     # Frames 6..7: result highlight (red on target 5, repeated cleanly on duplicate slot).
     for frame in renderer.presented[6:8]:
         color = _presented_target_color(frame, 1, 1)
-        assert (color.r, color.g, color.b) == pytest.approx((1.0, 0.0, 0.0))
+        assert color[:3] == pytest.approx((1.0, 0.0, 0.0))
     assert trigger.mock_calls == [call.clear(), call.send(5), call.clear()]

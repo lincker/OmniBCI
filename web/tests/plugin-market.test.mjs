@@ -43,10 +43,16 @@ test("offline Decoder guide downloads the executable starter and complete author
     assert.equal(decodeURIComponent(encoded.replaceAll("&#x27;", "'")), await readFile(new URL(expected.get(name), import.meta.url), "utf8"));
   }
   assert.match(html, /required_names/);
+  assert.match(html, /min_sample_rate/);
   assert.match(html, /API v1 constructor/);
-  assert.match(html, /input_signal.channels/);
-  assert.match(html, /decode\(window, \*, latest_raw_segment\)/);
-  assert.match(html, /latest_raw_segment<\/code> contains the most recently appended samples/);
+  assert.match(html, /input_signal: SignalInfo/);
+  assert.match(html, /self\.input_signal\.channels/);
+  assert.match(html, /decode\(window, is_final=False\)/);
+  assert.match(html, /Abstention\(detail=…\)/);
+  assert.match(html, /is_final=True/);
+  assert.match(html, /end_marker or next_start/);
+  assert.match(html, /optional hooks/);
+  assert.match(html, /==1\.0\.0/);
   assert.match(html, /begin_epoch\(\)/);
   assert.match(html, /setup\(\)/);
   assert.match(html, /teardown\(\)/);
@@ -54,7 +60,7 @@ test("offline Decoder guide downloads the executable starter and complete author
   assert.match(html, /omnibci-plugin package/);
   assert.match(html, /Session → Signal Processing → Decoder/);
   assert.match(html, /package\.engines\.omnibci/);
-  assert.doesNotMatch(html, /API 2|PluginContext|signal_input_contract|context\.|for_new_epoch|latest_samples|not version ranges/);
+  assert.doesNotMatch(html, /API 2|ProcessingContext|DecodeInfo|signal_input_contract|for_new_epoch|latest_samples|latest_raw_segment|not version ranges/);
   assert.doesNotMatch(html, /href="https?:/);
 });
 
@@ -131,13 +137,13 @@ const elements = (tree) => Array.isArray(tree) ? tree.flatMap(elements)
 const content = (tree) => Array.isArray(tree) ? tree.map(content).join("")
   : React.isValidElement(tree) ? content(tree.props.children) : tree == null || typeof tree === "boolean" ? "" : String(tree);
 
-async function withMarket(action, { empty = false } = {}) {
+async function withMarket(action, { empty = false, contributions = null } = {}) {
   const originalMarket = { ...pluginMarketApi }, originalConfig = { ...pluginConfigApi };
-  const contribution = { kind: "epoch_detector", selection: { package_id: "example.events", version: "1.0.0", contribution_id: "edge-detector" } };
-  pluginMarketApi.installed = async () => empty ? [] : [{ package_id: "example.events", version: "1.0.0", domain: "processing", label: "Event tools",
-    description: "Marker windows", enabled: true, available: true, references: [], contributions: [contribution] }];
-  pluginMarketApi.catalog = async () => empty ? [] : [{ package_id: "example.events", version: "2.0.0", domain: "processing", display_name: "Event tools",
-    repository_id: "official", description: "Marker windows", size: 1024, platforms: [], contributions: [contribution] }];
+  const items = contributions ?? [{ kind: "epoch_detector", selection: { package_id: "example.events", version: "1.0.0", contribution_id: "edge-detector" } }];
+  pluginMarketApi.installed = async () => empty ? [] : [{ package_id: "example.events", version: "1.0.0", label: "Event tools",
+    description: "Marker windows", enabled: true, available: true, references: [], contributions: items }];
+  pluginMarketApi.catalog = async () => empty ? [] : [{ package_id: "example.events", version: "2.0.0", display_name: "Event tools",
+    repository_id: "official", description: "Marker windows", size: 1024, platforms: [], contributions: items }];
   pluginConfigApi.profiles = async () => [];
   const hooks = []; let cursor = 0, dirty = true, tree, effects = [];
   const dispatcher = {
@@ -218,6 +224,26 @@ test("an empty package inventory does not claim the search hid existing versions
 });
 
 
+test("multi-contribution packages appear under every derived module category", async () => {
+  const contributions = [
+    { kind: "acquisition", selection: { package_id: "example.events", version: "1.0.0", contribution_id: "reader" } },
+    { kind: "trigger", selection: { package_id: "example.events", version: "1.0.0", contribution_id: "trigger" } },
+  ];
+  await withMarket(async (h) => {
+    await h.click("acquisition");
+    assert.match(content(h.tree), /Showing 1 of 1 installed versions/);
+    await h.click("stimulation");
+    assert.match(content(h.tree), /Showing 1 of 1 installed versions/);
+    await h.click("Signal Processing");
+    assert.match(content(h.tree), /Showing 0 of 1 installed versions/);
+    await h.click("Repository");
+    await h.click("acquisition");
+    assert.match(content(h.tree), /Showing 1 of 1 repository versions/);
+    await h.click("stimulation");
+    assert.match(content(h.tree), /Showing 1 of 1 repository versions/);
+  }, { contributions });
+});
+
 test("domain tabs filter exact package versions in installed and repository views", async () => {
   await withMarket(async (h) => {
     await h.click("acquisition");
@@ -229,4 +255,119 @@ test("domain tabs filter exact package versions in installed and repository view
     await h.click("stimulation");
     assert.match(content(h.tree), /Showing 0 of 1 repository versions/);
   });
+});
+
+test("valid remote-only packages can be enabled and version-profiled while broken packages stay blocked", async () => {
+  const originalMarket = { ...pluginMarketApi }, originalConfig = { ...pluginConfigApi };
+  const contributions = [{ kind: "effector", selection: { package_id: "acme.win_arm", version: "2.0.0", contribution_id: "arm" } }];
+  const brokenContributions = [{ kind: "effector", selection: { package_id: "acme.broken", version: "1.0.0", contribution_id: "arm" } }];
+  let remoteEnabled = false;
+  const setEnabledCalls = [];
+  const createCalls = [];
+
+  pluginMarketApi.installed = async () => [
+    {
+      package_id: "acme.win_arm", version: "2.0.0", label: "Win Arm",
+      description: "Windows effector", enabled: remoteEnabled, available: false, error: null,
+      references: [], contributions,
+    },
+    {
+      package_id: "acme.broken", version: "1.0.0", label: "Broken Arm",
+      description: "Invalid manifest", enabled: false, available: false, error: "Invalid manifest",
+      references: [], contributions: brokenContributions,
+    },
+  ];
+  pluginMarketApi.catalog = async () => [];
+  pluginConfigApi.profiles = async () => [
+    {
+      profile_id: "p1", name: "Win Arm v1", kind: "effector", revision: 2,
+      selection: { package_id: "acme.win_arm", version: "1.0.0", contribution_id: "arm" },
+      parameters: {}, configuration_version: 1,
+    },
+    {
+      profile_id: "p2", name: "Broken v0", kind: "effector", revision: 1,
+      selection: { package_id: "acme.broken", version: "0.9.0", contribution_id: "arm" },
+      parameters: {}, configuration_version: 1,
+    },
+  ];
+  pluginMarketApi.setEnabled = async (pkg, enabled) => {
+    setEnabledCalls.push([pkg.package_id, pkg.version, enabled]);
+    remoteEnabled = enabled;
+    return {};
+  };
+  pluginMarketApi.propose = async (request) => ({
+    name: request.name,
+    selection: { package_id: "acme.win_arm", version: request.target_version, contribution_id: "arm" },
+    parameters: {},
+    configuration_version: 1,
+    source_revision: 2,
+    target_enabled: remoteEnabled,
+  });
+  pluginMarketApi.createVersionProfile = async (request) => {
+    createCalls.push(request);
+    return {};
+  };
+
+  const hooks = []; let cursor = 0, dirty = true, tree, effects = [];
+  const dispatcher = {
+    useContext: () => english,
+    useState(initial) {
+      const i = cursor++; if (!hooks[i]) hooks[i] = { value: typeof initial === "function" ? initial() : initial };
+      return [hooks[i].value, (next) => { const value = typeof next === "function" ? next(hooks[i].value) : next;
+        if (!Object.is(value, hooks[i].value)) { hooks[i].value = value; dirty = true; } }];
+    },
+    useRef(initial) { const i = cursor++; return hooks[i] ??= { current: initial }; },
+    useCallback(fn, deps) { const i = cursor++; if (!sameDependencies(hooks[i]?.deps, deps)) hooks[i] = { value: fn, deps }; return hooks[i].value; },
+    useEffect(fn, deps) { const i = cursor++; if (!sameDependencies(hooks[i]?.deps, deps)) {
+      const cleanup = hooks[i]?.cleanup; hooks[i] = { deps }; effects.push(() => { cleanup?.(); hooks[i].cleanup = fn(); });
+    } },
+  };
+  const settle = async () => {
+    for (let round = 0; round < 24; round += 1) {
+      if (dirty) {
+        const internal = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
+        const previous = internal.current; internal.current = dispatcher; cursor = 0; dirty = false;
+        try { tree = PluginMarket({}); } finally { internal.current = previous; }
+        const pending = effects; effects = []; pending.forEach((fn) => fn());
+      }
+      await Promise.resolve();
+    }
+    assert.equal(dirty, false);
+  };
+  const card = (name) => elements(tree).find((el) => el.type === "article" && content(el).includes(name));
+  const buttonIn = (node, label) => elements(node).find((el) => el.type === "button" && content(el) === label);
+
+  try {
+    await settle();
+    const remoteCard = card("Win Arm");
+    const brokenCard = card("Broken Arm");
+    assert.match(content(remoteCard), /compatible external nodes/);
+    assert.equal(buttonIn(remoteCard, "Enable").props.disabled, false);
+    assert.equal(buttonIn(remoteCard, "Create version profile…").props.disabled, false);
+    assert.equal(buttonIn(brokenCard, "Enable").props.disabled, true);
+    assert.equal(buttonIn(brokenCard, "Create version profile…").props.disabled, true);
+
+    // Previewing before enablement keeps Create new profile disabled.
+    buttonIn(remoteCard, "Create version profile…").props.onClick();
+    await settle();
+    buttonIn(tree, "Preview version change").props.onClick();
+    await settle();
+    assert.equal(buttonIn(tree, "Create new profile").props.disabled, true);
+
+    // Enable the remote-only package, re-preview, and save the version profile.
+    buttonIn(card("Win Arm"), "Enable").props.onClick();
+    await settle();
+    assert.deepEqual(setEnabledCalls, [["acme.win_arm", "2.0.0", true]]);
+    buttonIn(tree, "Preview version change").props.onClick();
+    await settle();
+    assert.equal(buttonIn(tree, "Create new profile").props.disabled, false);
+    buttonIn(tree, "Create new profile").props.onClick();
+    await settle();
+    assert.equal(createCalls.length, 1);
+    assert.equal(createCalls[0].target_version, "2.0.0");
+  } finally {
+    hooks.forEach((hook) => hook?.cleanup?.());
+    Object.assign(pluginMarketApi, originalMarket);
+    Object.assign(pluginConfigApi, originalConfig);
+  }
 });

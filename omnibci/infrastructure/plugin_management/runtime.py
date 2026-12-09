@@ -20,7 +20,7 @@ class LoadedPlugin(Generic[T]):
 
     instance: T
     descriptor: PluginDescriptor
-    payload_schemas: Mapping[str, Mapping[str, Any]]
+    trial_schema: Mapping[str, Any] | None = None
 
 
 def resolve_configured_plugin(snapshot: dict, slot: str, kind: str) -> tuple[PluginDescriptor, dict]:
@@ -53,6 +53,7 @@ def load_configured_plugin_bundle(
         assert input_signal is not None
         try:
             descriptor.channel_requirements.validate_channels(input_signal.channels)
+            descriptor.channel_requirements.validate_sample_rate(input_signal.sample_rate)
         except ValueError as exc:
             raise PluginLoadError(f"{slot}: {exc}") from exc
     instance = loader.instantiate(
@@ -64,7 +65,7 @@ def load_configured_plugin_bundle(
     return LoadedPlugin(
         instance=instance,
         descriptor=descriptor,
-        payload_schemas=deepcopy(getattr(descriptor, "payload_schemas", None) or {}),
+        trial_schema=deepcopy(getattr(descriptor, "trial_schema", None)),
     )
 
 

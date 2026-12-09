@@ -1,0 +1,22 @@
+format_version = 2
+profile_id = "00000000-0000-4000-8000-000000000004"
+name = "Compat Decoder 1.0"
+kind = "decoder"
+configuration_version = 1
+revision = 1
+
+[selection]
+package_id = "example.compat_kit"
+contribution_id = "model"
+version = "1.0.0"
+
+[parameters]
+min_samples = 4
+
+[processing_input]
+schema_version = 2
+
+[[processing_input.outputs]]
+source_channel_id = "oz-0"
+name = "Oz"
+signal_type = "eeg"

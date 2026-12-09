@@ -60,11 +60,11 @@ const resources: Record<Language, Record<TranslationKey, string>> = { zh, en };
 const STORAGE_KEY = "omnibci.language";
 
 const PLUGIN_NAME_KEYS: Record<string, TranslationKey> = {
-  "OmniBCI.file_reader/default": "plugin.fileReader",
-  "OmniBCI.neuroscan_scan45_reader/default": "plugin.neuroscanScan45",
-  "OmniBCI.classic40_cca/default": "plugin.classic40Cca",
-  "OmniBCI.classic40_fbcca/default": "plugin.classic40Fbcca",
-  "OmniBCI.classic40SSVEP/default": "plugin.classic40Ssvep",
+  "omnibci.file_reader/default": "plugin.fileReader",
+  "omnibci.neuroscan_scan45_reader/default": "plugin.neuroscanScan45",
+  "omnibci.classic40_cca/default": "plugin.classic40Cca",
+  "omnibci.classic40_fbcca/default": "plugin.classic40Fbcca",
+  "omnibci.classic40_ssvep/default": "plugin.classic40Ssvep",
   "omnibci.default_epoch_detector/default": "plugin.defaultEpochDetector",
   "omnibci.logger/default": "plugin.logEffector",
 };

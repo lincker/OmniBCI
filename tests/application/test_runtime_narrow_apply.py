@@ -594,7 +594,6 @@ async def test_live_logger_replacement_preserves_source_and_processing(tmp_path,
     (plugin / "manifest.toml").write_text('''manifest_version=1
 [package]
 id="alternate_logger"
-domain="actuation"
 publisher="test"
 version="1.0.0"
 api_version="1"
@@ -602,20 +601,20 @@ api_version="1"
 id="default"
 kind="effector"
 entrypoint="effector:AlternateLogger"
-[contributions.payload_schemas]
-command="command.schema.json"
+[[contributions.actions]]
+action_id="move_up"
+label="Move up"
 [contributions.configuration]
 schema="config.schema.json"
 schema_version=1
 ''')
-    (plugin / "command.schema.json").write_text(json.dumps({
-        "type": "object", "properties": {"target_id": {"type": "integer"}},
-        "required": ["target_id"], "additionalProperties": False,
-    }))
     (plugin / "effector.py").write_text(
-        "from omnibci.infrastructure.plugins.effectors.logger.effector import LogEffector\n"
-        "class AlternateLogger(LogEffector):\n"
-        "    pass\n"
+        "from omnibci.sdk import Effector\n"
+        "class AlternateLogger(Effector):\n"
+        "    def setup(self): pass\n"
+        "    def teardown(self): pass\n"
+        "    def execute(self, action_id, confidence=None): pass\n"
+        "    def quiesce(self): pass\n"
     )
     (plugin / "config.schema.json").write_text(json.dumps({
         "type": "object", "properties": {}, "additionalProperties": False,
@@ -765,12 +764,22 @@ async def test_output_address_change_is_local_and_failed_bind_restores_previous_
     port = blocker.sockets[0].getsockname()[1] if blocker else unused_tcp_port_factory()
     from omnibci.infrastructure.ipc.runtime import IpcRuntime
     from omnibci.application.services.stimulation_service import StimulationAppService
+    def pin_external(snap, modules):
+        return {
+            **snap,
+            "PLUGINS.expected_content_sha256": {
+                item["slot"]: "e" * 64
+                for item in snap.get("PLUGINS.bindings", ())
+                if item["slot"].split(".", 1)[0] in modules
+            },
+        }
+
     ipc = IpcRuntime()
     ipc.start()
-    stimulation = StimulationAppService(ipc, admission=h.engine.admission)
+    stimulation = StimulationAppService(ipc, admission=h.engine.admission, external_content_pinner=pin_external)
     h.runtime.stimulation = h.runtime.executor.stimulation = stimulation
     from omnibci.application.services.actuation_service import ActuationAppService
-    actuation = ActuationAppService(ipc, admission=h.engine.admission)
+    actuation = ActuationAppService(ipc, admission=h.engine.admission, external_content_pinner=pin_external)
     h.runtime.actuation = h.runtime.executor.actuation = actuation
     for output in (actuation, stimulation):
         output.prepare_external(original)

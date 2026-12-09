@@ -62,13 +62,13 @@ def test_preparation_records_exact_evidence_once_after_setup(prepared):
     assert all(event.data.ok for event in p.events)
     assert p.records == [execution_receipt(p.snapshot, "processing", "input-1")]
     p.load.assert_called_once()
-    p.processor._close_decoders()
+    p.processor._close_pipelines()
 
 
 def test_failed_preparation_history_preserves_old_decoder(prepared):
     p = prepared
     old = MagicMock()
-    p.processor._setup_decoder(old)
+    p.processor._setup_pipeline((), old)
     p.processor._decoder = old
     p.processor._record_execution = MagicMock(side_effect=OSError("history unavailable"))
     p.processor._prepare_signal(p.request)
@@ -78,7 +78,7 @@ def test_failed_preparation_history_preserves_old_decoder(prepared):
     old.teardown.assert_not_called()
     p.decoder.teardown.assert_called_once_with()
     assert p.processor._signal_receipt is None
-    p.processor._close_decoders()
+    p.processor._close_pipelines()
 
 
 @pytest.mark.parametrize("failed_setup", [True, False])
@@ -91,7 +91,7 @@ def test_no_history_for_unprepared_pipeline(prepared, failed_setup):
     p.processor._prepare_signal(p.request)
     assert not p.events[-1].data.ok
     assert not p.records
-    p.processor._close_decoders()
+    p.processor._close_pipelines()
 
 
 @pytest.mark.parametrize("standby,write_fails", [(False, False), (False, True), (True, False)])
@@ -137,7 +137,7 @@ def test_staged_candidate_record_precedes_boundary_and_failed_write_keeps_old(
     assert p.processor._decoder is old
     if old is not None:
         old.teardown.assert_not_called()
-    p.processor._close_decoders()
+    p.processor._close_pipelines()
 
 
 def test_worker_constructs_writer_in_child_with_explicit_root(tmp_path, monkeypatch):

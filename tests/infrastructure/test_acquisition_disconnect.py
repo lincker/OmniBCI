@@ -25,6 +25,9 @@ class Source:
         self.calls.append("connect")
         self.is_connected = True
 
+    def native_metadata(self):
+        return "native"
+
     async def disconnect(self):
         self.calls.append("disconnect")
         self.is_connected = False
@@ -313,9 +316,12 @@ class _CheckpointSource:
 
     async def read_chunk(self):
         import numpy as np
+        from omnibci.domain.ports.acquisition import SourceChunk
 
         self.cursor += 4
-        return np.ones(4) if self.malformed_chunk else np.ones((2, 4))
+        return np.ones(4) if self.malformed_chunk else SourceChunk(
+            samples=np.ones((1, 4)), events=np.zeros(4, dtype=np.int64),
+        )
 
     async def stop_stream(self):
         self.is_streaming = False
@@ -331,9 +337,7 @@ class _CheckpointSource:
         self.is_streaming = True
 
     def checkpoint(self):
-        from omnibci.domain.ports.acquisition import SourceCheckpoint
-
-        return SourceCheckpoint(resource_id="source", resource_revision="rev", state={"cursor": self.cursor})
+        return {"resource_id": "source", "resource_revision": "rev", "state": {"cursor": self.cursor}}
 
 
 @pytest.mark.parametrize("failure", ["malformed_chunk", "read"])
@@ -434,6 +438,9 @@ class ContractSource:
     async def stop_stream(self):
         self.calls.append("stop")
 
+    def native_metadata(self):
+        return "native"
+
     async def disconnect(self):
         self.calls.append("disconnect")
 
@@ -497,32 +504,35 @@ def test_invalid_modes_fail_before_connect(field, value):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("data", [
-    "empty", "wrong_rows", "neg_trigger", "float_trigger", "nan_trigger", "inf_trigger",
+@pytest.mark.parametrize("kind", [
+    "raw_ndarray", "wrong_channels", "non_chunk_object", "dtype_change",
 ])
-async def test_invalid_source_matrix_is_rejected_before_delivery(data):
+async def test_invalid_source_chunk_is_rejected_before_delivery(kind):
     import numpy as np
     from omnibci.domain.ports import acquisition as port
     from omnibci.domain.signal_info import ChannelDescriptor, SignalInfo
 
-    matrices = {
-        "empty": np.zeros((2, 0)),
-        "wrong_rows": np.zeros((3, 1)),
-        "neg_trigger": np.array([[1.0], [-1.0]]),
-        "float_trigger": np.array([[1.0], [0.5]]),
-        "nan_trigger": np.array([[1.0], [np.nan]]),
-        "inf_trigger": np.array([[1.0], [np.inf]]),
-    }
-    matrix = matrices[data]
     source = ContractSource()
 
     async def observe():
-        return port.SourceObservation(native_text="native", signal_info=SignalInfo(
-            sample_rate=250, channels=(ChannelDescriptor(channel_id="c3", index=0, name="C3"),)),
-            native_event="final-row", provenance="device-reported")
+        return SignalInfo(
+            sample_rate=250, channels=(ChannelDescriptor(channel_id="c3", index=0, name="C3"),),
+        )
+
+    reads = 0
 
     async def read():
-        return matrix
+        nonlocal reads
+        reads += 1
+        if kind == "raw_ndarray":
+            return np.zeros((2, 1))
+        if kind == "wrong_channels":
+            return port.SourceChunk(samples=np.zeros((2, 1)), events=np.zeros(1, dtype=np.int64))
+        if kind == "non_chunk_object":
+            return {"samples": np.zeros((1, 1)), "events": np.zeros(1, dtype=np.int64)}
+        if reads == 1:
+            return port.SourceChunk(samples=np.ones((1, 2), dtype=np.float32), events=np.zeros(2, dtype=np.int64))
+        return port.SourceChunk(samples=np.ones((1, 2), dtype=np.float64), events=np.zeros(2, dtype=np.int64))
 
     source.observe = observe
     source.read_chunk = read
@@ -532,7 +542,10 @@ async def test_invalid_source_matrix_is_rejected_before_delivery(data):
     await owner._on_start_stream()
     await owner.fetch_task
     assert owner._fetch_failure
-    owner.data_manager.put_data.assert_not_called()
+    if kind == "dtype_change":
+        assert owner.data_manager.put_data.call_count == 1
+    else:
+        owner.data_manager.put_data.assert_not_called()
     await owner._on_disconnect()
 
 
@@ -596,8 +609,7 @@ async def test_observation_refresh_invalidates_only_an_obsolete_processing_attac
     info = SignalInfo(sample_rate=250, channels=(ChannelDescriptor(channel_id="c3", index=0, name="C3"),))
 
     async def observe():
-        return port.SourceObservation(native_text="native", signal_info=info,
-                                      native_event="final-row", provenance="device-reported")
+        return info
 
     source.observe = observe
     owner = _contract_runtime(source)
@@ -611,11 +623,11 @@ async def test_observation_refresh_invalidates_only_an_obsolete_processing_attac
     )
 
     async def failed_observation():
-        raise ValueError("observation failed")
+        raise RuntimeError("observation failed")
 
     if change == "failed":
         source.observe = failed_observation
-        with pytest.raises(ValueError, match="observation failed"):
+        with pytest.raises(RuntimeError, match="observation failed"):
             await owner._on_get_metadata(CommandRequest("refresh", {"refresh": True}))
     else:
         if change == "layout":
@@ -677,16 +689,13 @@ async def test_start_waits_for_eof_teardown_and_rechecks_its_result(stop_fails):
 
 @pytest.mark.asyncio
 async def test_observation_after_clean_eof_needs_no_extra_stop_command():
-    from omnibci.domain.ports import acquisition as port
-
     source = ContractSource()
 
     async def read():
         return None
 
     async def observe():
-        return port.SourceObservation(native_text="native", signal_info=None, native_event="final-row",
-                                      provenance="protocol-defined", layout_error="No layout")
+        raise NotImplementedError("No layout")
 
     source.read_chunk, source.observe = read, observe
     owner = _contract_runtime(source)

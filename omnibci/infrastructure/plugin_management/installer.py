@@ -1,9 +1,10 @@
 """Install trusted plugin ZIPs without importing code or activating plugins.
 
 Archives contain a v1 ``manifest.toml`` at their root. Optional
-``package.host_version`` and ``package.requires`` declare host and
-host-library compatibility requirements. Dependencies are checked against the
-host allowlist; installation never invokes pip or adds a package to ``sys.path``.
+``[package.engines].omnibci`` and ``[package.requires]`` declare host and
+host-library compatibility requirements validated statically at install time
+and enforced on the executing node before import; installation never invokes
+pip or adds a package to ``sys.path``.
 """
 
 from __future__ import annotations
@@ -27,11 +28,11 @@ from omnibci.application.plugin_management.packages import MarketVerification, P
 from omnibci.infrastructure.plugin_management.descriptors import PluginDescriptor
 from omnibci.infrastructure.plugin_management.inventory import artifact_inventory, is_bytecode_path
 from omnibci.infrastructure.plugin_management.compatibility import (
-    check_dependencies, installed_host_libraries, installed_host_version, normalize_dependency,
+    installed_host_version, normalize_dependency,
 )
 
 from omnibci.infrastructure.plugin_management.manifest import (
-    PluginManifestError, parse_manifest, read_manifest, resolve_entrypoint_path,
+    PluginManifestError, parse_manifest, read_manifest, resolve_entrypoint_path, validate_package_imports,
 )
 from omnibci.infrastructure.storage import atomic_write, file_lock, strict_json_loads
 
@@ -114,12 +115,11 @@ class PluginPackageInstaller:
     ) -> None:
         self.root = Path(root).resolve()
         self.host_version = host_version or installed_host_version()
-        if host_dependencies is None:
-            host_dependencies = installed_host_libraries()
-        self.host_dependencies = {
-            normalize_dependency(name): version
-            for name, version in host_dependencies.items()
-        }
+        self.host_dependencies = (
+            None
+            if host_dependencies is None
+            else {normalize_dependency(name): version for name, version in host_dependencies.items()}
+        )
         self.platform_name = platform_name or sys.platform
         self.limits = limits or InstallationLimits()
 
@@ -128,7 +128,7 @@ class PluginPackageInstaller:
         development: bool = False,
         expected_sha256: str | None = None,
         expected_package_id: str | None = None, expected_version: str | None = None,
-        expected_contributions: Mapping[str, str] | None = None, expected_domain: str | None = None,
+        expected_contributions: Mapping[str, str] | None = None,
     ) -> InstalledPackage:
         """Validate, extract, and atomically publish; leave activation unchanged."""
         if type(development) is not bool or development and revalidate is not None:
@@ -136,7 +136,7 @@ class PluginPackageInstaller:
         if expected_sha256 is not None and not is_valid_sha256(expected_sha256, ignore_case=True):
             raise PackageInstallError("Expected SHA-256 must contain 64 hexadecimal digits")
         if revalidate is not None and any(value is None for value in (
-            expected_sha256, expected_package_id, expected_version, expected_domain, expected_contributions,
+            expected_sha256, expected_package_id, expected_version, expected_contributions,
         )):
             raise PackageInstallError("Repository verification requires exact expected artifact metadata")
         self.root.mkdir(parents=True, exist_ok=True)
@@ -165,8 +165,6 @@ class PluginPackageInstaller:
                     descriptor.contribution_id: descriptor.category for descriptor in descriptors
                 } != dict(expected_contributions):
                     raise PackageInstallError("Archive contributions do not match the expected contributions")
-                if expected_domain is not None and package.domain != expected_domain:
-                    raise PackageInstallError("Archive domain does not match signed repository metadata")
                 portable_path(package.identifier)
                 portable_path(package.version)
                 if not is_valid_version(package.version):
@@ -342,18 +340,13 @@ class PluginPackageInstaller:
                                          host_version=self.host_version)
         except PluginManifestError as exc:
             raise PackageInstallError(f"Cannot install invalid package manifest: {exc}") from exc
-        self._check_requirements(document["package"])
         for descriptor in descriptors:
             self._check_entrypoint(descriptor)
-        if not any(item.supports_platform(self.platform_name) for item in descriptors):
-            raise PackageInstallError(f"Package has no contributions compatible with {self.platform_name}")
-        return tuple(descriptors)
-
-    def _check_requirements(self, package: dict) -> None:
         try:
-            check_dependencies(package.get("requires", {}), self.host_dependencies)
-        except ValueError as exc:
-            raise PackageInstallError(str(exc)) from exc
+            validate_package_imports(location)
+        except PluginManifestError as exc:
+            raise PackageInstallError(f"Invalid plugin Python imports: {exc}") from exc
+        return tuple(descriptors)
 
     @staticmethod
     def _check_entrypoint(descriptor: PluginDescriptor) -> None:

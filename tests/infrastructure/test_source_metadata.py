@@ -3,7 +3,7 @@ from pathlib import Path
 from copy import deepcopy
 from dataclasses import replace
 from omnibci.domain.ports.acquisition import SourceObservation
-from omnibci.application.source_metadata import source_fingerprint
+from omnibci.application.source_metadata import source_descriptor, source_fingerprint
 from threading import Event as ThreadEvent
 from unittest.mock import AsyncMock, MagicMock
 
@@ -28,10 +28,11 @@ def test_processing_description_preserves_explicit_channel_details(sample_rate, 
               "channel_units": sequence(["V", "uV"]), "channel_ids": sequence(["left", "right"])}
     original = deepcopy(fields)
     metadata = signal_info(**fields)
-    assert metadata.sample_rate == 250
+    assert metadata.sample_rate == 250.0
+    assert isinstance(metadata.sample_rate, float)
     assert metadata.signal_channel_count == 2
-    assert metadata.output_row_count == 3
-    assert metadata.trigger_row_index == 2
+    assert not hasattr(metadata, "output_row_count")
+    assert not hasattr(metadata, "trigger_row_index")
     assert [channel.channel_id for channel in metadata.channels] == ["left", "right"]
     assert [channel.name for channel in metadata.channels] == ["C3", "C4"]
     assert [channel.signal_type for channel in metadata.channels] == ["eeg", "eog"]
@@ -90,8 +91,10 @@ def test_processing_description_requires_explicit_required_fields(missing):
 
 
 @pytest.mark.parametrize("fields, message", [
-    ({**FIELDS, "sample_rate": 249.5}, "positive integer"),
-    ({**FIELDS, "sample_rate": float("inf")}, "positive integer"),
+    ({**FIELDS, "sample_rate": 0}, "positive finite"),
+    ({**FIELDS, "sample_rate": -1.5}, "positive finite"),
+    ({**FIELDS, "sample_rate": True}, "positive finite"),
+    ({**FIELDS, "sample_rate": float("inf")}, "positive finite"),
     ({**FIELDS, "signal_channel_count": 0}, "signal channel count"),
     ({**FIELDS, "channel_labels": ["C3"]}, "exactly 2"),
     ({**FIELDS, "channel_labels": "C3"}, "must be a sequence"),
@@ -106,11 +109,34 @@ def test_invalid_processing_description_is_rejected(fields, message):
         signal_info(**fields)
 
 
+def test_processing_description_accepts_fractional_rate_and_normalizes_microvolt():
+    metadata = signal_info(
+        sample_rate=1925.926,
+        signal_channel_count=2,
+        channel_labels=["C3", "C4"],
+        channel_units=["\u00b5V", "\u03bcV"],
+    )
+    assert metadata.sample_rate == pytest.approx(1925.926)
+    assert [channel.unit for channel in metadata.channels] == ["uV", "uV"]
+
+
+def test_source_fingerprint_is_canonical_for_int_and_float_sample_rate():
+    observation = SourceObservation(
+        native_text="native",
+        signal_info=signal_info(sample_rate=250, signal_channel_count=2, channel_labels=["C3", "C4"]),
+        native_event="final-row",
+        provenance="device-reported",
+    )
+    base = source_descriptor(observation, source_id="test-source", connection_id="conn-1")
+    as_int = {**base, "sample_rate": 250}
+    as_float = {**base, "sample_rate": 250.0}
+    assert source_fingerprint(as_int) == source_fingerprint(as_float)
+
+
 def _worker():
-    source = MagicMock(trigger_mode="events", resume_mode="restart-only")
-    source.observe = AsyncMock(return_value=SourceObservation(
-        native_text=TEXT, signal_info=signal_info(**FIELDS),
-        native_event="separate-event-packets", provenance="device-reported"))
+    source = MagicMock(trigger_mode="events", resume_mode="restart-only", provenance="device-reported")
+    source.observe = AsyncMock(return_value=signal_info(**FIELDS))
+    source.native_metadata = MagicMock(return_value=TEXT)
     source.start_stream = AsyncMock()
     bus = MagicMock()
     worker = AcquisitionRuntime(source, MagicMock(), MagicMock(), event_bus=bus,
@@ -165,7 +191,7 @@ async def test_repeated_connect_preserves_connection_metadata():
 ])
 async def test_unusable_processing_description_does_not_hide_or_reread_metadata_text(error):
     worker, source, bus = _worker()
-    source.observe.return_value = replace(source.observe.return_value, signal_info=None, layout_error=str(error))
+    source.observe.side_effect = error
     await worker.execute((AcquisitionCommand.get_metadata, CommandRequest("metadata")))
     result = _result(bus)
     assert result.ok and result.data["metadata"] == TEXT
@@ -185,7 +211,7 @@ async def test_metadata_cache_is_isolated_and_refresh_requires_stopped_source():
     await worker.execute((AcquisitionCommand.get_metadata, CommandRequest("metadata")))
     _result(bus).data["metadata"] = "Caller changed the response"
     _result(bus).data["descriptor"]["channels"][0]["name"] = "Changed"
-    source.observe.return_value = replace(source.observe.return_value, native_text="New source information\n")
+    source.native_metadata.return_value = "New source information\n"
     worker._streaming = True
     await worker.execute((AcquisitionCommand.get_metadata, CommandRequest("cached")))
     assert _result(bus).data["metadata"] == TEXT
@@ -205,7 +231,7 @@ async def test_metadata_cache_is_isolated_and_refresh_requires_stopped_source():
 async def test_failed_refresh_clears_cached_metadata_without_configuration_fallback(descriptor_available):
     worker, source, bus = _worker()
     if not descriptor_available:
-        source.observe.return_value = replace(source.observe.return_value, signal_info=None, layout_error="Unavailable")
+        source.observe.side_effect = ValueError("Unavailable")
     await worker.execute((AcquisitionCommand.get_metadata, CommandRequest("metadata")))
     source.observe.side_effect = RuntimeError("Device has no metadata command")
     await worker.execute((AcquisitionCommand.get_metadata, CommandRequest("refresh", {"refresh": True})))
@@ -218,7 +244,7 @@ async def test_failed_refresh_clears_cached_metadata_without_configuration_fallb
 @pytest.mark.parametrize("raw", [None, b"device", {"device": "Amplifier"}, [], 42])
 async def test_metadata_requires_a_string(raw):
     worker, source, bus = _worker()
-    source.observe.return_value = raw
+    source.native_metadata.return_value = raw
     await worker.execute((AcquisitionCommand.get_metadata, CommandRequest("metadata")))
     assert not _result(bus).ok
     assert worker._observation is None
@@ -228,7 +254,7 @@ async def test_metadata_requires_a_string(raw):
 @pytest.mark.parametrize("text", ["", "not JSON: sample_rate=9999\r\nchannel_count=1000\n", TEXT])
 async def test_display_text_does_not_determine_the_output_descriptor(text):
     worker, source, bus = _worker()
-    source.observe.return_value = replace(source.observe.return_value, native_text=text)
+    source.native_metadata.return_value = text
     await worker.execute((AcquisitionCommand.get_metadata, CommandRequest("metadata")))
     assert _result(bus).data["metadata"] == text
     assert worker._observation.signal_info.sample_rate == 250
@@ -241,8 +267,10 @@ async def test_display_text_does_not_determine_the_output_descriptor(text):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("descriptor", [
+    None,
     FIELDS,
-    signal_info(**FIELDS),
+    SourceObservation(native_text=TEXT, signal_info=signal_info(**FIELDS),
+                      native_event="events", provenance="device-reported"),
 ])
 async def test_invalid_observation_is_not_used(descriptor):
     worker, source, bus = _worker()
@@ -334,10 +362,48 @@ async def test_scan45_metadata_reports_unsupported_query_separately_from_configu
     from omnibci.infrastructure.plugins.acquisition.neuroscan.scan45.scan45 import Scan45DataReader
     source = Scan45DataReader(parameters={'sample_rate': 250, 'channel_count': 3}, resource_root=Path(__file__).parent)
     source._is_connected = True
-    metadata = await source.observe()
-    assert "not implemented" in metadata.native_text.lower()
-    descriptor = metadata.signal_info
-    assert descriptor.output_row_count == 3
+    descriptor = await source.observe()
+    assert "not implemented" in source.native_metadata().lower()
+    assert not hasattr(descriptor, "output_row_count")
     assert descriptor.signal_channel_count == 2
-    assert descriptor.sample_rate == 250
-    assert metadata.provenance == "user-declared"
+    assert descriptor.sample_rate == 250.0
+    assert source.provenance == "user-declared"
+
+
+@pytest.mark.asyncio
+async def test_diagnostic_read_error_preserves_valid_observation_and_prepared_input():
+    worker, source, bus = _worker()
+    await worker.execute((AcquisitionCommand.get_metadata, CommandRequest("initial")))
+    initial_descriptor = _result(bus).data["descriptor"]
+    receipt = {
+        "generation": worker.generation,
+        "acquisition_revision": worker.acquisition_revision,
+        "processing_revision": "processing",
+        "engine_revision": worker.engine_revision,
+        "connection_id": worker.connection_id,
+        "source_fingerprint": source_fingerprint(initial_descriptor),
+        "plan_fingerprint": "a" * 64,
+        "input_id": "input-1",
+    }
+    await worker.execute((AcquisitionCommand.attach_processing, CommandRequest("attach", receipt)))
+    assert _result(bus).ok and worker._processing_receipt is not None and not worker._processing_failed
+
+    source.native_metadata.side_effect = OSError("Diagnostic register unavailable")
+    await worker.execute((AcquisitionCommand.get_metadata, CommandRequest("refresh", {"refresh": True})))
+    res = _result(bus)
+    assert res.ok
+    assert res.data["metadata"] == ""
+    assert res.data["descriptor"] == initial_descriptor
+    assert worker._processing_receipt is not None and not worker._processing_failed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank_message", ["", "   ", "\n\t"])
+async def test_blank_layout_error_normalizes_to_nonempty_fallback(blank_message):
+    worker, source, bus = _worker()
+    source.observe.side_effect = ValueError(blank_message)
+    await worker.execute((AcquisitionCommand.get_metadata, CommandRequest("meta")))
+    res = _result(bus)
+    assert res.ok
+    assert res.data["descriptor"] is None
+    assert res.data["descriptor_error"] == "Invalid source layout"

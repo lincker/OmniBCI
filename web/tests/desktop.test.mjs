@@ -124,7 +124,7 @@ test("desktop results subscriptions suppress old connection events and close onc
 
 test("file fields offer native selection according to the connected Server capability", () => {
   const schema = { type: "object", required: ["path"], properties: {
-    path: { type: "string", default: "", "x-widget": "file-path", "x-scope": "machine" },
+    path: { type: "string", default: "", format: "path", "x-scope": "machine" },
   } };
   assert.deepEqual(schemaErrors(schema, { path: "" }), []);
   const render = () => renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(SchemaForm, { schema, value: { path: "" }, onChange: () => {} })));
@@ -150,7 +150,7 @@ test("the built-in manifest's qualified File Reader identity requires a recordin
   const manifest = await readFile(new URL("../../omnibci/infrastructure/plugins/acquisition/file/manifest.toml", import.meta.url), "utf8");
   const identity = `${/^publisher = "([^"]+)"/m.exec(manifest)[1]}.${/^id = "([^"]+)"/m.exec(manifest)[1]}`;
   const selected = (path, packageId = identity) => ({ selection: { package_id: packageId }, parameters: { data_file_path: path } });
-  assert.equal(identity, "OmniBCI.file_reader");
+  assert.equal(identity, "omnibci.file_reader");
   for (const value of [undefined, "", "   "]) assert.equal(recordingPathMissing(selected(value)), true);
   assert.equal(recordingPathMissing(selected("/recordings/subject.cnt")), false);
   assert.equal(recordingPathMissing(selected("", "example.device")), false);

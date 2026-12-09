@@ -296,6 +296,7 @@ def test_settlement_joins_execution_cancels_pending_and_keeps_dispatch_nonblocki
         release = threading.Event()
         operations = []
         actuator = Mock()
+        actuator.device_command.side_effect = dict
 
         def play(payload):
             operations.append(("execute", payload["target_id"]))
@@ -344,9 +345,10 @@ def test_settlement_joins_execution_cancels_pending_and_keeps_dispatch_nonblocki
 
 def test_failed_quiescence_cannot_claim_physical_completion():
     class UnconfirmedEffector(Effector):
+        def __init__(self): pass
         def setup(self): pass
         def teardown(self): pass
-        def execute(self, command): pass
+        def execute(self, action_id, confidence=None): pass
         def quiesce(self): raise RuntimeError("cannot confirm output quiescence")
 
     async def scenario():
@@ -378,7 +380,9 @@ def test_logger_explicitly_confirms_quiescence():
 
 def test_resume_allows_new_commands_without_replaying_cancelled_intents():
     async def scenario():
-        instance = _settle_app(Mock())
+        actuator = Mock()
+        actuator.device_command.side_effect = dict
+        instance = _settle_app(actuator)
         instance._enqueue_command(Event(EventType.ActuationCommand, actuation_payload({'target_id': 1}, command_id='1')))
         await instance._settle_actuation(Event(EventType.SettleActuation, CommandRequest("settle")))
         assert instance._paused
@@ -400,7 +404,9 @@ def test_resume_allows_new_commands_without_replaying_cancelled_intents():
 
 def test_resume_waits_for_settlement_and_cannot_reactivate_a_stopping_node():
     async def scenario():
-        instance = _settle_app(Mock())
+        actuator = Mock()
+        actuator.device_command.side_effect = dict
+        instance = _settle_app(actuator)
         instance._paused = True
         await instance._settlement_lock.acquire()
         resume = asyncio.create_task(instance._resume_actuation(

@@ -19,24 +19,25 @@ Only `manifest.toml` has a prescribed filename. The manifest references the othe
 
 ## Manifest and channel requirements
 
-Copy the commented starter manifest, rename its publisher/package/contribution IDs, and retain `manifest_version = 1` with `package.api_version = "1"`. Package identity is case-sensitive `publisher.id`; package release and configuration-schema versions have separate meanings.
+Copy the commented starter manifest, rename its lowercase publisher/package/contribution IDs, and retain `manifest_version = 1` with `package.api_version = "1"`. Package identity is lowercase `publisher.id`; package release (`[0-9]+(?:\.[0-9]+)*`) and configuration-schema versions have separate meanings.
 
-Declare `kind = "decoder"`, a package-relative `module:Class` entrypoint and `[contributions.channel_requirements]`. The requirements table is mandatory for a Decoder but may be empty. There is no separate signal-contract selector.
+Declare `kind = "decoder"`, a package-relative `module:Class` entrypoint and optional `[contributions.channel_requirements]` (omitted defaults to empty requirements; omitted `[contributions.configuration]` defaults to `schema_version = 1` and an empty closed object). There is no separate signal-contract selector.
 
 | Field | Meaning |
 | --- | --- |
 | `description` | Explain the model's assumptions; this text does not run validation. |
 | `signal_type` | Optional type required for every final input channel, such as `eeg`. |
 | `min_count` | Minimum signal-channel count after mapping, excluding the event row. |
+| `min_sample_rate` | Optional positive minimum sample rate (Hz) validated during preview and execution preparation. |
 | `required_names` | Required name subset; extra channels are allowed and order is not prescribed. |
 | `default_names` | Ordered label suggestions for mapping. Names alone do not identify source rows. |
 
 Names match the final mapped inputs exactly. An Acquisition channel is insufficient if the actual Processing mapping excludes it. A nonempty default selection must satisfy the minimum count and required names. Additional model assumptions about exact order, units or sample rate belong in constructor validation against `input_signal`.
 
-Configuration owns `processing_input`: source selection, order, renamed outputs and declarations for unknown signal types. Do not duplicate those preferences in `parameters.input_channels`. An empty output list explicitly uses all source signal channels. Individual rows use exactly one `source_channel_id` or zero-based `source_channel_index`, excluding the event row. For example:
+Configuration owns `processing_input`: source selection, order, renamed outputs and declarations for unknown signal types. Do not duplicate those preferences in `parameters.input_channels`. An empty output list explicitly uses all source signal channels. Individual rows use `source_channel_id` for identified electrodes (unique non-generated source channel names automatically use their own name as `channel_id`) or zero-based `source_channel_index` for unnamed/generated rows (such as `CH1..CH9` on Scan 4.5), excluding the event row. For example:
 
 ```json
-{"name": "Oz", "source_channel_id": "channel-2", "signal_type": "eeg"}
+{"name": "Oz", "source_channel_id": "Oz", "signal_type": "eeg"}
 ```
 
 Verify that the chosen source really corresponds to the intended electrode. Mapping selects/orders/renames rows; it does not change samples or turn a different electrode into Oz. A declared type can fill an unknown type but cannot override a known conflict. Preview and runtime preparation reject missing rows, duplicate source selection and incompatible layouts. Offline Profiles remain unverified until a source descriptor is available.
@@ -46,37 +47,40 @@ Verify that the chosen source really corresponds to the intended electrode. Mapp
 Import the canonical definitions from `omnibci.sdk`:
 
 ```python
-from omnibci.sdk import Decoder, SignalInfo, Prediction
+from omnibci.sdk import (
+    Abstention,
+    Decoder,
+    Prediction,
+    SignalInfo,
+)
 ```
 
 | Method | Required behavior |
 | --- | --- |
-| `__init__(self, *, parameters, resource_root, input_signal)` | Initialize local state and check mapped input assumptions. |
-| `setup(self)` | Load reusable model resources once per binding. |
-| `begin_epoch(self)` | Reset working state for every epoch, including repeated event IDs. |
-| `should_decode(self, raw_window)` | Return a boolean readiness result on the accumulated window before filters. |
-| `decode(self, window, *, latest_raw_segment)` | Return `Prediction` or `None`; both may update working state. |
-| `teardown(self)` | Release resources, including after partially failed setup. |
+| `__init__(self, *, input_signal: SignalInfo, parameters=..., resource_root=...)` | Initialize local state and check mapped input assumptions. Calling `super().__init__(input_signal=input_signal, parameters=parameters, resource_root=resource_root)` stores `self.input_signal`, `self.parameters`, and `self.resource_root`. Stateless decoders can omit `__init__`. |
+| `setup(self)` | Optional hook (default no-op). Load reusable model resources once per binding. |
+| `begin_epoch(self)` | Optional hook (default no-op). Reset working state for every epoch, including repeated event IDs. |
+| `should_decode(self, raw_window)` | Optional hook (default `True`). Return a boolean readiness result on the accumulated window before filters. |
+| `decode(self, filtered_window, is_final: bool = False) -> Prediction \| Abstention \| None` | Return `Prediction`, `Abstention` or `None`; calling it may update working state. |
+| `teardown(self)` | Optional hook (default no-op). Release resources, including after partially failed setup. |
 
-All methods are serialized by the host. Implement explicit no-ops for lifecycle methods a stateless model does not need. There is no per-epoch cloning hook. Keep reusable model resources through epoch resets and acquire them during setup, not on every decode call.
+All lifecycle and decode methods are serialized by the host and invoked with positional arguments. Stateless models can inherit the default constructor and no-op lifecycle hooks. There is no per-epoch cloning hook. Keep reusable model resources through epoch resets and acquire them during `setup()`, not on every `decode()` call.
 
-`parameters` is an independent schema-validated copy with defaults. `resource_root` identifies the immutable package being executed. `input_signal` is the prepared mapped `SignalInfo`; use its ordered channels to locate matrix rows. The constructor receives no generic context, original Acquisition descriptor, revisions or server services.
+`self.parameters` is an independent schema-validated `dict` copy with defaults (with any `"format": "path"` strings resolved on the executing node). `self.resource_root` identifies the immutable package directory being executed. `self.input_signal` is the prepared mapped `SignalInfo`; use its ordered `channels` to locate matrix rows and `sample_rate` (positive `float`). The constructor receives no original Acquisition descriptor, revisions or server services.
 
-Both arrays have shape **signal channels × samples**, without pre-trigger samples or an event row. `window` is post-trigger data accumulated so far after the optional ordered Filter chain; it can end before a closing marker. The readiness check sees the raw accumulated window before those filters.
+`raw_window` and `filtered_window` are borrowed read-only NumPy arrays with shape **signal channels × samples**, without pre-trigger samples or an event row. `filtered_window` is post-trigger data accumulated so far after the optional ordered Filter chain; it can end before a closing marker. `should_decode()` sees the raw accumulated window before those filters. `is_final` is `True` when a closing boundary forced the decode call.
 
-`latest_raw_segment` is a required keyword containing only the most recently appended mapped epoch fragment, without epoch filters. It is not all data since the previous decode and does not promise complete incremental delivery. When no new fragment exists, the host supplies shape `(signal_channels, 0)`. `None` and an omitted argument are invalid. Whole-window decoders can ignore this separate fragment.
+Do not modify borrowed arrays in place. `Prediction` ends collection of the current epoch and publishes a decoded trial. `Abstention(detail=...)` ends either an ordinary or a final call immediately as `no_result` (`reason = "decoder_abstained"`, carrying `detail` up to 256 characters) without emitting feedback or actuation. Returning `None` keeps collection open during an ordinary call (`is_final=False`), whereas returning `None` on a closing-boundary final call (`is_final=True`) closes the epoch once as `no_result` with the boundary cause (`end_marker` or `next_start`) and no further decode call arrives for that epoch. Targets are safe integers in `0 .. 2**53 - 1`, not booleans or fractional values. Confidence is `None` or finite in `[0, 1]`. The host retains event labels, forced status and trial/configuration identity; the decoder never receives a ground-truth event label.
 
-Do not modify borrowed arrays in place. `Prediction` ends collection of the current epoch; returning `None` continues collection. Targets are nonnegative integer values (including zero), not booleans or fractional values. Confidence is absent or finite in `[0, 1]`. The host retains event labels, forced status and trial/configuration identity; the decoder never receives a ground-truth event label.
+A closing boundary sets `is_final=True` and bypasses readiness. Handle short and non-finite windows explicitly. Stream drain keeps the readiness gate and checks for pending data to avoid repeating a decode without new samples. The starter returns `None` for short or non-finite windows, otherwise target 1 or 2 from the sign of the mapped Oz mean.
 
-A closing boundary can bypass readiness. Handle short and non-finite windows explicitly. Stream drain keeps the readiness gate and checks for pending data to avoid repeating a decode without new samples. The starter returns `None` for short or non-finite windows, otherwise target 1 or 2 from the sign of the mapped Oz mean.
-
-Pre-trigger buffering is independent of baseline correction. A Filter receives the original reference explicitly as `pre_trigger_data`; Decoder input excludes it. Ordered Filters preserve shape, channel order, sample rate and units.
+Pre-trigger buffering is independent of baseline correction. A Filter receives the original reference via `Filter.apply(data, pre_trigger_data)`; Decoder input excludes it. Ordered Filters preserve shape, channel order, sample rate and units.
 
 ## Parameter schema and dependencies
 
-Use the supported closed JSON Schema subset: object root, `additionalProperties: false`, declared fields and valid defaults. JSON descriptions belong in `description` fields. External references and unsupported keywords fail static validation. `x-scope` describes portability; `x-apply` suggests a boundary while the host decides when changes can apply.
+Use the supported closed JSON Schema subset: object root, `additionalProperties: false`, declared fields and valid defaults. JSON descriptions belong in `description` fields; string fields representing filesystem paths use `"format": "path"`. External references and unsupported keywords fail static validation. `x-scope` describes portability; `x-apply` suggests a boundary while the host decides when changes can apply.
 
-Optional package/contribution `platforms` constrain `darwin`, `linux` and `win32`. `package.engines.omnibci` supports the documented numeric comparison subset, `package.host_version` checks an exact host version, and `[package.requires]` checks exact or numeric-comparison versions of host-exposed scientific/rendering libraries. The host never installs dependencies from the plugin. Do not vendor `omnibci`, ship a virtual environment or expect build hooks to run.
+Optional package/contribution `platforms` constrain `darwin`, `linux` and `win32`. `package.engines.omnibci` and `[package.requires]` require explicit comma-separated numeric comparison operators (`>=`, `>`, `<=`, `<`, `==`, such as `==1.0.0`; bare unprefixed versions are rejected) checked against installed distributions on the executing node before import. The host never installs dependencies from the plugin. Do not vendor `omnibci`, ship a virtual environment or expect build hooks to run.
 
 ## Validate, develop and install
 

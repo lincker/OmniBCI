@@ -19,7 +19,7 @@ from enum import IntEnum
 
 import numpy as np
 
-from omnibci.sdk import ChannelDescriptor, SignalInfo, SignalSource, SourceObservation
+from omnibci.sdk import ChannelDescriptor, SignalInfo, SignalSource, SourceChunk
 
 logger = logging.getLogger(__name__)
 
@@ -163,6 +163,7 @@ class Curry8DataReader(SignalSource):
 
     trigger_mode = "level"
     resume_mode = "live-current"
+    provenance = "device-reported"
 
     DEFAULT_PORT = 4455
     CLOSE_TIMEOUT = 1.0
@@ -171,9 +172,12 @@ class Curry8DataReader(SignalSource):
     SUPPORTED_PROTOCOL_VERSIONS = frozenset((802, 803))
 
     def __init__(
-        self, *, parameters: Mapping[str, object], resource_root: Path,
+        self,
+        *,
+        parameters: Mapping[str, object] = {},
+        resource_root: Path = Path("."),
     ) -> None:
-        super().__init__()
+        super().__init__(parameters=parameters, resource_root=resource_root)
         self._is_connected = False
         self._is_streaming = False
         self.data_provider_ip = parameters.get("DATA_PROVIDER_IP", "127.0.0.1")
@@ -230,7 +234,12 @@ class Curry8DataReader(SignalSource):
         finally:
             await self._close_writer()
 
-    async def observe(self) -> SourceObservation:
+    def native_metadata(self) -> str:
+        if self._metadata is None:
+            return ""
+        return json.dumps(asdict(self._metadata), ensure_ascii=False, indent=2)
+
+    async def observe(self) -> SignalInfo:
         if not self._is_connected:
             raise RuntimeError("Connect to CURRY before requesting metadata")
         if self._is_streaming:
@@ -238,46 +247,39 @@ class Curry8DataReader(SignalSource):
         self._metadata = None
         await self._load_metadata()
         metadata = self._metadata
-        text = json.dumps(asdict(metadata), ensure_ascii=False, indent=2)
-        try:
-            signal_count = metadata.channel_count - 1
-            if type(signal_count) is not int or signal_count < 1:
-                raise ValueError("Source metadata requires a positive integer signal channel count")
-            sample_rate = metadata.sample_rate
-            if (
-                isinstance(sample_rate, bool)
-                or not isinstance(sample_rate, (int, float))
-                or not math.isfinite(sample_rate)
-                or sample_rate <= 0
-                or int(sample_rate) != sample_rate
-            ):
-                raise ValueError("Source metadata requires a positive integer sample rate")
-            labels = metadata.channel_labels[:-1]
-            if labels and len(labels) != signal_count:
-                raise ValueError(f"Source channel labels must describe exactly {signal_count} signal rows")
-            channels = tuple(
-                ChannelDescriptor(
-                    index=idx,
-                    name=(
-                        f"CH{idx + 1}"
-                        if not labels or not isinstance(labels[idx], str) or not labels[idx].strip()
-                        else labels[idx]
-                    ),
-                    channel_id=f"channel-{idx}",
-                    name_provenance=(
-                        "generated"
-                        if not labels or not isinstance(labels[idx], str) or not labels[idx].strip()
-                        else None
-                    ),
-                )
-                for idx in range(signal_count)
+        signal_count = metadata.channel_count - 1
+        if type(signal_count) is not int or signal_count < 1:
+            raise ValueError("Source metadata requires a positive integer signal channel count")
+        sample_rate = metadata.sample_rate
+        if (
+            isinstance(sample_rate, bool)
+            or not isinstance(sample_rate, (int, float))
+            or not math.isfinite(sample_rate)
+            or sample_rate <= 0
+            or int(sample_rate) != sample_rate
+        ):
+            raise ValueError("Source metadata requires a positive integer sample rate")
+        labels = metadata.channel_labels[:-1]
+        if labels and len(labels) != signal_count:
+            raise ValueError(f"Source channel labels must describe exactly {signal_count} signal rows")
+        channels = tuple(
+            ChannelDescriptor(
+                name=(
+                    f"CH{idx + 1}"
+                    if not labels or not isinstance(labels[idx], str) or not labels[idx].strip()
+                    else labels[idx]
+                ),
+                signal_type="unknown",
+                unit=None,
+                name_provenance=(
+                    "generated"
+                    if not labels or not isinstance(labels[idx], str) or not labels[idx].strip()
+                    else None
+                ),
             )
-            info = SignalInfo(sample_rate=int(sample_rate), channels=channels)
-        except ValueError as exc:
-            return SourceObservation(native_text=text, signal_info=None, native_event="final-row",
-                                     provenance="device-reported", layout_error=str(exc)[:4096])
-        return SourceObservation(native_text=text, signal_info=info,
-                                 native_event="final-row", provenance="device-reported")
+            for idx in range(signal_count)
+        )
+        return SignalInfo(sample_rate=int(sample_rate), channels=channels)
 
     async def start_stream(self) -> None:
         if not self._is_connected:
@@ -298,7 +300,7 @@ class Curry8DataReader(SignalSource):
         finally:
             self._is_streaming = False
 
-    async def read_chunk(self) -> np.ndarray:
+    async def read_chunk(self) -> SourceChunk:
         if not self._is_streaming:
             raise RuntimeError("Start the CURRY stream before reading data")
 
@@ -457,7 +459,7 @@ class Curry8DataReader(SignalSource):
             )
         return tuple(labels)
 
-    def _parse_eeg(self, body: bytes) -> np.ndarray:
+    def _parse_eeg(self, body: bytes) -> SourceChunk:
         metadata = self._metadata
         if metadata is None:
             raise Curry8ProtocolError("Received CURRY EEG data before metadata")
@@ -473,11 +475,11 @@ class Curry8DataReader(SignalSource):
                 f"Invalid CURRY EEG body size {len(body)} for "
                 f"{metadata.channel_count} channels"
             )
-        samples = np.frombuffer(body, dtype=dtype)
-        packet = samples.reshape(-1, metadata.channel_count).T.copy()
-        # Select the stimulus byte from decoded values, including float32 triggers.
-        packet[-1] = packet[-1].astype(np.int64) & 0xFF
-        return packet
+        raw = np.frombuffer(body, dtype=dtype).reshape(-1, metadata.channel_count).T
+        eeg = raw[:-1, :].copy()
+        # Select the low stimulus byte from decoded values, including float32 triggers.
+        events = raw[-1, :].astype(np.int64) & 0xFF
+        return SourceChunk(samples=eeg, events=events)
 
     def _detach_transport(
         self,

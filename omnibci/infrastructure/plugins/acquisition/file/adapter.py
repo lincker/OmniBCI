@@ -8,7 +8,7 @@ from math import isfinite
 import mne
 import numpy as np
 
-from omnibci.sdk import ChannelDescriptor, SignalInfo
+from omnibci.sdk import ChannelDescriptor, SignalInfo, SourceChunk
 
 logger = logging.getLogger(__name__)
 
@@ -26,14 +26,13 @@ class CNTReaderAdapter:
         self._set_event()
 
     def _set_event(self):
-        self.data = self.file['data'][0]
+        self.samples = self.file['data'][0]
         events, _ = mne.events_from_annotations(self.file)
-        event_channel_length = self.data.shape[1]
-        event_channel = np.zeros(event_channel_length)
+        event_channel = np.zeros(self.samples.shape[1], dtype=np.int64)
         for position, _, value in events:
-            event_channel[position] = value
+            event_channel[position] = int(value)
             logger.debug("CNTReaderAdapter: set event position=%s value=%s", position, value)
-        self.data = np.vstack((self.data, event_channel))
+        self.events = event_channel
 
     def get_metadata(self) -> str:
         """Return file information captured before selecting output channels."""
@@ -46,9 +45,8 @@ class CNTReaderAdapter:
             or not isinstance(sample_rate, (int, float))
             or not isfinite(sample_rate)
             or sample_rate <= 0
-            or int(sample_rate) != sample_rate
         ):
-            raise ValueError("Source metadata requires a positive integer sample rate")
+            raise ValueError("Source metadata requires a positive finite sample rate")
         labels = self.file.ch_names
         types = self.file.get_channel_types()
         chs = self.file.info["chs"]
@@ -56,25 +54,23 @@ class CNTReaderAdapter:
             raise ValueError("Source metadata requires a positive integer signal channel count")
         channels = tuple(
             ChannelDescriptor(
-                index=idx,
                 name=f"CH{idx + 1}" if not isinstance(label, str) or not label.strip() else label,
-                channel_id=f"channel-{idx}",
-                name_provenance="generated" if not isinstance(label, str) or not label.strip() else None,
                 signal_type=ch_type,
                 unit="V" if ch_info["unit"] == 107 else None,
+                name_provenance="generated" if not isinstance(label, str) or not label.strip() else None,
             )
             for idx, (label, ch_type, ch_info) in enumerate(zip(labels, types, chs, strict=True))
         )
-        return SignalInfo(sample_rate=int(sample_rate), channels=channels)
+        return SignalInfo(sample_rate=float(sample_rate), channels=channels)
 
-    async def read_chunk(self, start: int, end: int):
+    async def read_chunk(self, start: int, end: int) -> SourceChunk | None:
         # FileReader recognizes None as EOF; NumPy would return an empty slice.
-        if start >= self.data.shape[1]:
+        if start >= self.samples.shape[1]:
             return None
-        chunk = self.data[:, start:end]
-        if chunk.shape[1] == 0:
+        samples = self.samples[:, start:end]
+        if samples.shape[1] == 0:
             return None
-        return chunk
+        return SourceChunk(samples.copy(), self.events[start:end].copy())
 
     async def close(self):
         self.file.close()

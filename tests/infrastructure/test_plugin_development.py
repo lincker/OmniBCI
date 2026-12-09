@@ -88,14 +88,14 @@ def test_each_kind_uses_installed_development_artifact_and_canonical_loader(deve
     store = ManagedPluginPackageStore(run / "plugins")
     selection = PluginSelection("test.device", kind, "1.0.0")
     descriptor = store.catalog.resolve_selection(kind, selection)
-    assert descriptor.package.domain == "acquisition"
+    assert not hasattr(descriptor.package, "domain")
     assert store.get_package(selection.package_id, selection.version).origin == "development"
     binding = ProfileBinding(SLOTS[kind], kind, None, selection, {}, 1)
     snapshot = PluginArtifactPreparer(store).prepare_snapshot({"PLUGINS.bindings": [binding.to_dict()]}, [record["module"]])
     assert snapshot["PLUGINS.artifacts"][SLOTS[kind]]["origin"] == "development"
     kwargs = {"parameters": {}}
     if kind in {"filter", "decoder", "epoch_detector"}:
-        kwargs["input_signal"] = sdk.SignalInfo(sample_rate=250, channels=(sdk.ChannelDescriptor(0, "Oz", channel_id="oz"),))
+        kwargs["input_signal"] = sdk.SignalInfo(sample_rate=250, channels=(sdk.ChannelDescriptor("Oz", channel_id="oz"),))
     instance = PluginLoader.instantiate(descriptor, port, **kwargs)
     assert instance.value == "first"
     assert instance.resource_root.is_relative_to(run)
@@ -259,7 +259,9 @@ def test_development_workspace_cannot_redirect_to_another_store(tmp_path, monkey
 
 
 def test_development_resolves_relative_file_paths_against_configuration_file_dir(development, tmp_path, monkeypatch):
-    from omnibci.infrastructure.plugins.acquisition.file.reader import FileReader
+    from omnibci.domain.ports.acquisition import SignalSource
+    from omnibci.infrastructure.plugin_management.catalog import PluginCatalog
+    from omnibci.infrastructure.plugin_management.loader import PluginLoader
     from tests.plugin_configuration_helpers import builtin_selection
 
     project = source_project(tmp_path / "plugin-src")
@@ -289,14 +291,46 @@ def test_development_resolves_relative_file_paths_against_configuration_file_dir
     monkeypatch.chdir(decoy_cwd)
     run = development._prepare_run(project, configuration, "decoder", (), project / ".omnibci-dev")
     saved = json.loads((run / "run.json").read_text(encoding="utf-8"))
-    resolved_param = saved["modules"]["acquisition"]["bindings"][0]["parameters"]["data_file_path"]
-    assert Path(resolved_param) == expected_cnt.resolve()
+    saved_params = saved["modules"]["acquisition"]["bindings"][0]["parameters"]
+    # Saved configuration keeps the portable relative value; the child resolves it against DEV.json's dir.
+    assert saved_params["data_file_path"] == "recordings/subject.cnt"
+    assert Path(saved["path_base_dir"]) == config_dir.resolve()
+    child_env = development._child_environment(run)
+    assert Path(child_env["OMNIBCI_PATH_BASE_DIR"]) == config_dir.resolve()
 
-    # Running FileReader from another working directory opens the exact same recording.
-    monkeypatch.setenv("OMNIBCI_CONFIG_DIR", str(run / "configuration"))
-    reader = FileReader(
-        parameters={"data_file_path": resolved_param, "file_reader_chunk_size": 100},
-        resource_root=project,
-    )
+    monkeypatch.setenv("OMNIBCI_CONFIG_DIR", child_env["OMNIBCI_CONFIG_DIR"])
+    monkeypatch.setenv("OMNIBCI_PATH_BASE_DIR", child_env["OMNIBCI_PATH_BASE_DIR"])
+    descriptor = PluginCatalog().resolve_selection("acquisition", builtin_selection("acquisition", "file_reader"))
+    reader = PluginLoader.instantiate(descriptor, SignalSource, parameters=saved_params)
     assert Path(reader.file_path) == expected_cnt.resolve()
     assert Path(reader.file_path).read_bytes() == b"develop-expected"
+
+
+@pytest.mark.parametrize("package_patch,match", [
+    ({"platforms": ["win32"]}, r"platform linux.*win32"),
+    ({"engines": {"omnibci": ">=99.0.0"}}, r"engines.*>=99\.0\.0"),
+    ({"requires": {"uninstalled-driver-pkg": ">=1.0"}}, r"uninstalled-driver-pkg.*>=1\.0"),
+])
+def test_development_preflight_rejects_local_incompatibilities_before_import(
+    development, tmp_path, monkeypatch, package_patch, match,
+):
+    import tomlkit
+
+    project = source_project(tmp_path / "plugin-src")
+    sentinel = tmp_path / "imported.flag"
+    (project / "driver.py").write_text(
+        f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('imported')\n"
+        + (project / "driver.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    manifest = tomlkit.loads((project / "manifest.toml").read_text(encoding="utf-8"))
+    for key, value in package_patch.items():
+        manifest["package"][key] = value
+    (project / "manifest.toml").write_text(tomlkit.dumps(manifest), encoding="utf-8")
+
+    configuration = configuration_file(tmp_path, ["effector"])
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("omnibci.plugin_development.subprocess.Popen", lambda *a, **k: pytest.fail("Must fail preflight"))
+    with pytest.raises((ValueError, Exception), match=match):
+        development._prepare_run(project, configuration, "effector", (), project / ".omnibci-dev")
+    assert not sentinel.exists()

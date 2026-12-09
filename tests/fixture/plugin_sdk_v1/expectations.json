@@ -1,0 +1,103 @@
+{
+  "fixture_version": "1.0",
+  "archive": "compat-kit-1.0.0.zip",
+  "sha256": "60cfe4968245fb130804c797ca55271712f12ab27872183c76c8c761e670b2cb",
+  "package_id": "example.compat_kit",
+  "version": "1.0.0",
+  "api_version": "1",
+  "contributions": {
+    "source": "acquisition",
+    "detector": "epoch_detector",
+    "baseline": "filter",
+    "model": "decoder",
+    "stimulus": "paradigm",
+    "marker": "trigger",
+    "output": "effector"
+  },
+  "expected": {
+    "source_unit_normalized": "uV",
+    "asset_text": "compat-1.0",
+    "decoder_calls": [
+      [
+        2,
+        false
+      ],
+      [
+        4,
+        false
+      ],
+      [
+        4,
+        false
+      ]
+    ],
+    "trials": [
+      {
+        "target_id": 2,
+        "event_id": 1,
+        "confidence": 0.85,
+        "forced": false
+      }
+    ],
+    "epochs": [
+      {
+        "epoch_number": 1,
+        "status": "decoded",
+        "reason": "prediction",
+        "sample_count": 4,
+        "detail": null
+      },
+      {
+        "epoch_number": 2,
+        "status": "no_result",
+        "reason": "decoder_abstained",
+        "sample_count": 4,
+        "detail": "low snr"
+      }
+    ],
+    "paradigm_trials": [
+      {
+        "cue": 1
+      }
+    ],
+    "paradigm_results": [
+      [
+        2,
+        0.85
+      ]
+    ],
+    "effector_commands": [
+      [
+        "confirm",
+        0.85
+      ]
+    ],
+    "trigger_events": [
+      [
+        "setup"
+      ],
+      [
+        "clear"
+      ],
+      [
+        "send",
+        1
+      ],
+      [
+        "clear"
+      ],
+      [
+        "teardown"
+      ]
+    ]
+  },
+  "profile_ids": [
+    "00000000-0000-4000-8000-000000000001",
+    "00000000-0000-4000-8000-000000000002",
+    "00000000-0000-4000-8000-000000000003",
+    "00000000-0000-4000-8000-000000000004",
+    "00000000-0000-4000-8000-000000000005",
+    "00000000-0000-4000-8000-000000000006",
+    "00000000-0000-4000-8000-000000000007"
+  ]
+}

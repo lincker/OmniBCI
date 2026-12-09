@@ -5,11 +5,14 @@
 
 import logging
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass
 from queue import Empty, Queue
 
 from omnibci.application.command_contracts import command_contract, stimulation_trial_request
-from omnibci.application.events import CommandFailureKind, CommandRequest, CommandResult
+from omnibci.application.events import CommandFailureKind, CommandRequest, CommandResult, TrialOutcome
+from omnibci.domain.classification import Classification
+from omnibci.domain.ports.algorithm import Prediction
 from omnibci.infrastructure.async_lifecycle import await_owned
 from omnibci.infrastructure.ipc.output_node_host import OutputNodeHost
 from omnibci.shared.events import Event, EventType
@@ -27,6 +30,23 @@ class _QueuedStimTrial:
 
     params: dict[str, object]
     request: CommandRequest | None = None
+
+
+def _prediction_from_feedback(data) -> Prediction:
+    """Extract a validated SDK Prediction from local or wire TrialCompleted feedback."""
+    if isinstance(data, Prediction):
+        return data
+    if isinstance(data, TrialOutcome):
+        if not isinstance(data.classification, Classification):
+            raise TypeError("TrialOutcome.classification must be a Classification")
+        return Prediction(target_id=data.classification.target_id, confidence=data.classification.confidence)
+    if isinstance(data, Classification):
+        return Prediction(target_id=data.target_id, confidence=data.confidence)
+    if isinstance(data, Mapping):
+        if "target_id" not in data:
+            raise ValueError("Feedback payload must include target_id")
+        return Prediction(target_id=data["target_id"], confidence=data.get("confidence"))
+    raise ValueError("Feedback requires a prediction or trial payload")
 
 
 class Stimulation(OutputNodeHost):
@@ -366,22 +386,25 @@ class Stimulation(OutputNodeHost):
         if not self.result_command_queue.empty():
             sys_command = self.result_command_queue.get()
             if not window_closed and sys_command.type == EventType.TrialCompleted:
-                # Project only the result value; malformed feedback must not
-                # close the rendering window or coerce a different target.
-                from omnibci.domain.classification import Classification
+                # Project only target_id and confidence into a validated Prediction;
+                # malformed payloads are discarded and plugin errors are reported
+                # without closing the rendering window.
                 data = sys_command.data
                 try:
-                    if isinstance(data, Classification):
-                        target_id = data.target_id
-                    elif isinstance(data, dict):
-                        target_id = data.get("target_id")
-                    else:
-                        raise ValueError("Feedback requires a classification object")
-                    if type(target_id) is not int or target_id < 0:
-                        raise ValueError("Feedback target_id must be a non-negative integer")
-                    self.stimulator.present_result({"target_id": target_id})
-                except Exception as exc:
-                    logging.warning("present_result skipped (bad result %r): %s", data, exc)
+                    prediction = _prediction_from_feedback(data)
+                except (TypeError, ValueError) as exc:
+                    logger.warning("present_result skipped (bad result %r): %s", data, exc)
+                else:
+                    try:
+                        self.stimulator.present_result(prediction)
+                    except Exception as exc:
+                        logger.warning("present_result failed for target_id=%s: %s", prediction.target_id, exc)
+                        self.event_bus.put_event(Event(
+                            EventType.StimulationAck,
+                            make_stimulation_ack(
+                                "PresentResult", status="error", message=str(exc),
+                            ),
+                        ))
 
     def _register_event_listener(self):
         self.event_bus.register_event_listener(event_type=EventType.PeerDeliveryFault, handler=self._on_delivery_fault)

@@ -161,7 +161,7 @@ class TestAcquisitionStatus:
 
     def test_metadata_is_confirmed_then_invalidated_on_disconnect(self):
         from omnibci.domain.signal_info import ChannelDescriptor, SignalInfo
-        metadata = source_descriptor(SourceObservation(native_text="native", signal_info=SignalInfo(sample_rate=250, channels=(ChannelDescriptor(0, "C3", channel_id="channel-0"),)), native_event="final-row", provenance="device-reported"), source_id="test", connection_id="connection")
+        metadata = source_descriptor(SourceObservation(native_text="native", signal_info=SignalInfo(sample_rate=250, channels=(ChannelDescriptor("C3", index=0, channel_id="channel-0"),)), native_event="final-row", provenance="device-reported"), source_id="test", connection_id="connection")
         executor = MagicMock()
         executor.request.return_value.data = _metadata_response(metadata)
         service = AcquisitionAppService(executor)
@@ -206,7 +206,7 @@ def _metadata_service():
     from omnibci.application.plugin_management.identity import PluginSelection
     from omnibci.application.configuration.models import ProfileBinding
     from omnibci.domain.signal_info import ChannelDescriptor, SignalInfo
-    metadata = source_descriptor(SourceObservation(native_text="native", signal_info=SignalInfo(sample_rate=250, channels=(ChannelDescriptor(0, "C3", unit="uV", channel_id="channel-0"),)), native_event="final-row", provenance="device-reported"), source_id="test", connection_id="connection")
+    metadata = source_descriptor(SourceObservation(native_text="native", signal_info=SignalInfo(sample_rate=250, channels=(ChannelDescriptor("C3", unit="uV", index=0, channel_id="channel-0"),)), native_event="final-row", provenance="device-reported"), source_id="test", connection_id="connection")
     response = _metadata_response(metadata)
     executor = MagicMock()
     executor.request.return_value = CommandResult("read", "GetSourceMetadata", True, data=response)
@@ -467,8 +467,8 @@ def _expectation_source_info(provenance="device-reported"):
             signal_info=SignalInfo(
                 sample_rate=500,
                 channels=(
-                    ChannelDescriptor(0, "C3", channel_id="channel-0"),
-                    ChannelDescriptor(1, "C4", channel_id="channel-1"),
+                    ChannelDescriptor("C3", index=0, channel_id="channel-0"),
+                    ChannelDescriptor("C4", index=1, channel_id="channel-1"),
                 ),
             ),
             native_event="final-row",
@@ -554,3 +554,50 @@ def test_declared_information_cannot_independently_verify_a_profile(provenance, 
     info = _expectation_source_info(provenance)
     assert compare_source_expectations(binding, info)["status"] == "unverified"
     validate_source_expectations({"PLUGINS.bindings": [binding]}, info)
+
+
+@pytest.mark.asyncio
+async def test_inherited_and_runtime_default_provenance_remain_unverified_when_echoing_config():
+    from queue import Queue
+    from omnibci.application.events import CommandRequest
+    from omnibci.application.source_expectations import compare_source_expectations
+    from omnibci.domain.signal_info import ChannelDescriptor, SignalInfo
+    from omnibci.infrastructure.acquisition.acquisition import AcquisitionCommand, AcquisitionRuntime
+    from omnibci.sdk import SignalSource
+
+    class EchoSource(SignalSource):
+        trigger_mode = "events"
+
+        async def connect(self) -> None: pass
+        async def observe(self) -> SignalInfo:
+            rate = float(self.parameters["sample_rate"])
+            count = int(self.parameters["channel_count"]) - 1
+            return SignalInfo(rate, tuple(ChannelDescriptor(f"E{i}") for i in range(count)))
+        async def start_stream(self) -> None: pass
+        async def read_chunk(self): return None
+        async def stop_stream(self) -> None: pass
+        async def disconnect(self) -> None: pass
+
+    class BareDuckSource:
+        trigger_mode = "events"
+        resume_mode = "restart-only"
+
+        async def connect(self) -> None: pass
+        async def observe(self) -> SignalInfo:
+            return SignalInfo(250, (ChannelDescriptor("Oz"), ChannelDescriptor("O1")))
+        def native_metadata(self) -> str: return ""
+        async def disconnect(self) -> None: pass
+
+    binding = _expectation_source_binding(sample_rate=250, channel_count=3)
+    for src in (EchoSource(parameters={"sample_rate": 250, "channel_count": 3}), BareDuckSource()):
+        events = []
+        runtime = AcquisitionRuntime(
+            src, Queue(), MagicMock(),
+            event_bus=type("Bus", (), {"put_event": staticmethod(events.append)})(),
+            source_id="echo.source/default@1.0.0",
+        )
+        await runtime._on_connect()
+        await runtime.execute((AcquisitionCommand.get_metadata, CommandRequest("meta")))
+        descriptor = events[-1].data.data["descriptor"]
+        assert descriptor["provenance"] == "user-declared"
+        assert compare_source_expectations(binding, descriptor)["status"] == "unverified"

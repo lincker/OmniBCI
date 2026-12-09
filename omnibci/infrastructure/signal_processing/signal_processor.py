@@ -13,7 +13,7 @@ from uuid import uuid4
 from omnibci.domain.signal import SignalChunk
 
 from omnibci.domain.classification import Classification
-from omnibci.domain.ports.algorithm import Decoder, EpochDetector
+from omnibci.domain.ports.algorithm import Abstention, Decoder, EpochDetector
 from omnibci.application.command_contracts import prepare_signal_request, reset_input_request
 from omnibci.application.events import (
     CommandFailureKind, CommandRequest, CommandResult, EpochProcessed,
@@ -60,7 +60,7 @@ class SignalProcessor:
         command_queue,
         data_manager,
         event_bus,
-        sample_rate: int | None = None,
+        sample_rate: float | None = None,
         baseline_duration: float = 0.0,
         filters=None,
         generation: str | None = None,
@@ -94,9 +94,9 @@ class SignalProcessor:
         self._signal_plan = None
         self._signal_receipt = None
         self._input_attached = False
-        self._owned_decoders = {}
+        self._owned_instances = {}
         self._cleanup_failure = None
-        self._configuration_transactions = ConfigurationTransactions(self._release_decoder)
+        self._configuration_transactions = ConfigurationTransactions(self._release_pipeline)
         # Processing baseline_duration controls pre-trigger capture,
         # independently of whether a baseline-correction filter is configured.
         # Signal preparation supplies the observed sample rate.
@@ -126,56 +126,86 @@ class SignalProcessor:
         self.engine_revision = engine_revision if engine_revision is not None else (settings_snapshot or {}).get("CONFIG.engine_revision")
         self._last_sequence = runtime_counters[2] if runtime_counters is not None else -1
         self._drain_failure: str | None = None
-        if decoder is not None:
+        if decoder is not None or self._filters:
             try:
-                self._setup_decoder(decoder)
+                self._setup_pipeline(self._filters, decoder)
             except BaseException as exc:
                 try:
-                    self._release_decoder(decoder)
+                    self._release_pipeline(self._filters, decoder)
                 except Exception as cleanup:
-                    exc.add_note(f"Decoder setup cleanup failed: {cleanup}")
+                    exc.add_note(f"Pipeline setup cleanup failed: {cleanup}")
                 raise
 
     def _require_healthy_binding(self):
         if self._cleanup_failure is not None:
             raise RuntimeError(f"Processing cleanup failed; restart the processing module: {self._cleanup_failure}")
 
-    def _setup_decoder(self, decoder):
-        self._require_healthy_binding()
+    @staticmethod
+    def _pipeline_stages(filters, decoder) -> tuple[tuple[str, object], ...]:
+        stages = [(f"filter[{index}]", flt) for index, flt in enumerate(filters)]
         if decoder is not None:
-            self._owned_decoders[id(decoder)] = decoder
-            decoder.setup()
+            stages.append(("decoder", decoder))
+        return tuple(stages)
 
-    def _release_decoder(self, decoder):
-        if decoder is None or id(decoder) not in self._owned_decoders:
-            return
-        # A failed teardown may already have released some resources. Do not
-        # implicitly retry it during stop/finally; fail the processing owner.
-        del self._owned_decoders[id(decoder)]
-        try:
-            decoder.teardown()
-        except BaseException as exc:
-            self._cleanup_failure = self._drain_failure = str(exc)
-            self._should_stop = True
-            self._input_attached = False
-            gate = getattr(self.data_manager, "processing_active", None)
-            if gate is not None:
-                gate.clear()
-            raise
+    def _setup_pipeline(self, filters, decoder):
+        """Prepare ordered filters then decoder once per binding."""
+        self._require_healthy_binding()
+        for label, stage in self._pipeline_stages(filters, decoder):
+            self._owned_instances[id(stage)] = (label, stage)
+            stage.setup()
 
-    def _close_decoders(self):
+    def _release_instances(self, instances):
+        errors = []
+        messages = []
+        for stage in tuple(instances):
+            if stage is None or id(stage) not in self._owned_instances:
+                continue
+            # A failed teardown may already have released some resources. Do not
+            # implicitly retry it during stop/finally; fail the processing owner.
+            label, _ = self._owned_instances.pop(id(stage))
+            try:
+                stage.teardown()
+            except BaseException as exc:
+                self._should_stop = True
+                self._input_attached = False
+                gate = getattr(self.data_manager, "processing_active", None)
+                if gate is not None:
+                    gate.clear()
+                detail = f"{label}: {exc}"
+                if not isinstance(exc, Exception):
+                    self._cleanup_failure = self._drain_failure = detail
+                    raise
+                messages.append(detail)
+                errors.append(exc)
+        if messages:
+            combined = "; ".join(messages)
+            self._cleanup_failure = (
+                combined if self._cleanup_failure is None
+                else f"{self._cleanup_failure}; {combined}"
+            )
+            self._drain_failure = self._cleanup_failure
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup("; ".join(messages), errors)
+
+    def _release_pipeline(self, filters, decoder):
+        self._release_instances(stage for _, stage in reversed(self._pipeline_stages(filters, decoder)))
+
+    def _close_pipelines(self):
         errors = []
         try:
             self._cancel_pending_configuration("Signal Processing stopped before the trial boundary")
         except Exception as exc:
             errors.append(exc)
-        for decoder in tuple(self._owned_decoders.values()):
-            try:
-                self._release_decoder(decoder)
-            except Exception as exc:
-                errors.append(exc)
+        try:
+            self._release_instances(reversed(tuple(stage for _, stage in self._owned_instances.values())))
+        except Exception as exc:
+            errors.append(exc)
+        if len(errors) == 1:
+            raise errors[0]
         if errors:
-            raise ExceptionGroup("Processing decoder cleanup failed", errors)
+            raise ExceptionGroup(self._cleanup_failure or "Processing cleanup failed", errors)
         self._require_healthy_binding()
 
     def new_epoch_processor(self) -> EpochProcessor:
@@ -223,7 +253,8 @@ class SignalProcessor:
     def record_epoch_processed(self, status: str, reason: str, *,
                                classification: Classification | None = None,
                                trial_number: int | None = None,
-                               error: str | None = None) -> None:
+                               error: str | None = None,
+                               detail: str | None = None) -> None:
         """Publish terminal metadata without copying signals or changing outcomes."""
         metadata = self._epoch_record
         if metadata is None:
@@ -237,6 +268,7 @@ class SignalProcessor:
                 pre_trigger_samples=self.current_epoch.pre_trigger_samples if self.current_epoch is not None else 0,
                 status=status, reason=reason,
                 classification=classification, trial_number=trial_number, error=error,
+                detail=detail,
             )
             self.event_bus.put_event(Event(EventType.EpochProcessed, record))
         except Exception:
@@ -314,12 +346,17 @@ class SignalProcessor:
             reason = "processing_detached" if barrier.command == EventType.DetachProcessingInput.name else "stream_stop"
             interrupted = self.current_epoch is not None
             if self.current_epoch is not None:
-                complete, classification = self.current_epoch.decode_if_ready()
-                if complete and classification is not None:
-                    outcome = self.complete_trial(classification)
+                complete, outcome_value = self.current_epoch.decode_if_ready()
+                if complete and isinstance(outcome_value, Classification):
+                    outcome = self.complete_trial(outcome_value)
                     self.record_epoch_processed(
-                        "decoded", reason, classification=classification,
+                        "decoded", reason, classification=outcome_value,
                         trial_number=outcome.trial_number,
+                    )
+                    interrupted = False
+                elif complete and isinstance(outcome_value, Abstention):
+                    self.record_epoch_processed(
+                        "no_result", "decoder_abstained", detail=outcome_value.detail,
                     )
                     interrupted = False
                 else:
@@ -388,7 +425,7 @@ class SignalProcessor:
             if gate is not None:
                 gate.clear()
             self.record_epoch_processed("interrupted", "processor_stop")
-            self._close_decoders()
+            self._close_pipelines()
 
     def _execute(self, item) -> None:
         """Execute a ``(command, payload)`` pair; process stop uses payload None."""
@@ -418,9 +455,10 @@ class SignalProcessor:
         if command == SignalProcessorCommand.should_stop:
             self._should_stop = True
             try:
-                self._close_decoders()
+                self._close_pipelines()
             except Exception as exc:
-                ok, message, error_code = False, str(exc), "PROCESSING_CLEANUP_FAILED"
+                detail = self._cleanup_failure or (exc.message if isinstance(exc, BaseExceptionGroup) else str(exc))
+                ok, message, error_code = False, detail, "PROCESSING_CLEANUP_FAILED"
         else:
             logger.warning("SignalProcessor: unknown command %r", command)
             ok = False
@@ -440,6 +478,7 @@ class SignalProcessor:
         from omnibci.domain.channel_mapping import ResolvedSignalPlan
         from .signal_configuration import load_signal_pipeline
         decoder = None
+        filters = ()
         try:
             self._require_healthy_binding()
             payload = prepare_signal_request(request.payload)
@@ -479,10 +518,10 @@ class SignalProcessor:
                 if self.current_epoch is not None or self._configuration_transactions.pending is not None:
                     raise ValueError("Drain the stream before preparing a new signal plan")
                 decoder, detector, filters = load_signal_pipeline(snapshot, plan)
-                self._setup_decoder(decoder)
+                self._setup_pipeline(filters, decoder)
                 if self._record_execution is not None:
                     self._record_execution(execution_receipt(snapshot, "processing", receipt.input_id))
-                self._release_decoder(self._decoder)
+                self._release_pipeline(self._filters, self._decoder)
                 self._decoder, self.detector, self._filters = decoder, detector, list(filters)
                 self._sample_rate = plan.source.sample_rate
                 self.pre_trigger_samples = round(self._baseline_duration * self._sample_rate)
@@ -495,11 +534,11 @@ class SignalProcessor:
             result = CommandResult(request.command_id, EventType.PrepareSignalProcessing.name,
                                    ok=True, data=receipt.to_dict())
         except Exception as exc:
-            if decoder is not None and decoder is not self._decoder:
+            if (decoder is not None and decoder is not self._decoder) or (filters and list(filters) != self._filters):
                 try:
-                    self._release_decoder(decoder)
+                    self._release_pipeline(filters, decoder)
                 except Exception as cleanup:
-                    exc.add_note(f"Candidate decoder cleanup failed: {cleanup}")
+                    exc.add_note(f"Candidate pipeline cleanup failed: {cleanup}")
             result = CommandResult(request.command_id, EventType.PrepareSignalProcessing.name,
                                    ok=False, message=str(exc),
                                    error_code="PROCESSING_CLEANUP_FAILED" if self._cleanup_failure else "SIGNAL_PREPARATION_FAILED",
@@ -538,7 +577,7 @@ class SignalProcessor:
                 self._require_healthy_binding()
                 # Reset must cancel a candidate before any natural-boundary installation.
                 self._cancel_pending_configuration("Processing input became unavailable")
-                self._release_decoder(self._decoder)
+                self._release_pipeline(self._filters, self._decoder)
                 self._decoder = self.detector = None
                 self._filters = []
                 self._drain_failure = None
@@ -571,7 +610,7 @@ class SignalProcessor:
         if newly_staged:
             try:
                 candidate = self._configuration_transactions.pending[1]
-                self._setup_decoder(candidate.decoder)
+                self._setup_pipeline(candidate.filters, candidate.decoder)
                 if candidate.decoder is not None and self._record_execution is not None:
                     self._record_execution(execution_receipt(candidate.settings_snapshot, "processing", request.command_id))
             except Exception as exc:
@@ -587,7 +626,7 @@ class SignalProcessor:
 
     def _install_configuration(self, snapshot, pipeline=None):
         if pipeline is not None:
-            self._release_decoder(self._decoder)
+            self._release_pipeline(self._filters, self._decoder)
             self._decoder = pipeline.decoder
             self._filters = list(pipeline.filters)
         self._settings_snapshot = snapshot
@@ -604,8 +643,9 @@ class SignalProcessor:
             self._require_healthy_binding()
             self._install_configuration(candidate.settings_snapshot, pipeline=candidate)
         except Exception as exc:
+            detail = self._cleanup_failure or (exc.message if isinstance(exc, BaseExceptionGroup) else str(exc))
             self._cancel_pending_configuration(
-                str(exc), error_code="PROCESSING_CLEANUP_FAILED" if self._cleanup_failure else "PROCESSING_CONFIGURATION_REJECTED",
+                detail, error_code="PROCESSING_CLEANUP_FAILED" if self._cleanup_failure else "PROCESSING_CONFIGURATION_REJECTED",
             )
             raise
         result = self._configuration_transactions.complete_applied(

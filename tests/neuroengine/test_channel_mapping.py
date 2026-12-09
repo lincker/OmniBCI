@@ -7,7 +7,8 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from tests.processing_helpers import make_processor
+from tests.processing_helpers import make_chunk, make_processor
+from omnibci.domain.ports.acquisition import SourceChunk
 from omnibci.application.events import SignalPreparationReceipt, CommandRequest, ProcessingInputStart, StreamBarrier
 from omnibci.application.configuration.models import ProfileBinding
 from omnibci.domain.channel_mapping import (
@@ -30,7 +31,7 @@ from omnibci.infrastructure.plugin_management.catalog import PluginCatalog
 
 def _plan():
     source = SignalInfo(sample_rate=250, channels=tuple(
-        ChannelDescriptor(i, name, signal_type="eeg", unit="V", channel_id=f"channel-{i}")
+        ChannelDescriptor(name, signal_type="eeg", unit="V", index=i, channel_id=f"channel-{i}")
         for i, name in enumerate(("O1", "O2", "M1"))))
     return compile_processing_plan(source, ProcessingInput(outputs=(
         ChannelBinding("O2", "channel-1"), ChannelBinding("O1", "channel-0"))),
@@ -68,6 +69,9 @@ def _request(plan, receipt=None):
 
 
 class _Decoder(Decoder):
+    def __init__(self):
+        pass
+
     def setup(self):
         pass
 
@@ -80,9 +84,9 @@ class _Decoder(Decoder):
     def should_decode(self, window):
         return True
 
-    def decode(self, window, *, latest_raw_segment):
+    def decode(self, window, is_final=False):
         self.window = window.copy()
-        self.latest_raw_segment = latest_raw_segment.copy()
+        self.is_final = is_final
         return None
 
 
@@ -90,14 +94,17 @@ class _Detector(EpochDetector):
     def __init__(self):
         self.seen = []
 
-    def detect(self, raw_data):
-        self.seen.append(raw_data)
+    def detect(self, chunk):
+        self.seen.append(chunk)
         return tuple(EpochBoundary(offset=int(index), kind="start", event_id=1)
-                     for index in np.flatnonzero(raw_data[-1] == 1))
+                     for index in np.flatnonzero(chunk.events == 1))
 
 
 class _Filter(Filter):
-    def apply(self, data, *, pre_trigger_data):
+    def __init__(self):
+        pass
+
+    def apply(self, data, pre_trigger_data):
         self.baseline = pre_trigger_data.copy()
         return data
 
@@ -220,7 +227,7 @@ def test_new_connection_cannot_replace_an_active_epoch(monkeypatch):
 async def test_data_is_rejected_before_preparation():
     plan = _plan()
     processor = _processor(plan)
-    processor.data_manager.get_data.return_value = SignalChunk(10, 1, np.zeros((4, 2)))
+    processor.data_manager.get_data.return_value = make_chunk(np.zeros((3, 2)), timestamp=10, sequence_id=1)
     with pytest.raises(RuntimeError, match="not been prepared"):
         await processor.next_chunk()
 
@@ -230,8 +237,8 @@ async def test_source_only_standby_drains_raw_data_and_can_prepare_later(monkeyp
     plan = _plan()
     processor = _processor(plan)
     processor._settings_snapshot["PLUGINS.bindings"] = []
-    raw = SignalChunk(10, 3, np.array([[10, 11], [30, 31], [2, 2], [0, 1]]))
-    later = SignalChunk(20, 4, np.array([[12, 13], [32, 33], [2, 2], [0, 0]]))
+    raw = make_chunk([[10, 11], [30, 31], [2, 2]], [0, 1], timestamp=10, sequence_id=3)
+    later = make_chunk([[12, 13], [32, 33], [2, 2]], [0, 0], timestamp=20, sequence_id=4)
     processor.data_manager.get_data.side_effect = [
         raw, StreamBarrier("drain", "generation-one", "revision-one", 3, engine_revision="engine"), later,
     ]
@@ -249,7 +256,7 @@ async def test_source_only_standby_drains_raw_data_and_can_prepare_later(monkeyp
     await processor._current_state.run()
     assert processor._last_sequence == 4
     assert len(detector.seen) == 1
-    np.testing.assert_array_equal(detector.seen[0][:-1], [[32, 33], [12, 13]])
+    np.testing.assert_array_equal(detector.seen[0].samples, [[32, 33], [12, 13]])
 
 
 @pytest.mark.asyncio
@@ -268,16 +275,17 @@ async def test_matching_physical_channels_reuse_chunk_with_effective_input_conte
     plan = compile_processing_plan(source, ProcessingInput(outputs=outputs), "revision-one")
     processor = _processor(plan)
     _prepare(monkeypatch, processor, plan)
-    raw = np.array([[10, 11], [30, 31], [2, 3], [0, 7]], dtype=dtype)
-    chunk = SignalChunk(12345, 42, raw)
+    samples = np.array([[10, 11], [30, 31], [2, 3]], dtype=dtype)
+    events = np.array([0, 7], dtype=np.int64)
+    chunk = SignalChunk(12345, 42, SourceChunk(samples=samples, events=events))
     processor.data_manager.get_data.return_value = chunk
 
     observed = await processor.next_chunk()
 
     assert observed is chunk
-    assert observed.raw_data is raw
-    assert observed.raw_data.dtype == dtype
-    np.testing.assert_array_equal(observed.triggers, [0, 7])
+    assert observed.samples is samples
+    assert observed.samples.dtype == dtype
+    np.testing.assert_array_equal(observed.events, [0, 7])
     assert observed.timestamp == 12345
     assert observed.sequence_id == 42
     assert processor._last_sequence == 42
@@ -307,43 +315,44 @@ async def test_subset_or_reordered_channels_still_copy_selected_rows_and_events(
     plan = compile_processing_plan(source, ProcessingInput(outputs=outputs), "revision-one")
     processor = _processor(plan)
     _prepare(monkeypatch, processor, plan)
-    raw = np.array([[10, 11], [30, 31], [2, 3], [0, 7]], dtype=np.int16)
-    chunk = SignalChunk(12345, 42, raw)
+    samples = np.array([[10, 11], [30, 31], [2, 3]], dtype=np.int16)
+    events = np.array([0, 7], dtype=np.int64)
+    chunk = SignalChunk(12345, 42, SourceChunk(samples=samples, events=events))
     processor.data_manager.get_data.return_value = chunk
 
     observed = await processor.next_chunk()
 
     assert observed is not chunk
-    assert not np.shares_memory(observed.raw_data, raw)
-    np.testing.assert_array_equal(observed.raw_data, raw[[*indices, 3], :])
-    assert observed.raw_data.dtype == raw.dtype
+    assert not np.shares_memory(observed.samples, samples)
+    np.testing.assert_array_equal(observed.samples, samples[list(indices), :])
+    np.testing.assert_array_equal(observed.events, events)
+    assert observed.samples.dtype == samples.dtype
     assert observed.timestamp == chunk.timestamp
     assert observed.sequence_id == chunk.sequence_id
 
 
 @pytest.mark.asyncio
-async def test_channel_mapping_precedes_detector_pretrigger_window_and_latest_raw_segment(monkeypatch):
+async def test_channel_mapping_precedes_detector_pretrigger_and_window(monkeypatch):
     plan = _plan()
     processor = _processor(plan)
     decoder, detector, signal_filter, _ = _prepare(monkeypatch, processor, plan)
     chunks = [
-        SignalChunk(10, 0, np.array([[10, 11], [30, 31], [2, 2], [0, 0]])),
-        SignalChunk(20, 1, np.array([[12, 13], [32, 33], [2, 2], [0, 1]])),
-        SignalChunk(30, 2, np.array([[14, 15], [34, 35], [2, 2], [0, 0]])),
+        make_chunk([[10, 11], [30, 31], [2, 2]], [0, 0], timestamp=10, sequence_id=0),
+        make_chunk([[12, 13], [32, 33], [2, 2]], [0, 1], timestamp=20, sequence_id=1),
+        make_chunk([[14, 15], [34, 35], [2, 2]], [0, 0], timestamp=30, sequence_id=2),
     ]
-    originals = [chunk.raw_data.copy() for chunk in chunks]
+    originals = [chunk.samples.copy() for chunk in chunks]
     processor.data_manager.get_data.side_effect = chunks
     await processor._current_state.run()
     await processor._current_state.run()
     await processor._current_state.run()
     np.testing.assert_array_equal(signal_filter.baseline, [[31, 32], [11, 12]])
     np.testing.assert_array_equal(decoder.window, [[33, 34, 35], [13, 14, 15]])
-    np.testing.assert_array_equal(decoder.latest_raw_segment, [[34, 35], [14, 15]])
     for observed, original in zip(detector.seen, chunks, strict=True):
-        np.testing.assert_array_equal(observed[-1], original.triggers)
-        assert observed[:-1].shape[0] == 2
-    for original, raw in zip(chunks, originals, strict=True):
-        np.testing.assert_array_equal(original.raw_data, raw)
+        np.testing.assert_array_equal(observed.events, original.events)
+        assert observed.samples.shape[0] == 2
+    for original, samples in zip(chunks, originals, strict=True):
+        np.testing.assert_array_equal(original.samples, samples)
 
 
 @pytest.mark.asyncio
@@ -353,22 +362,31 @@ async def test_bound_channels_enter_epoch_before_ordered_filters_and_decoder(mon
     calls = []
 
     class BaselineFilter(Filter):
-        def apply(self, data, *, pre_trigger_data):
+        def __init__(self):
+            pass
+
+        def apply(self, data, pre_trigger_data):
             calls.append("baseline")
             np.testing.assert_array_equal(pre_trigger_data, [[31, 32], [11, 12]])
             np.testing.assert_array_equal(data, [[33, 34, 35], [13, 14, 15]])
             return data - pre_trigger_data.mean(axis=1, keepdims=True)
 
     class ScaleFilter(Filter):
-        def apply(self, data, *, pre_trigger_data):
+        def __init__(self):
+            pass
+
+        def apply(self, data, pre_trigger_data):
             calls.append("scale")
             np.testing.assert_array_equal(data, [[1.5, 2.5, 3.5], [1.5, 2.5, 3.5]])
             return data * 2
 
     class OrderedDecoder(_Decoder):
-        def decode(self, window, *, latest_raw_segment):
+        def should_decode(self, window):
+            return window.shape[1] >= 3
+
+        def decode(self, window, is_final=False):
             calls.append("decoder")
-            return super().decode(window, latest_raw_segment=latest_raw_segment)
+            return super().decode(window, is_final)
 
     decoder, detector = OrderedDecoder(), _Detector()
     monkeypatch.setattr(signal_configuration, "load_signal_pipeline", MagicMock(
@@ -377,9 +395,9 @@ async def test_bound_channels_enter_epoch_before_ordered_filters_and_decoder(mon
     assert processor.event_bus.put_event.call_args.args[0].data.ok
     processor._on_input_start(ProcessingInputStart("attach", SignalPreparationReceipt.from_value(_receipt(plan)), -1))
     chunks = [
-        SignalChunk(10, 0, np.array([[10, 11], [30, 31], [2, 2], [0, 0]])),
-        SignalChunk(20, 1, np.array([[12, 13], [32, 33], [2, 2], [0, 1]])),
-        SignalChunk(30, 2, np.array([[14, 15], [34, 35], [2, 2], [0, 0]])),
+        make_chunk([[10, 11], [30, 31], [2, 2]], [0, 0], timestamp=10, sequence_id=0),
+        make_chunk([[12, 13], [32, 33], [2, 2]], [0, 1], timestamp=20, sequence_id=1),
+        make_chunk([[14, 15], [34, 35], [2, 2]], [0, 0], timestamp=30, sequence_id=2),
     ]
     processor.data_manager.get_data.side_effect = chunks
     for _ in chunks:
@@ -390,12 +408,11 @@ async def test_bound_channels_enter_epoch_before_ordered_filters_and_decoder(mon
     np.testing.assert_array_equal(epoch._pre_trigger_data, [[31, 32], [11, 12]])
     np.testing.assert_array_equal(epoch._epoch_data, [[33, 34, 35], [13, 14, 15]])
     np.testing.assert_array_equal(decoder.window, [[3, 5, 7], [3, 5, 7]])
-    np.testing.assert_array_equal(decoder.latest_raw_segment, [[34, 35], [14, 15]])
     assert epoch._event_id == 1
     assert epoch._epoch_data.shape[0] == 2
     assert epoch.sample_rate == 250
     for observed, source in zip(detector.seen, chunks, strict=True):
-        np.testing.assert_array_equal(observed[-1], source.triggers)
+        np.testing.assert_array_equal(observed.events, source.events)
 
 
 @pytest.mark.asyncio
@@ -416,21 +433,28 @@ async def test_stream_barrier_bypasses_signal_transform(monkeypatch):
 def test_input_context_preserves_live_channels_and_describes_ordered_aliases(duplicate_names):
     plan = _plan()
     source = plan.source
+    right_id, left_id = "channel-1", "channel-0"
     if duplicate_names:
+        right_id, left_id = "port-1", "port-0"
         source = replace(source, channels=tuple(
-            replace(channel, name="O1") if channel.index == 1 else channel
-            for channel in source.channels))
+            replace(
+                channel,
+                name="O1" if channel.index == 1 else channel.name,
+                channel_id=f"port-{channel.index}",
+            )
+            for channel in source.channels
+        ))
     plan = compile_processing_plan(source, ProcessingInput(outputs=(
-        ChannelBinding("posterior-right", "channel-1"), ChannelBinding("posterior-left", "channel-0"))),
+        ChannelBinding("posterior-right", right_id), ChannelBinding("posterior-left", left_id))),
         acquisition_revision=plan.acquisition_revision)
     context = signal_configuration.mapped_input(plan)
     assert tuple(c.name for c in context.channels) == ("posterior-right", "posterior-left")
-    assert tuple(c.channel_id for c in context.channels) == ("channel-1", "channel-0")
+    assert tuple(c.channel_id for c in context.channels) == (right_id, left_id)
     assert tuple(c.index for c in context.channels) == (0, 1)
     assert not hasattr(context, "source_id")
     assert not hasattr(context, "connection_id")
     assert context.signal_channel_count == 2
-    assert context.trigger_row_index == 2
+    assert not hasattr(context, "trigger_row_index")
     assert context.sample_rate == source.sample_rate
 
 

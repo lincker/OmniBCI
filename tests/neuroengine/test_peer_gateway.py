@@ -795,9 +795,13 @@ async def build_graph(monkeypatch):
     engines = []
 
     async def build(**settings):
+        bindings = output_bindings()
         snapshot = {"CONFIG.module_revisions": {role: "a" * 64 for role in (
             "acquisition", "processing", "stimulation", "actuation")},
-            "CONFIG.engine_revision": "c" * 64, "CONFIG.generation": "run-1", "PLUGINS.bindings": output_bindings(), **settings}
+            "CONFIG.engine_revision": "c" * 64, "CONFIG.generation": "run-1",
+            "PLUGINS.bindings": bindings,
+            "PLUGINS.expected_content_sha256": {item["slot"]: "e" * 64 for item in bindings},
+            **settings}
         engine = builder.NeuroEngineBuilder(settings_snapshot=snapshot).build()
         assert not hasattr(engine, "peer_gateway")
         engine._loop = asyncio.get_running_loop()
@@ -821,8 +825,14 @@ async def test_prepared_listener_uses_its_own_external_identity(
     for role, managed in (("stimulation", stim_managed), ("actuation", actuation_managed)):
         ipc_host.ensure_peer_ready_sync(role, {**snapshot, "CONFIG.engine_revision": None, "CONFIG.operation_id": "prepare"})
         server = ipc_host._gateway.peer(role)._transport._server
-        expected = None if managed else PeerIdentity(role, "a" * 64, None, "run-1", "prepare",
-                                                     bindings_fingerprint(output_bindings(), role))
+        expected = None if managed else PeerIdentity(
+            role, "a" * 64, None, "run-1", "prepare",
+            bindings_fingerprint(output_bindings(), role),
+            expected_content_sha256={
+                item["slot"]: "e" * 64 for item in output_bindings()
+                if item["slot"].startswith(f"{role}.")
+            },
+        )
         assert server.identity == expected
         assert server.max_clients == (None if role == "stimulation" and managed else 1)
 
@@ -864,7 +874,8 @@ async def test_external_actuation_is_prepared_before_module_activation(build_gra
     assert not hasattr(engine, "peer_gateway") and not owner.is_active
     assert ipc_host._gateway.peer("actuation")._transport._server.identity == PeerIdentity(
         "actuation", "a" * 64, None, owner.owner_identity()[1],
-        ipc_host.node_operation_id("actuation"), bindings_fingerprint(output_bindings(), "actuation"))
+        ipc_host.node_operation_id("actuation"), bindings_fingerprint(output_bindings(), "actuation"),
+        expected_content_sha256={"actuation.effector": "e" * 64})
 
 
 @pytest.mark.asyncio

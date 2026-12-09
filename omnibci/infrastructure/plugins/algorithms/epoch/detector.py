@@ -2,24 +2,16 @@
 # -*- coding: utf-8 -*-
 # @Author   : lincker <haolin.d.wu@gmail.com>
 # @Date     : 2026-01-15 13:59
-from pathlib import Path
-from collections.abc import Mapping
 import numpy as np
 
-from omnibci.sdk import EpochBoundary, EpochDetector, SignalInfo
+from omnibci.sdk import EpochBoundary, EpochDetector, SourceChunk
 
 
 class DefaultEpochDetector(EpochDetector):
-    def __init__(
-        self, *, parameters: Mapping[str, object], resource_root: Path,
-        input_signal: SignalInfo,
-    ) -> None:
-        pass
-
-    def detect(self, raw_data: np.ndarray) -> tuple[EpochBoundary, ...]:
-        events = raw_data[-1]
+    def detect(self, chunk: SourceChunk) -> tuple[EpochBoundary, ...]:
+        events = chunk.events
         positions = np.nonzero(events)[0]
         if not positions.size:
             return ()
-        return tuple(EpochBoundary(offset=int(index), kind="start", event_id=int(events[index]))
+        return tuple(EpochBoundary(int(index), "start", int(events[index]))
                      for index in positions)

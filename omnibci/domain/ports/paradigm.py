@@ -8,9 +8,14 @@ dispatch/queue layer.
 """
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
 
-from omnibci.domain.ports.renderer import RenderSurface
-from omnibci.domain.ports.acquisition import TriggerOutput
+from omnibci.domain.ports.acquisition import _init_plugin_fields
+from omnibci.domain.ports.algorithm import Prediction
+
+_EMPTY_PARAMETERS: Mapping[str, object] = MappingProxyType({})
 
 
 class Paradigm(ABC):
@@ -19,12 +24,22 @@ class Paradigm(ABC):
     # once at startup, exits on mismatch, then runs the paradigm at its
     # declared rate while logging the reported and measured refresh rates.
     required_refresh_rate_hz: float | None = None
+    parameters: dict[str, object]
+    resource_root: Path
+
+    def __init__(
+        self,
+        *,
+        parameters: Mapping[str, object] = _EMPTY_PARAMETERS,
+        resource_root: Path = Path("."),
+    ) -> None:
+        """Store validated parameters and package directory; stateless paradigms may omit overriding this."""
+        _init_plugin_fields(self, parameters, resource_root)
 
     @abstractmethod
-    def setup(self, *, renderer: RenderSurface, trigger: TriggerOutput) -> None:
+    def setup(self, renderer: Any, trigger: Any) -> None:
         """Borrow drawing/output capabilities and prepare stimulus resources."""
 
-    @abstractmethod
     def teardown(self) -> None:
         """Release partial or complete stimulus resources on the owner thread."""
 
@@ -32,15 +47,14 @@ class Paradigm(ABC):
     def present_trial(self, parameters: Mapping[str, object]) -> None:
         """Present one trial using the declared, host-validated JSON object."""
 
-    @abstractmethod
-    def present_result(self, result: Mapping[str, object]) -> None:
-        """Present feedback using the declared, host-validated JSON object."""
+    def present_result(self, prediction: Prediction) -> None:
+        """Present feedback for a published prediction; open-loop paradigms inherit this no-op."""
 
     @abstractmethod
     def render_frame(self, elapsed_seconds: float) -> None:
         """Draw on the renderer owner thread; the host submits the frame.
 
-        Elapsed seconds use a monotonic clock since this rendering session began.
+        ``elapsed_seconds`` uses a monotonic clock since this rendering session began.
         """
 
     @abstractmethod

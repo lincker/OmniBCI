@@ -18,6 +18,7 @@ import {
 } from "../../hooks/useCurrentConfiguration";
 import { useI18n, type TranslationKey } from "../../i18n";
 import { emptyProcessingInput } from "./ProcessingInput";
+import { emptyTargetMapping } from "../../domain/target-mapping";
 import { initialSchemaValue } from "../../shared/ui/SchemaForm";
 
 export type SlotSpec = { slot: string; kind: PluginKind; label: TranslationKey };
@@ -58,6 +59,8 @@ export function editorFromProfile(
       processingInput: profile.processing_input
         ? { ...structuredClone(profile.processing_input), outputs: structuredClone(profile.processing_input.outputs ?? []) }
         : null,
+      targetMapping: profile.target_mapping ? structuredClone(profile.target_mapping)
+        : profile.kind === "effector" ? emptyTargetMapping() : null,
     };
   }
   const def =
@@ -82,6 +85,7 @@ export function editorFromProfile(
     name: `new profile ${index}`,
     parameters: stripObservedSourceDefaults(def?.schema, defaults),
     processingInput: def?.kind === "decoder" ? emptyProcessingInput() : null,
+    targetMapping: def?.kind === "effector" ? emptyTargetMapping() : null,
   };
 }
 
@@ -154,6 +158,7 @@ export function useDrawerCatalog(
         name,
         editor.parameters,
         slot.kind === "decoder" ? editor.processingInput ?? undefined : undefined,
+        slot.kind === "effector" ? editor.targetMapping ?? undefined : undefined,
       );
       if (saved) {
         const profs = await api.profiles(slot.kind);
@@ -174,6 +179,7 @@ export function useDrawerCatalog(
         editor.profile.name,
         editor.parameters,
         slot.kind === "decoder" ? editor.processingInput : undefined,
+        slot.kind === "effector" ? editor.targetMapping ?? emptyTargetMapping() : undefined,
       );
       if (updated) {
         const profs = await api.profiles(slot.kind);

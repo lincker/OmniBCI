@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import math
 import time
@@ -79,6 +80,8 @@ class RenderLoop:
     """Poll, draw, submit, then yield; Stimulator owns resource cleanup."""
 
     def __init__(self, renderer: Renderer, paradigm: Paradigm) -> None:
+        if inspect.iscoroutinefunction(getattr(paradigm, "render_frame", None)):
+            raise TypeError("Paradigm.render_frame must be a synchronous method returning None")
         self._renderer = renderer
         self._paradigm = paradigm
         self._stop_requested = False
@@ -145,7 +148,11 @@ class RenderLoop:
                     window_start = t
                     window_frames = 1
                 self._renderer.poll_events()
-                self._paradigm.render_frame(t)
+                result = self._paradigm.render_frame(t)
+                if result is not None:
+                    if inspect.iscoroutine(result):
+                        result.close()
+                    raise TypeError("Paradigm.render_frame must return None")
                 self._renderer.end_frame()
                 await asyncio.sleep(0)
         finally:

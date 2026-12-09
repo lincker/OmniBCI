@@ -267,15 +267,30 @@ def external_source_profile(service, monkeypatch, parameters):
     return service.create("acquisition", external.selection, "External source", parameters)
 
 
-@pytest.mark.parametrize("key", ["sample_rate", "channel_count"])
 @pytest.mark.parametrize("value", [True, 0, -1, 1.5])
-def test_declared_source_expectations_must_be_positive_integers(service, monkeypatch, key, value):
-    profile = external_source_profile(service, monkeypatch, {key: value})
+def test_declared_channel_count_expectation_must_be_positive_integer(service, monkeypatch, value):
+    profile = external_source_profile(service, monkeypatch, {"channel_count": value})
     candidate = service.propose("acquisition", [{"slot": "acquisition.source", "profile_id": profile.profile_id}], settings=service.default_module_settings("acquisition"))
     with pytest.raises(PluginSchemaError, match="positive integer"):
         service.validate_module(candidate, active_kinds={"acquisition"})
-    assert service.materialize(ActivationSet({"acquisition": candidate}, None))[f"ACQUISITION.{key}"] == value
+    assert service.materialize(ActivationSet({"acquisition": candidate}, None))["ACQUISITION.channel_count"] == value
     assert service.repository.get_module("acquisition") is None
+
+
+@pytest.mark.parametrize("value", [True, 0, -1, -1.5, "250"])
+def test_declared_sample_rate_expectation_must_be_positive_finite_number(service, monkeypatch, value):
+    profile = external_source_profile(service, monkeypatch, {"sample_rate": value})
+    candidate = service.propose("acquisition", [{"slot": "acquisition.source", "profile_id": profile.profile_id}], settings=service.default_module_settings("acquisition"))
+    with pytest.raises(PluginSchemaError, match="positive finite number"):
+        service.validate_module(candidate, active_kinds={"acquisition"})
+    assert service.materialize(ActivationSet({"acquisition": candidate}, None))["ACQUISITION.sample_rate"] == value
+    assert service.repository.get_module("acquisition") is None
+
+
+def test_declared_sample_rate_expectation_accepts_fractional_rate(service, monkeypatch):
+    profile = external_source_profile(service, monkeypatch, {"sample_rate": 1925.926, "channel_count": 2})
+    select(service, profile, "acquisition.source")
+    assert runtime(service)["ACQUISITION.sample_rate"] == 1925.926
 
 
 def test_external_source_can_declare_one_channel_without_an_event_row(service, monkeypatch):
@@ -450,22 +465,33 @@ def test_decoder_version_copy_preserves_input(version_services, monkeypatch, cha
     assert profiles.repository.get_profile(source.profile_id) == source
 
 
-@pytest.mark.parametrize("problem", ["package_error", "package_unavailable", "contribution_unavailable", "schema_missing"])
-def test_version_proposal_rejects_unavailable_target_without_saving(version_services, monkeypatch, problem):
+@pytest.mark.parametrize("problem", ["package_error", "schema_missing"])
+def test_version_proposal_rejects_invalid_target_without_saving(version_services, monkeypatch, problem):
     profiles, store = version_services
     source = version_source_profile(profiles, store)
-    if problem.startswith("package_"):
+    if problem == "package_error":
         package = store.get_package("acme.device", "2.0.0")
-        invalid = replace(package, error="Invalid target" if problem == "package_error" else None, available=False)
-        monkeypatch.setattr(store, "get_package", lambda *_: invalid)
+        monkeypatch.setattr(store, "get_package", lambda *_: replace(package, error="Invalid target", available=False))
     else:
         selection = replace(source.selection, version="2.0.0")
         definition = store.configuration(source.kind, selection)
-        invalid = (replace(definition, available=False) if problem == "contribution_unavailable"
-                   else replace(definition, schema=None))
-        monkeypatch.setattr(store, "configuration", lambda *_: invalid)
+        monkeypatch.setattr(store, "configuration", lambda *_: replace(definition, schema=None))
     with pytest.raises((PluginPackageError, PluginSchemaError)):
         profiles.propose_profile(source.profile_id, "2.0.0")
+    assert profiles.repository.list_profiles() == [source]
+
+
+def test_version_proposal_allows_cross_os_target_without_error(version_services, monkeypatch):
+    profiles, store = version_services
+    source = version_source_profile(profiles, store)
+    package = store.get_package("acme.device", "2.0.0")
+    monkeypatch.setattr(store, "get_package", lambda *_: replace(package, error=None, available=False))
+    selection = replace(source.selection, version="2.0.0")
+    definition = store.configuration(source.kind, selection)
+    monkeypatch.setattr(store, "configuration", lambda *_: replace(definition, available=False))
+
+    proposal = profiles.propose_profile(source.profile_id, "2.0.0")
+    assert proposal.selection == selection
     assert profiles.repository.list_profiles() == [source]
 
 
@@ -871,7 +897,7 @@ def test_idle_status_reads_configuration_queries(consumer_profiles):
 
     engine = SimpleNamespace(applied_snapshot=None, is_engine_ready=False)
     view = _RuntimeSettings(engine, _queries(consumer_profiles))
-    assert source_id_for(view) == "OmniBCI.file_reader/default@0.1.0"
+    assert source_id_for(view) == "omnibci.file_reader/default@0.1.0"
 
 
 def test_planner_uses_queries_for_revision_and_plugin_apply_hints(consumer_profiles):
@@ -943,7 +969,7 @@ def test_signal_setup_uses_queries_for_selected_profiles(consumer_profiles):
     acquisition = SimpleNamespace(cached_descriptor_for=lambda binding: None)
     svc = SignalSetupService(_queries(consumer_profiles), engine, acquisition, None)
     state = svc.read()
-    assert state["selected_source_id"] == "OmniBCI.file_reader/default@0.1.0"
+    assert state["selected_source_id"] == "omnibci.file_reader/default@0.1.0"
     assert not state["readiness"]["ready"]
 
 

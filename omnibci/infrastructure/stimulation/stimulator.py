@@ -5,12 +5,14 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import threading
 from copy import deepcopy
 
 from omnibci.application.configuration.definitions import MODULE_SETTING_DEFAULTS
 from omnibci.application.plugin_management.schema import validate_parameters
 from omnibci.domain.ports.acquisition import TriggerEmitter
+from omnibci.domain.ports.algorithm import Prediction
 from omnibci.domain.ports.paradigm import Paradigm
 from omnibci.infrastructure.stimulation.render_loop import (
     RenderLoop,
@@ -53,6 +55,9 @@ def _create_renderer(name: str):
 class _NoTrigger(TriggerEmitter):
     """Honor an explicit configuration without trigger output."""
 
+    def __init__(self) -> None:
+        pass
+
     def setup(self) -> None:
         pass
 
@@ -69,7 +74,7 @@ class _NoTrigger(TriggerEmitter):
 class Stimulator:
     def __init__(self, *, settings_snapshot: dict) -> None:
         self._snapshot = deepcopy(settings_snapshot)
-        self._payload_schemas = {}
+        self._trial_schema = None
         self.paradigm: Paradigm | None    = None
         self.trigger:  TriggerEmitter | None = None
         self._loop:    RenderLoop | None  = None
@@ -100,7 +105,9 @@ class Stimulator:
         loaded = load_configured_plugin_bundle(
             self._snapshot, "stimulation.paradigm", "paradigm", Paradigm,
         )
-        self._payload_schemas = dict(loaded.payload_schemas)
+        if loaded.trial_schema is None:
+            raise RuntimeError("Paradigm requires a declared trial_schema")
+        self._trial_schema = dict(loaded.trial_schema)
         return loaded.instance
 
     # ── Internal setup ─────────────────────────────────────────────────────
@@ -108,6 +115,8 @@ class Stimulator:
     def _setup(self) -> None:
         self.trigger = self._load_trigger()
         self.paradigm = self._load_paradigm()
+        if inspect.iscoroutinefunction(getattr(self.paradigm, "render_frame", None)):
+            raise TypeError("Paradigm.render_frame must be a synchronous method returning None")
         renderer_name = self._snapshot.get(
             "STIMULATION.renderer", MODULE_SETTING_DEFAULTS["stimulation"]["STIMULATION.renderer"],
         )
@@ -121,7 +130,7 @@ class Stimulator:
         self._trigger_ready = True
         self._require_none(self.trigger.clear(), "TriggerEmitter.clear")
         self._paradigm_started = True
-        self._require_none(self.paradigm.setup(renderer=self._renderer, trigger=self.trigger), "Paradigm.setup")
+        self._require_none(self.paradigm.setup(self._renderer, self.trigger), "Paradigm.setup")
         self._loop = RenderLoop(self._renderer, self.paradigm)
         if self._stop_requested:
             self._loop.request_stop()
@@ -197,7 +206,9 @@ class Stimulator:
         self._check_owner()
         if self.paradigm is None:
             raise RuntimeError("Stimulation paradigm has not been initialized")
-        payload = validate_parameters(self._payload_schemas["trial"], parameters, apply_defaults=False)
+        if self._trial_schema is None:
+            raise RuntimeError("Stimulation trial schema has not been prepared")
+        payload = validate_parameters(self._trial_schema, parameters, apply_defaults=False)
         self._require_none(self.paradigm.present_trial(payload), "Paradigm.present_trial")
 
     @property
@@ -211,9 +222,10 @@ class Stimulator:
             raise TypeError("Paradigm.is_presenting() must return a bool")
         return presenting
 
-    def present_result(self, result) -> None:
+    def present_result(self, prediction: Prediction) -> None:
         self._check_owner()
         if self.paradigm is None:
             raise RuntimeError("Stimulation paradigm has not been initialized")
-        payload = validate_parameters(self._payload_schemas["result"], result, apply_defaults=False)
-        self._require_none(self.paradigm.present_result(payload), "Paradigm.present_result")
+        if not isinstance(prediction, Prediction):
+            raise TypeError(f"Feedback prediction must be a Prediction, got {type(prediction).__name__}")
+        self._require_none(self.paradigm.present_result(prediction), "Paradigm.present_result")

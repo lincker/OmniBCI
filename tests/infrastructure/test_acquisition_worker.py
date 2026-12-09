@@ -28,7 +28,9 @@ def test_managed_worker_forwards_runtime_logs_with_source_context():
     worker = AcquisitionWorker(command_queue=Queue(), log_queue=records, settings_snapshot={
         "PLUGINS.bindings": [_source_binding()], "CONFIG.generation": "generation",
     })
-    worker.data_source = MagicMock(spec=SignalSource, trigger_mode="events", resume_mode="restart-only")
+    worker.data_source = MagicMock(
+        spec=SignalSource, trigger_mode="events", resume_mode="restart-only", provenance="device-reported",
+    )
     with patch("omnibci.infrastructure.acquisition.worker.AcquisitionRuntime") as runtime_class:
         runtime = runtime_class.return_value
         runtime.source_id, runtime.generation = "test.source/default@1.0.0", "generation"
@@ -62,7 +64,9 @@ def test_connect_does_not_require_decoder_configuration(bindings):
     commands.put((AcquisitionCommand.connect, CommandRequest("connect")))
     commands.put((AcquisitionCommand.stop_acquisition, None))
     events = MagicMock()
-    source = MagicMock(spec=SignalSource, trigger_mode="events", resume_mode="restart-only")
+    source = MagicMock(
+        spec=SignalSource, trigger_mode="events", resume_mode="restart-only", provenance="device-reported",
+    )
     source.trigger_mode = "events"
     source.resume_mode = "restart-only"
     worker = AcquisitionWorker(commands, MagicMock(), events, settings_snapshot={
@@ -117,7 +121,9 @@ def test_run_constructs_runtime_with_explicit_context(processing_input):
     command_queue = MagicMock()
     data_manager = MagicMock()
     event_bus = MagicMock()
-    data_source = MagicMock(spec=SignalSource, trigger_mode="events", resume_mode="restart-only")
+    data_source = MagicMock(
+        spec=SignalSource, trigger_mode="events", resume_mode="restart-only", provenance="device-reported",
+    )
     snapshot = {
         "CONFIG.generation": "generation", "CONFIG.module_revisions": {"acquisition": "revision", "processing": "revision", "stimulation": "revision", "actuation": "revision"}, "CONFIG.engine_revision": "engine",
         "PLUGINS.bindings": [_source_binding(), {"slot": "processing.decoder", "processing_input": processing_input}],

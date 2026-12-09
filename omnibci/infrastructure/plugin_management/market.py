@@ -26,7 +26,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from omnibci.application.plugin_management.market import MarketContribution, MarketPackage, PreparedMarketInstall
 from omnibci.application.plugin_management.identity import (
-    PACKAGE_DOMAINS, PLUGIN_KINDS, SUPPORTED_PLATFORMS, PluginSelection,
+    PLUGIN_KINDS, SUPPORTED_PLATFORMS, PluginSelection,
     is_valid_identifier, is_valid_package_id, is_valid_sha256, is_valid_version,
 )
 from omnibci.application.plugin_management.packages import MarketVerification
@@ -37,7 +37,7 @@ _INDEX_FIELDS = frozenset({
 })
 _PACKAGE_FIELDS = frozenset({
     "package_id", "version", "display_name", "description", "download", "sha256", "size",
-    "contributions", "api_version", "platforms", "host_version", "requires", "domain",
+    "contributions", "api_version", "platforms", "requires",
 })
 
 
@@ -254,9 +254,6 @@ class StaticMarketRepository:
             raise MarketRepositoryError("Package downloads must use plain relative URL paths")
         download_url = urljoin(self.repo_url, download)
         self._validate_url(download_url)
-        domain = item.get("domain")
-        if not isinstance(domain, str) or domain not in PACKAGE_DOMAINS:
-            raise MarketRepositoryError("Missing or invalid package domain")
         contributions = item.get("contributions")
         if not isinstance(contributions, list) or not 0 < len(contributions) <= 128:
             raise MarketRepositoryError("Package requires a bounded non-empty contribution list")
@@ -286,10 +283,9 @@ class StaticMarketRepository:
             raise MarketRepositoryError("Invalid package host requirements")
         return MarketPackage(
             repository_id, package_id, version, display_name, description, download_url,
-            digest, size, tuple(parsed), domain,
+            digest, size, tuple(parsed),
             _text(item["api_version"], "package API version", 32) if "api_version" in item else None,
             tuple(platforms),
-            _text(item["host_version"], "package host version", 128) if "host_version" in item else None,
             tuple(sorted(requires.items())),
         )
 

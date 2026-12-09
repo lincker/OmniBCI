@@ -8,6 +8,7 @@ import pytest
 
 from tests.processing_helpers import make_processor, marker_boundaries
 from omnibci.domain.classification import Classification
+from omnibci.domain.ports.acquisition import SourceChunk
 from omnibci.shared.events import EventType
 from omnibci.domain.signal import SignalChunk
 from omnibci.infrastructure.signal_processing.processing_state import (
@@ -19,15 +20,15 @@ from omnibci.infrastructure.signal_processing.processing_state import (
 
 def _chunk(samples: int = 6, *, start=None, end=None) -> SignalChunk:
     signal = np.arange(2 * samples, dtype=float).reshape(2, samples)
-    triggers = np.zeros((1, samples), dtype=float)
+    events = np.zeros(samples, dtype=np.int64)
     if start is not None:
-        triggers[0, start[0]] = start[1]
+        events[start[0]] = start[1]
     if end is not None:
-        triggers[0, end] = 255
+        events[end] = 255
     return SignalChunk(
         timestamp=1,
         sequence_id=1,
-        raw_data=np.vstack((signal, triggers)),
+        chunk=SourceChunk(samples=signal, events=events),
     )
 
 
@@ -40,7 +41,7 @@ def _context(chunk: SignalChunk | None):
     context.next_chunk = AsyncMock(return_value=chunk)
     context.detector.detect.side_effect = marker_boundaries
     context.current_epoch = MagicMock()
-    context.new_epoch_processor.return_value = MagicMock()
+    context.new_epoch_processor.return_value = MagicMock(**{"decode_if_ready.return_value": (False, None)})
     return context
 
 
@@ -90,7 +91,7 @@ class TestAwaitingEpochState:
     async def test_start_builds_fresh_epoch_with_pretrigger_data(self):
         chunk = _chunk(start=(2, 7))
         pre_trigger_data = np.ones((2, 3))
-        epoch_processor = MagicMock()
+        epoch_processor = MagicMock(**{"decode_if_ready.return_value": (False, None)})
         context = _context(chunk)
         context.pretrigger.take_pre_trigger_data.return_value = pre_trigger_data
         context.new_epoch_processor.return_value = epoch_processor
@@ -200,7 +201,7 @@ class TestAssemblingEpochState:
         chunk = _chunk(start=(4, 9), end=2)
         classification = _classification()
         pre_trigger_data = np.ones((2, 2))
-        next_epoch = MagicMock()
+        next_epoch = MagicMock(**{"decode_if_ready.return_value": (False, None)})
         context = _context(chunk)
         context.current_epoch.force_decode_at_boundary.return_value = (True, classification)
         context.pretrigger.take_pre_trigger_data.return_value = pre_trigger_data
@@ -221,7 +222,7 @@ class TestAssemblingEpochState:
     @pytest.mark.asyncio
     async def test_unexpected_start_without_result_still_reopens_epoch(self):
         chunk = _chunk(start=(3, 8))
-        next_epoch = MagicMock()
+        next_epoch = MagicMock(**{"decode_if_ready.return_value": (False, None)})
         context = _context(chunk)
         previous_epoch = context.current_epoch
         previous_epoch.force_decode_at_boundary.return_value = (False, None)
@@ -239,7 +240,7 @@ class TestAssemblingEpochState:
     async def test_unexpected_start_completes_previous_trial_before_reopening(self):
         chunk = _chunk(start=(3, 8))
         classification = _classification()
-        next_epoch = MagicMock()
+        next_epoch = MagicMock(**{"decode_if_ready.return_value": (False, None)})
         context = _context(chunk)
         previous_epoch = context.current_epoch
         previous_epoch.force_decode_at_boundary.return_value = (True, classification)
@@ -298,3 +299,212 @@ def test_processor_uses_snapshot_generation_or_creates_one_stable_fallback():
     first, second = build(), build()
     assert isinstance(first.generation, str) and first.generation
     assert first.generation != second.generation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome_kind", ["prediction", "none", "abstention"])
+@pytest.mark.parametrize("is_final", [False, True])
+async def test_decode_decision_matrix_all_six_cells(outcome_kind, is_final):
+    from pathlib import Path
+    from queue import Queue
+    from types import SimpleNamespace
+    from omnibci.sdk import (
+        Abstention, ChannelDescriptor, Decoder, EpochBoundary,
+        EpochDetector, Prediction, SignalInfo, SourceChunk,
+    )
+    from omnibci.domain.signal import SignalChunk
+    from omnibci.infrastructure.ipc.data_manager import DataManager
+
+    seen_infos = []
+
+    class MatrixDetector(EpochDetector):
+        def detect(self, chunk: SourceChunk):
+            boundaries = []
+            for idx, code in enumerate(chunk.events.tolist()):
+                if code == 1:
+                    boundaries.append(EpochBoundary(offset=idx, kind="start", event_id=1))
+                elif code == 2:
+                    boundaries.append(EpochBoundary(offset=idx, kind="end", event_id=None))
+            return tuple(boundaries)
+
+    class MatrixDecoder(Decoder):
+        def should_decode(self, raw_window):
+            return (not is_final) and raw_window.shape[1] >= 4
+
+        def decode(self, filtered_window, is_final_flag: bool = False):
+            seen_infos.append(is_final_flag)
+            if outcome_kind == "prediction":
+                return Prediction(target_id=7, confidence=0.8)
+            if outcome_kind == "abstention":
+                return Abstention(detail="ambiguous")
+            return None
+
+    pkwargs = dict(
+        parameters={}, resource_root=Path("."),
+        input_signal=SignalInfo(100, (ChannelDescriptor("C1", index=0, channel_id="c1"), ChannelDescriptor("C2", index=1, channel_id="c2"))),
+    )
+    events = []
+    data = DataManager(Queue())
+    processor = make_processor(
+        detector=MatrixDetector(**pkwargs),
+        decoder=MatrixDecoder(**pkwargs),
+        command_queue=Queue(),
+        data_manager=data,
+        event_bus=SimpleNamespace(put_event=events.append),
+        sample_rate=100,
+    )
+    data.put_data(SignalChunk(1, 0, SourceChunk(
+        samples=np.ones((2, 3), dtype=np.float32),
+        events=np.array([1, 0, 0], dtype=np.int64),
+    )))
+    if is_final:
+        data.put_data(SignalChunk(2, 1, SourceChunk(
+            samples=np.ones((2, 2), dtype=np.float32),
+            events=np.array([0, 2], dtype=np.int64),
+        )))
+    else:
+        data.put_data(SignalChunk(2, 1, SourceChunk(
+            samples=np.ones((2, 2), dtype=np.float32),
+            events=np.array([0, 0], dtype=np.int64),
+        )))
+
+    await processor._current_state.run()
+    await processor._current_state.run()
+
+    assert seen_infos == [is_final]
+    trials = [e.data for e in events if e.type is EventType.TrialCompleted]
+    epochs = [e.data for e in events if e.type is EventType.EpochProcessed]
+
+    if outcome_kind == "prediction":
+        assert len(trials) == 1
+        assert trials[0].classification.target_id == 7
+        assert trials[0].classification.forced is is_final
+        assert len(epochs) == 1
+        assert epochs[0].status == "decoded" and epochs[0].detail is None
+        assert processor.current_epoch is None
+    elif outcome_kind == "abstention":
+        assert not trials
+        assert len(epochs) == 1
+        assert epochs[0].status == "no_result"
+        assert epochs[0].reason == "decoder_abstained"
+        assert epochs[0].detail == "ambiguous"
+        assert processor.current_epoch is None
+    else:
+        assert not trials
+        if is_final:
+            assert len(epochs) == 1
+            assert epochs[0].status == "no_result"
+            assert epochs[0].reason == "end_marker"
+            assert epochs[0].detail is None
+            assert processor.current_epoch is None
+        else:
+            assert not epochs
+            assert processor.current_epoch is not None
+
+
+@pytest.mark.asyncio
+async def test_fortran_strided_nan_float32_large_event_and_whole_window_filter_equivalence():
+    from pathlib import Path
+    from queue import Queue
+    from types import SimpleNamespace
+    from omnibci.sdk import (
+        ChannelDescriptor, Decoder, EpochBoundary, EpochDetector,
+        Filter, Prediction, SignalInfo, SourceChunk,
+    )
+    from omnibci.domain.signal import SignalChunk
+    from omnibci.infrastructure.ipc.data_manager import DataManager
+
+    observed_detector_chunks = []
+    filtered_windows = []
+
+    class InspectDetector(EpochDetector):
+        def detect(self, chunk: SourceChunk):
+            assert isinstance(chunk, SourceChunk)
+            assert chunk.events.dtype == np.int64
+            assert not chunk.samples.flags.writeable
+            assert not chunk.events.flags.writeable
+            observed_detector_chunks.append((chunk.samples.dtype, chunk.events.tolist()))
+            return tuple(
+                EpochBoundary(offset=idx, kind="start", event_id=int(code))
+                for idx, code in enumerate(chunk.events.tolist())
+                if code > 0
+            )
+
+    class ReferenceOffsetFilter(Filter):
+        def apply(self, data, pre_trigger_data):
+            assert isinstance(pre_trigger_data, np.ndarray)
+            assert pre_trigger_data.ndim == 2
+            offset = pre_trigger_data.mean(axis=1, keepdims=True) if pre_trigger_data.shape[1] else 0.0
+            return data - offset
+
+    class InspectDecoder(Decoder):
+        def should_decode(self, raw_window):
+            return raw_window.shape[1] >= 2
+
+        def decode(self, filtered_window, is_final: bool = False):
+            filtered_windows.append(filtered_window.copy())
+            if filtered_window.shape[1] < 3:
+                return None
+            return Prediction(target_id=16_777_217)
+
+    pkwargs = dict(
+        parameters={}, resource_root=Path("."),
+        input_signal=SignalInfo(10, (ChannelDescriptor("C1", index=0, channel_id="c1"), ChannelDescriptor("C2", index=1, channel_id="c2"))),
+    )
+    flt = ReferenceOffsetFilter(**pkwargs)
+    events = []
+    data = DataManager(Queue())
+    processor = make_processor(
+        detector=InspectDetector(**pkwargs),
+        decoder=InspectDecoder(**pkwargs),
+        command_queue=Queue(),
+        data_manager=data,
+        event_bus=SimpleNamespace(put_event=events.append),
+        sample_rate=10,
+        baseline_duration=0.2,
+        filters=[flt],
+    )
+
+    # Pre-trigger chunk (2 samples, mean = [10.0, 20.0]) + start chunk (1 sample) + Fortran/strided NaN chunk + 3rd sample.
+    pre = SourceChunk(
+        samples=np.array([[9.0, 11.0], [19.0, 21.0]], dtype=np.float32),
+        events=np.array([0, 0], dtype=np.uint32),
+    )
+    base1 = np.asfortranarray(np.array([[1.0, 99.0], [5.0, 99.0]], dtype=np.float32))
+    strided1 = base1[:, ::2]  # shape (2, 1), Fortran strided
+    chunk1 = SourceChunk(samples=strided1, events=np.array([16_777_217], dtype=np.uint32))
+    base2 = np.asfortranarray(np.array([[np.nan, 99.0], [6.0, 99.0]], dtype=np.float32))
+    strided2 = base2[:, ::2]  # shape (2, 1), Fortran strided with NaN
+    chunk2 = SourceChunk(samples=strided2, events=np.array([0], dtype=np.uint32))
+    chunk3 = SourceChunk(samples=np.array([[3.0], [7.0]], dtype=np.float32), events=np.array([0], dtype=np.uint32))
+
+    data.put_data(SignalChunk(1, 0, pre))
+    data.put_data(SignalChunk(2, 1, chunk1))
+    data.put_data(SignalChunk(3, 2, chunk2))
+    data.put_data(SignalChunk(4, 3, chunk3))
+
+    await processor._current_state.run()
+    await processor._current_state.run()
+    await processor._current_state.run()
+    await processor._current_state.run()
+
+    assert observed_detector_chunks == [
+        (np.dtype(np.float32), [0, 0]),
+        (np.dtype(np.float32), [16_777_217]),
+        (np.dtype(np.float32), [0]),
+        (np.dtype(np.float32), [0]),
+    ]
+    assert len(filtered_windows) == 2
+    assert filtered_windows[0].shape == (2, 2)
+    assert filtered_windows[1].shape == (2, 3)
+    assert np.isnan(filtered_windows[1][0, 1])
+
+    # Whole-window filter equivalence: filtering [1, 2, 3] from scratch matches the second call.
+    full_window = np.concatenate((strided1, strided2, np.array([[3.0], [7.0]], dtype=np.float32)), axis=1)
+    from_scratch = flt.apply(full_window, pre.samples)
+    np.testing.assert_allclose(filtered_windows[1], from_scratch, equal_nan=True)
+
+    trials = [e.data for e in events if e.type is EventType.TrialCompleted]
+    assert len(trials) == 1
+    assert trials[0].classification.event_id == 16_777_217
+    assert trials[0].classification.target_id == 16_777_217

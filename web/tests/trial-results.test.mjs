@@ -199,7 +199,7 @@ test("RuntimeStateChanged push updates live slices immediately without polling",
   api.runtimeSnapshot = async () => runtimeSnap(1);
   try {
     h.open(); await flush();
-    const stim = { active: true, connected: true, engine_linked: false, engine_connected: true, process_alive: true, paradigm: "OmniBCI.classic40SSVEP/default" };
+    const stim = { active: true, connected: true, engine_linked: false, engine_connected: true, process_alive: true, paradigm: "omnibci.classic40_ssvep/default" };
     h.send({ event: "RuntimeStateChanged", data: runtimeSnap(2, { stimulation: stim }) });
     assert.deepEqual(h.render().stimulationStatus, stim);
     assert.equal(h.render().runtimeSnapshot.revision, 2);

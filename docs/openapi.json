@@ -7332,7 +7332,7 @@
           "sample_rate": {
             "anyOf": [
               {
-                "type": "integer"
+                "type": "number"
               },
               {
                 "type": "null"
@@ -7417,7 +7417,9 @@
           "target_id": {
             "anyOf": [
               {
-                "type": "integer"
+                "type": "integer",
+                "maximum": 9007199254740991.0,
+                "minimum": 0.0
               },
               {
                 "type": "null"
@@ -8495,6 +8497,34 @@
         ],
         "title": "ChannelBindingModel"
       },
+      "ChannelCountComparisonModel": {
+        "properties": {
+          "expected": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected"
+          },
+          "actual": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Actual"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "expected",
+          "actual"
+        ],
+        "title": "ChannelCountComparisonModel"
+      },
       "ChannelDescriptorModel": {
         "properties": {
           "channel_id": {
@@ -8655,6 +8685,16 @@
                 "type": "null"
               }
             ]
+          },
+          "target_mapping": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TargetMappingModel"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,
@@ -8676,6 +8716,7 @@
             "type": "string",
             "maxLength": 128,
             "minLength": 1,
+            "pattern": "^[0-9]+(?:\\.[0-9]+)*$",
             "title": "Target Version"
           },
           "name": {
@@ -8761,10 +8802,42 @@
             },
             "type": "array",
             "title": "Default Names"
+          },
+          "min_sample_rate": {
+            "anyOf": [
+              {
+                "type": "number",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Sample Rate"
           }
         },
         "type": "object",
         "title": "DecoderChannelRequirementsResponse"
+      },
+      "DecoderTargetResponse": {
+        "properties": {
+          "target_id": {
+            "type": "integer",
+            "maximum": 9007199254740991.0,
+            "minimum": 0.0,
+            "title": "Target Id"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          }
+        },
+        "type": "object",
+        "required": [
+          "target_id",
+          "label"
+        ],
+        "title": "DecoderTargetResponse"
       },
       "DraftPluginBindingRequest": {
         "properties": {
@@ -8802,6 +8875,17 @@
               }
             ],
             "description": "Required as an explicit object for processing.decoder; omit for other plugin roles."
+          },
+          "target_mapping": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TargetMappingModel"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Target-to-action bindings for actuation.effector; omit for other plugin roles."
           }
         },
         "additionalProperties": false,
@@ -8812,6 +8896,35 @@
           "parameters"
         ],
         "title": "DraftPluginBindingRequest"
+      },
+      "EffectorActionResponse": {
+        "properties": {
+          "action_id": {
+            "type": "string",
+            "title": "Action Id"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          }
+        },
+        "type": "object",
+        "required": [
+          "action_id",
+          "label"
+        ],
+        "title": "EffectorActionResponse"
       },
       "EngineSettingsResponse": {
         "properties": {
@@ -8920,6 +9033,8 @@
         "properties": {
           "target_id": {
             "type": "integer",
+            "maximum": 9007199254740991.0,
+            "minimum": 0.0,
             "title": "Target Id"
           },
           "confidence": {
@@ -8958,7 +9073,9 @@
           "event_id": {
             "anyOf": [
               {
-                "type": "integer"
+                "type": "integer",
+                "maximum": 9007199254740991.0,
+                "minimum": 1.0
               },
               {
                 "type": "null"
@@ -9004,6 +9121,7 @@
               "prediction",
               "end_marker",
               "next_start",
+              "decoder_abstained",
               "stream_stop",
               "processor_stop",
               "processing_detached",
@@ -9015,7 +9133,7 @@
           "sample_rate": {
             "anyOf": [
               {
-                "type": "integer"
+                "type": "number"
               },
               {
                 "type": "null"
@@ -9065,6 +9183,18 @@
                 "type": "null"
               }
             ]
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
           },
           "error": {
             "anyOf": [
@@ -9159,14 +9289,16 @@
         "properties": {
           "package_id": {
             "type": "string",
-            "maxLength": 255,
+            "maxLength": 129,
             "minLength": 3,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}\\.[a-z0-9][a-z0-9_-]{0,63}$",
             "title": "Package Id"
           },
           "version": {
             "type": "string",
             "maxLength": 128,
             "minLength": 1,
+            "pattern": "^[0-9]+(?:\\.[0-9]+)*$",
             "title": "Version"
           }
         },
@@ -9207,10 +9339,6 @@
       },
       "MarketPackageResponse": {
         "properties": {
-          "domain": {
-            "type": "string",
-            "title": "Domain"
-          },
           "repository_id": {
             "type": "string",
             "title": "Repository Id"
@@ -9268,17 +9396,6 @@
             "type": "array",
             "title": "Platforms"
           },
-          "host_version": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Host Version"
-          },
           "requires": {
             "items": {
               "prefixItems": [
@@ -9299,7 +9416,6 @@
         },
         "type": "object",
         "required": [
-          "domain",
           "repository_id",
           "package_id",
           "version",
@@ -9311,7 +9427,6 @@
           "contributions",
           "api_version",
           "platforms",
-          "host_version",
           "requires"
         ],
         "title": "MarketPackageResponse"
@@ -9543,6 +9658,20 @@
             },
             "type": "array",
             "title": "Bindings"
+          },
+          "expected_content_sha256": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Content Sha256"
           }
         },
         "additionalProperties": false,
@@ -9636,17 +9765,6 @@
       },
       "PackageVersionResponse": {
         "properties": {
-          "domain": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Domain"
-          },
           "package_id": {
             "type": "string",
             "title": "Package Id"
@@ -9745,7 +9863,6 @@
         },
         "type": "object",
         "required": [
-          "domain",
           "package_id",
           "version",
           "label",
@@ -9814,16 +9931,6 @@
       },
       "PluginConfigurationResponse": {
         "properties": {
-          "domain": {
-            "type": "string",
-            "enum": [
-              "acquisition",
-              "processing",
-              "stimulation",
-              "actuation"
-            ],
-            "title": "Domain"
-          },
           "selection": {
             "$ref": "#/components/schemas/PluginSelectionResponse"
           },
@@ -9899,11 +10006,24 @@
                 "type": "null"
               }
             ]
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/DecoderTargetResponse"
+            },
+            "type": "array",
+            "title": "Targets"
+          },
+          "actions": {
+            "items": {
+              "$ref": "#/components/schemas/EffectorActionResponse"
+            },
+            "type": "array",
+            "title": "Actions"
           }
         },
         "type": "object",
         "required": [
-          "domain",
           "selection",
           "kind",
           "label",
@@ -9968,6 +10088,16 @@
                 "type": "null"
               }
             ]
+          },
+          "target_mapping": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TargetMappingModel"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -9986,16 +10116,23 @@
         "properties": {
           "package_id": {
             "type": "string",
+            "maxLength": 129,
+            "minLength": 3,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}\\.[a-z0-9][a-z0-9_-]{0,63}$",
             "title": "Package Id"
           },
           "contribution_id": {
             "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
             "title": "Contribution Id"
           },
           "version": {
             "type": "string",
+            "maxLength": 128,
             "minLength": 1,
-            "pattern": "^[0-9][A-Za-z0-9._+\\-]*$",
+            "pattern": "^[0-9]+(?:\\.[0-9]+)*$",
             "title": "Version"
           }
         },
@@ -10181,6 +10318,16 @@
                 "type": "null"
               }
             ]
+          },
+          "target_mapping": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TargetMappingModel"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -10273,6 +10420,16 @@
                 "type": "null"
               }
             ]
+          },
+          "target_mapping": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TargetMappingModel"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -10298,6 +10455,7 @@
             "type": "string",
             "maxLength": 128,
             "minLength": 1,
+            "pattern": "^[0-9]+(?:\\.[0-9]+)*$",
             "title": "Target Version"
           },
           "name": {
@@ -10930,6 +11088,34 @@
         "title": "RuntimeSnapshotResponse",
         "description": "Authoritative, monotonically revisioned runtime state projection."
       },
+      "SampleRateComparisonModel": {
+        "properties": {
+          "expected": {
+            "anyOf": [
+              {
+                "type": "number",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected"
+          },
+          "actual": {
+            "type": "number",
+            "exclusiveMinimum": 0.0,
+            "title": "Actual"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "expected",
+          "actual"
+        ],
+        "title": "SampleRateComparisonModel"
+      },
       "SelectProfileBindingRequest": {
         "properties": {
           "slot": {
@@ -11025,7 +11211,7 @@
             "title": "Source Id"
           },
           "sample_rate": {
-            "type": "integer",
+            "type": "number",
             "exclusiveMinimum": 0.0,
             "title": "Sample Rate"
           },
@@ -11264,10 +11450,10 @@
             "title": "Status"
           },
           "sample_rate": {
-            "$ref": "#/components/schemas/SourceParameterComparisonModel"
+            "$ref": "#/components/schemas/SampleRateComparisonModel"
           },
           "channel_count": {
-            "$ref": "#/components/schemas/SourceParameterComparisonModel"
+            "$ref": "#/components/schemas/ChannelCountComparisonModel"
           }
         },
         "type": "object",
@@ -11277,31 +11463,6 @@
           "channel_count"
         ],
         "title": "SourceExpectationsModel"
-      },
-      "SourceParameterComparisonModel": {
-        "properties": {
-          "expected": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Expected"
-          },
-          "actual": {
-            "type": "integer",
-            "title": "Actual"
-          }
-        },
-        "type": "object",
-        "required": [
-          "expected",
-          "actual"
-        ],
-        "title": "SourceParameterComparisonModel"
       },
       "StartAcquisitionPreviewRequest": {
         "properties": {
@@ -11437,6 +11598,49 @@
         "title": "StimulationStatusResponse",
         "description": "Live status of the Stimulation subsystem.\n\nactive          — the application service has started stimulation.\nprocess_alive   — the Stimulation subprocess is currently running (auto_spawn only).\nconnected       — the renderer has an active IPC connection to the server.\nengine_linked   — closed-loop feedback is enabled."
       },
+      "TargetBindingModel": {
+        "properties": {
+          "target_id": {
+            "type": "integer",
+            "maximum": 9007199254740991.0,
+            "minimum": 0.0,
+            "title": "Target Id"
+          },
+          "action_id": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Action Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "target_id",
+          "action_id"
+        ],
+        "title": "TargetBindingModel"
+      },
+      "TargetMappingModel": {
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "const": 1,
+            "title": "Schema Version",
+            "default": 1
+          },
+          "bindings": {
+            "items": {
+              "$ref": "#/components/schemas/TargetBindingModel"
+            },
+            "type": "array",
+            "title": "Bindings",
+            "description": "Each decoded target_id binds to at most one declared effector action_id."
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "TargetMappingModel"
+      },
       "TrialResponse": {
         "properties": {
           "generation": {
@@ -11449,10 +11653,14 @@
           },
           "target_id": {
             "type": "integer",
+            "maximum": 9007199254740991.0,
+            "minimum": 0.0,
             "title": "Target Id"
           },
           "event_id": {
             "type": "integer",
+            "maximum": 9007199254740991.0,
+            "minimum": 1.0,
             "title": "Event Id"
           },
           "confidence": {
@@ -11536,6 +11744,16 @@
                 "type": "null"
               }
             ]
+          },
+          "target_mapping": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TargetMappingModel"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,
@@ -11587,6 +11805,8 @@
           "target_id": {
             "anyOf": [
               {
+                "maximum": 9007199254740991,
+                "minimum": 0,
                 "type": "integer"
               },
               {
@@ -11830,11 +12050,15 @@
           },
           "target_id": {
             "description": "Index of the recognised stimulus target",
+            "maximum": 9007199254740991,
+            "minimum": 0,
             "title": "Target Id",
             "type": "integer"
           },
           "event_id": {
             "description": "Trigger event that opened the epoch",
+            "maximum": 9007199254740991,
+            "minimum": 1,
             "title": "Event Id",
             "type": "integer"
           },

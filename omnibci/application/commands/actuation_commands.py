@@ -14,11 +14,15 @@ import time
 from uuid import uuid4
 
 from omnibci.application.events import TrialOutcome
-from omnibci.domain.classification import Classification
+from omnibci.domain.classification import Classification, MAX_SAFE_TARGET_ID
 
 
 def _integer(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _safe_integer(value):
+    return _integer(value) and value <= MAX_SAFE_TARGET_ID
 
 
 def _text(value):
@@ -87,7 +91,7 @@ class ActuationIntent:
             raise InvalidActuationCommand(
                 message, command_id=command_id if _text(command_id) else None,
                 origin=origin if origin_error is None else None,
-                target_id=target if _integer(target) else None,
+                target_id=target if _safe_integer(target) else None,
             )
 
         if not _text(command_id):
@@ -99,11 +103,11 @@ class ActuationIntent:
             invalid(origin_error)
         if not isinstance(parameters, dict):
             invalid("parameters must be a dict")
-        if not _integer(target):
-            invalid("target_id must be a non-negative integer")
+        if not _safe_integer(target):
+            invalid(f"target_id must be an integer between 0 and {MAX_SAFE_TARGET_ID}")
         event_id = parameters.get("event_id")
-        if event_id is not None and not _integer(event_id):
-            invalid("event_id must be None or a non-negative integer")
+        if event_id is not None and not _safe_integer(event_id):
+            invalid(f"event_id must be None or an integer between 0 and {MAX_SAFE_TARGET_ID}")
         confidence = parameters.get("confidence")
         if confidence is not None:
             numeric = _finite_number(confidence)

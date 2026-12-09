@@ -221,20 +221,37 @@ def test_file_profile_can_be_saved_before_selecting_a_recording():
     schema = json.loads(resources.files("omnibci.infrastructure.plugins.acquisition.file")
                         .joinpath("default.schema.json").read_text())
     assert validate_parameters(schema, {})["data_file_path"] == ""
-    assert schema["properties"]["data_file_path"]["x-widget"] == "file-path"
+    assert schema["properties"]["data_file_path"]["format"] == "path"
 
 
-@pytest.mark.parametrize("kind,widget", [("integer", "file-path"), ("string", "shell"), ("string", True)])
-def test_file_widget_is_a_closed_string_annotation(kind, widget):
+@pytest.mark.parametrize("kind,fmt", [("integer", "path"), ("string", "file-path"), ("string", True)])
+def test_path_format_is_a_closed_string_annotation(kind, fmt):
     schema = {"type": "object", "additionalProperties": False,
-              "properties": {"path": {"type": kind, "x-widget": widget}}}
+              "properties": {"path": {"type": kind, "format": fmt}}}
+    with pytest.raises(PluginSchemaError, match="format"):
+        validate_schema(schema)
+
+
+def test_legacy_x_widget_keyword_is_rejected():
+    schema = {"type": "object", "additionalProperties": False,
+              "properties": {"path": {"type": "string", "x-widget": "file-path"}}}
     with pytest.raises(PluginSchemaError, match="x-widget"):
         validate_schema(schema)
 
 
-def test_file_widget_does_not_change_string_parameter_validation():
+def test_path_format_disallowed_when_allow_path_format_is_false():
     schema = {"type": "object", "additionalProperties": False,
-              "properties": {"path": {"type": "string", "x-widget": "file-path"}}}
+              "properties": {"path": {"type": "string", "format": "path"}}}
+    with pytest.raises(PluginSchemaError, match="format"):
+        validate_schema(schema, allow_path_format=False)
+
+
+def test_path_format_accepts_empty_and_paths_and_rejects_whitespace_only():
+    schema = {"type": "object", "additionalProperties": False,
+              "properties": {"path": {"type": "string", "format": "path"}}}
+    assert validate_parameters(schema, {"path": ""}) == {"path": ""}
     assert validate_parameters(schema, {"path": "a/b.cnt"}) == {"path": "a/b.cnt"}
+    with pytest.raises(PluginSchemaError, match="whitespace"):
+        validate_parameters(schema, {"path": "   \t "})
     with pytest.raises(PluginSchemaError):
         validate_parameters(schema, {"path": 42})

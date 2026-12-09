@@ -541,3 +541,79 @@ def test_peer_stop_waits_for_history_write_even_when_cancelled(cancel_stop):
             await writer.wait_closed()
             await server.stop()
     asyncio.run(scenario())
+
+
+def test_peer_identity_checks_expected_content_sha256_in_accepts_and_handshake():
+    expected = {"actuation.effector": "f" * 64}
+    pinned = PeerIdentity(
+        "actuation", "a" * 64, "c" * 64, "generation-1", "prepare-1",
+        RECEIPT.bindings_sha256, expected_content_sha256=expected,
+    )
+    assert pinned.accepts(RECEIPT)
+
+    mismatched = PluginExecutionReceipt(
+        "actuation", "prepare-1", "generation-1", "a" * 64, "c" * 64,
+        "device-node", "linux-aarch64", "e" * 64,
+        {"actuation.effector": {"binding_sha256": "d" * 64, "content_sha256": "0" * 64,
+                                "origin": "local", "verified_repository": None}},
+    )
+    assert not pinned.accepts(mismatched)
+
+    # A stimulation identity expecting both paradigm and trigger rejects a receipt missing trigger.
+    stim_full = PluginExecutionReceipt(
+        "stimulation", "prepare-1", "generation-1", "a" * 64, "c" * 64,
+        "display-node", "linux-aarch64", "e" * 64,
+        {
+            "stimulation.paradigm": {"binding_sha256": "d" * 64, "content_sha256": "f" * 64,
+                                     "origin": "local", "verified_repository": None},
+            "stimulation.trigger": {"binding_sha256": "d" * 64, "content_sha256": "1" * 64,
+                                    "origin": "local", "verified_repository": None},
+        },
+    )
+    stim_missing_trigger = PluginExecutionReceipt(
+        "stimulation", "prepare-1", "generation-1", "a" * 64, "c" * 64,
+        "display-node", "linux-aarch64", "e" * 64,
+        {
+            "stimulation.paradigm": {"binding_sha256": "d" * 64, "content_sha256": "f" * 64,
+                                     "origin": "local", "verified_repository": None},
+        },
+    )
+    stim_pinned_one = PeerIdentity(
+        "stimulation", "a" * 64, "c" * 64, "generation-1", "prepare-1",
+        stim_full.bindings_sha256,
+        expected_content_sha256={"stimulation.paradigm": "f" * 64},
+    )
+    assert not stim_pinned_one.accepts(stim_full)
+    stim_pinned_both = PeerIdentity(
+        "stimulation", "a" * 64, "c" * 64, "generation-1", "prepare-1",
+        stim_missing_trigger.bindings_sha256,
+        expected_content_sha256={"stimulation.paradigm": "f" * 64, "stimulation.trigger": "1" * 64},
+    )
+    assert not stim_pinned_both.accepts(stim_missing_trigger)
+
+    async def scenario():
+        server = NetworkServer(host="127.0.0.1", port=0, identity=pinned)
+        await server.start()
+        port = server.server.sockets[0].getsockname()[1]
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            # Matching bindings_sha256/generation/operation_id/revision but different content_sha256 is rejected.
+            writer.write(encode_event(Event(EventType.PeerHello, mismatched.to_dict())))
+            await writer.drain()
+            assert await asyncio.wait_for(reader.read(), 1) == b""
+            assert not server.is_connected
+
+            # Matching content_sha256 completes the handshake.
+            client = NetworkClient(server_ip="127.0.0.1", server_port=port, receipt=RECEIPT, reconnect=False)
+            task = asyncio.create_task(client.start())
+            try:
+                await wait_for(lambda: client.is_connected and server.is_connected)
+            finally:
+                await client.stop()
+                await asyncio.gather(task, return_exceptions=True)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            await server.stop()
+
+    asyncio.run(scenario())

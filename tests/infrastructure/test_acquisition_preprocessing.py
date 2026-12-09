@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from omnibci.domain.ports.acquisition import SourceChunk
 from omnibci.domain.signal import SignalChunk
 from omnibci.infrastructure.acquisition.preprocessing import TriggerEdgePreprocessor
 from omnibci.infrastructure.acquisition.preview_codec import decode_preview_frame
@@ -16,8 +17,9 @@ from omnibci.infrastructure.plugins.acquisition.neuroscan.scan45.scan45 import S
 
 def chunk(triggers, *, sequence=0, dtype=np.int32):
     samples = np.arange(len(triggers))
-    raw = np.asarray([samples, samples + 100, triggers], dtype=dtype)
-    return SignalChunk(timestamp=123_500_000_000, sequence_id=sequence, raw_data=raw)
+    sample_arr = np.asarray([samples, samples + 100], dtype=dtype)
+    event_arr = np.asarray(triggers, dtype=np.int64)
+    return SignalChunk(timestamp=123_500_000_000, sequence_id=sequence, chunk=SourceChunk(samples=sample_arr, events=event_arr))
 
 
 @pytest.mark.parametrize("triggers,expected", [
@@ -31,17 +33,19 @@ def chunk(triggers, *, sequence=0, dtype=np.int32):
 @pytest.mark.parametrize("dtype", [np.int16, np.int32, np.float32, np.float64])
 def test_only_held_values_are_suppressed(triggers, expected, dtype):
     source = chunk(triggers, sequence=12, dtype=dtype)
-    original = source.raw_data.copy()
+    original_samples = source.samples.copy()
+    original_events = source.events.copy()
 
     result = TriggerEdgePreprocessor().process(source)
 
-    np.testing.assert_array_equal(result.triggers, expected)
-    np.testing.assert_array_equal(result.data, original[:-1])
-    np.testing.assert_array_equal(source.raw_data, original)
+    np.testing.assert_array_equal(result.events, expected)
+    np.testing.assert_array_equal(result.samples, original_samples)
+    np.testing.assert_array_equal(source.samples, original_samples)
+    np.testing.assert_array_equal(source.events, original_events)
     assert result.timestamp == source.timestamp
     assert result.sequence_id == source.sequence_id
-    assert result.raw_data.shape == original.shape
-    assert result.raw_data.dtype == original.dtype
+    assert result.samples.shape == original_samples.shape
+    assert result.samples.dtype == original_samples.dtype
 
 
 @pytest.mark.parametrize("chunk_size", [1, 2, 3, 5, 20])
@@ -53,18 +57,9 @@ def test_event_positions_are_independent_of_packet_boundaries(chunk_size):
 
     for start in range(0, len(triggers), chunk_size):
         source = chunk(triggers[start:start + chunk_size])
-        outputs.extend(processor.process(source).triggers.tolist())
+        outputs.extend(processor.process(source).events.tolist())
 
     assert outputs == expected
-
-
-def test_empty_chunk_preserves_previous_input_value():
-    processor = TriggerEdgePreprocessor()
-    processor.process(chunk([7, 7]))
-    empty = chunk([])
-
-    assert processor.process(empty) is empty
-    np.testing.assert_array_equal(processor.process(chunk([7, 8])).triggers, [0, 8])
 
 
 def test_reset_accepts_the_first_event_of_a_new_stream():
@@ -72,29 +67,32 @@ def test_reset_accepts_the_first_event_of_a_new_stream():
     processor.process(chunk([7, 7]))
     processor.reset()
 
-    np.testing.assert_array_equal(processor.process(chunk([7, 7])).triggers, [7, 0])
+    np.testing.assert_array_equal(processor.process(chunk([7, 7])).events, [7, 0])
 
 
 def test_instances_do_not_share_previous_events():
     first, second = TriggerEdgePreprocessor(), TriggerEdgePreprocessor()
     first.process(chunk([7]))
 
-    np.testing.assert_array_equal(second.process(chunk([7])).triggers, [7])
-    np.testing.assert_array_equal(first.process(chunk([7])).triggers, [0])
+    np.testing.assert_array_equal(second.process(chunk([7])).events, [7])
+    np.testing.assert_array_equal(first.process(chunk([7])).events, [0])
 
 
 def test_processing_a_read_only_view_does_not_change_its_backing_data():
-    backing = chunk([0, 7, 7, 8, 8, 0]).raw_data
-    original = backing.copy()
-    view = backing[:, 1:5]
-    view.flags.writeable = False
-    source = SignalChunk(timestamp=5, sequence_id=3, raw_data=view)
+    base = chunk([0, 7, 7, 8, 8, 0])
+    backing_events = base.events
+    original_events = backing_events.copy()
+    samples_view = base.samples[:, 1:5]
+    events_view = backing_events[1:5]
+    samples_view.flags.writeable = False
+    events_view.flags.writeable = False
+    source = SignalChunk(timestamp=5, sequence_id=3, chunk=SourceChunk(samples=samples_view, events=events_view))
 
     result = TriggerEdgePreprocessor().process(source)
 
-    np.testing.assert_array_equal(result.triggers, [7, 0, 8, 0])
-    np.testing.assert_array_equal(backing, original)
-    assert not np.shares_memory(result.raw_data, backing)
+    np.testing.assert_array_equal(result.events, [7, 0, 8, 0])
+    np.testing.assert_array_equal(backing_events, original_events)
+    assert not np.shares_memory(result.events, backing_events)
 
 
 def test_unchanged_input_is_reused():
@@ -144,10 +142,9 @@ def test_trigger_log_retained_events_are_bounded_and_exclude_signal_arrays(caplo
     assert len(message) < 500
 
 
-def test_empty_and_zero_only_chunks_do_not_fill_the_log(caplog):
+def test_zero_only_chunks_do_not_fill_the_log(caplog):
     processor = TriggerEdgePreprocessor()
     with caplog.at_level(logging.INFO, logger="omnibci.infrastructure.acquisition.preprocessing"):
-        processor.process(chunk([]))
         processor.process(chunk([0] * 100))
     assert not [record for record in caplog.records
                 if record.name == "omnibci.infrastructure.acquisition.preprocessing"]
@@ -194,7 +191,10 @@ def _preproc_runtime(source):
 
 
 def _samples(triggers):
-    return np.vstack((np.arange(len(triggers)), triggers)).astype(np.float32)
+    return SourceChunk(
+        samples=np.arange(len(triggers), dtype=np.float32)[None, :],
+        events=np.asarray(triggers, dtype=np.int64),
+    )
 
 
 async def _receive(data):
@@ -214,24 +214,28 @@ async def test_level_triggers_are_normalized_across_chunks_before_delivery_and_p
     source = _LiveSource()
     acquisition, data, frames = _preproc_runtime(source)
     original = _samples([0, 7, 7, 7, 8, 8, 0, 8])
-    snapshot = original.copy()
+    snapshot_samples = original.samples.copy()
+    snapshot_events = original.events.copy()
     try:
         await acquisition._on_connect()
         await acquisition._on_start_stream()
         for start, end in ((0, 3), (3, 6), (6, 8)):
-            await source.chunks.put(original[:, start:end])
+            await source.chunks.put(SourceChunk(samples=original.samples[:, start:end], events=original.events[start:end]))
         delivered = [await _receive(data) for _ in range(3)]
-        normalized = np.concatenate([c.raw_data for c in delivered], axis=1)
-        np.testing.assert_array_equal(normalized[-1], [0, 7, 0, 0, 8, 0, 0, 8])
-        np.testing.assert_array_equal(normalized[:-1], snapshot[:-1])
-        np.testing.assert_array_equal(original, snapshot)
+        normalized_samples = np.concatenate([c.samples for c in delivered], axis=1)
+        normalized_events = np.concatenate([c.events for c in delivered], axis=0)
+        np.testing.assert_array_equal(normalized_events, [0, 7, 0, 0, 8, 0, 0, 8])
+        np.testing.assert_array_equal(normalized_samples, snapshot_samples)
+        np.testing.assert_array_equal(original.samples, snapshot_samples)
+        np.testing.assert_array_equal(original.events, snapshot_events)
         assert [c.sequence_id for c in delivered] == [0, 1, 2]
         for c in delivered:
             frame = decode_preview_frame(frames.get_nowait())
-            np.testing.assert_array_equal(frame["values"], c.raw_data)
+            expected_frame = np.vstack((c.samples, c.events.astype(c.samples.dtype)[None, :]))
+            np.testing.assert_array_equal(frame["values"], expected_frame)
             assert frame["sequence_id"] == c.sequence_id
             assert frame["timestamp_ns"] == str(c.timestamp)
-            assert c.raw_data.dtype == original.dtype
+            assert c.samples.dtype == original.samples.dtype
 
         await acquisition.execute((AcquisitionCommand.stop_and_drain, CommandRequest("drain")))
         barrier = data.get_data()
@@ -301,11 +305,14 @@ async def test_discrete_file_events_and_cached_views_survive_replay_unchanged():
     from types import SimpleNamespace
 
     original = _samples([7, 7, 8, 8, 0, 7])
-    snapshot = original.copy()
+    snapshot_samples = original.samples.copy()
+    snapshot_events = original.events.copy()
     source = FileReader(parameters={"data_file_path": "events.cnt", "file_reader_chunk_size": 2}, resource_root=Path(__file__).parent)
 
     async def read_chunk(*, start, end):
-        return original[:, start:end] if start < original.shape[1] else None
+        if start >= original.samples.shape[1]:
+            return None
+        return SourceChunk(samples=original.samples[:, start:end], events=original.events[start:end])
 
     source.reader_adapter = SimpleNamespace(read_chunk=read_chunk)
     acquisition, data, frames = _preproc_runtime(source)
@@ -315,11 +322,14 @@ async def test_discrete_file_events_and_cached_views_survive_replay_unchanged():
             await acquisition._on_start_stream()
             await acquisition.fetch_task
             chunks = [data.get_data() for _ in range(3)]
-            np.testing.assert_array_equal(np.concatenate([item.raw_data for item in chunks], axis=1), snapshot)
+            np.testing.assert_array_equal(np.concatenate([item.samples for item in chunks], axis=1), snapshot_samples)
+            np.testing.assert_array_equal(np.concatenate([item.events for item in chunks], axis=0), snapshot_events)
             for c in chunks:
-                np.testing.assert_array_equal(decode_preview_frame(frames.get_nowait())["values"], c.raw_data)
+                expected_frame = np.vstack((c.samples, c.events.astype(c.samples.dtype)[None, :]))
+                np.testing.assert_array_equal(decode_preview_frame(frames.get_nowait())["values"], expected_frame)
             assert data.empty()
-        np.testing.assert_array_equal(original, snapshot)
+        np.testing.assert_array_equal(original.samples, snapshot_samples)
+        np.testing.assert_array_equal(original.events, snapshot_events)
     finally:
         await acquisition._on_stop_stream()
 
@@ -346,9 +356,8 @@ async def test_additional_steps_run_in_order_before_both_consumers_and_reset_on_
             self.resets += 1
 
         def process(self, c):
-            raw = c.raw_data.copy()
-            raw[:-1] = raw[:-1] * self.scale + self.offset
-            return replace(c, raw_data=raw)
+            scaled = c.samples * self.scale + self.offset
+            return replace(c, chunk=SourceChunk(samples=scaled, events=c.events))
 
     source = _LiveSource()
     acquisition, data, frames = _preproc_runtime(source)
@@ -363,9 +372,10 @@ async def test_additional_steps_run_in_order_before_both_consumers_and_reset_on_
             await source.chunks.put(original)
             delivered = await _receive(data)
             np.testing.assert_array_equal(delivered.data, [[6, 8]])
-            np.testing.assert_array_equal(delivered.triggers, [7, 0])
-            np.testing.assert_array_equal(original, _samples([7, 7]))
-            np.testing.assert_array_equal(decode_preview_frame(frames.get_nowait())["values"], delivered.raw_data)
+            np.testing.assert_array_equal(delivered.events, [7, 0])
+            np.testing.assert_array_equal(original.samples, _samples([7, 7]).samples)
+            expected_frame = np.vstack((delivered.samples, delivered.events.astype(delivered.samples.dtype)[None, :]))
+            np.testing.assert_array_equal(decode_preview_frame(frames.get_nowait())["values"], expected_frame)
             assert (add.resets, scale.resets) == tuple(count + 1 for count in resets_before_start)
             await acquisition._on_stop_stream()
     finally:

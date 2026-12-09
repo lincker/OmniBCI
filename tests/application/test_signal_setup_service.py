@@ -21,7 +21,8 @@ from omnibci.shared.events import Event, EventType
 @pytest.fixture
 def signal_service(tmp_path):
     metadata = source_descriptor(SourceObservation(native_text="native", signal_info=SignalInfo(sample_rate=500, channels=(
-        ChannelDescriptor(0, "O1", unit="uV", channel_id="channel-0"), ChannelDescriptor(1, "M1", unit="uV", channel_id="channel-1"),
+        ChannelDescriptor("O1", signal_type="unknown", unit="uV", index=0, channel_id="channel-0"),
+        ChannelDescriptor("M1", signal_type="unknown", unit="uV", index=1, channel_id="channel-1"),
     )), native_event="final-row", provenance="protocol-defined"), source_id="test.source/default@1", connection_id="connection")
     setup = ProcessingInput(outputs=(ChannelBinding("O1", "channel-0"),)).to_dict()
     snapshot = { "CONFIG.module_revisions": {"acquisition": "a" * 64, "processing": "p" * 64},
@@ -564,7 +565,7 @@ def proc_source():
     return SignalInfo(
         sample_rate=250,
         channels=tuple(
-            ChannelDescriptor(index, name, unit="uV", channel_id=f"channel-{index}")
+            ChannelDescriptor(name, signal_type="unknown", unit="uV", index=index, channel_id=f"channel-{index}")
             for index, name in enumerate(("C3", "C4", "M1"))
         ),
     )
@@ -650,7 +651,7 @@ def test_binding_key_copies_mutable_parameters(proc_snapshot):
 @pytest.mark.parametrize("change,message", [
     ({"source_id": "another-device"}, "different acquisition source"),
     ({"sample_rate": 500}, "sample rate"),
-    ({"channels": (ChannelDescriptor(0, "C3", channel_id="channel-0"),)}, "channel count"),
+    ({"channels": (ChannelDescriptor("C3", signal_type="unknown", index=0, channel_id="channel-0"),)}, "channel count"),
 ])
 def test_source_binding_rejects_descriptor_from_a_different_contract(proc_snapshot, proc_source, change, message):
     from omnibci.application.processing_source import validate_source_binding
@@ -737,3 +738,35 @@ def test_source_binding_distinguishes_two_versions_of_same_acquisition_package(p
     binding_for(proc_snapshot, "acquisition.source")["selection"]["version"] = "2.0.0"
     with pytest.raises(ValueError, match="different acquisition source"):
         validate_source_binding(proc_snapshot, v1_metadata)
+
+
+@pytest.mark.parametrize("rate,accepted", [
+    (199.5, False),
+    (200.0, True),
+    (1925.926, True),
+])
+def test_min_sample_rate_enforced_in_preview_and_preparation(signal_service, rate, accepted):
+    from omnibci.domain.decoder_input import DecoderChannelRequirements
+
+    service, metadata, _, calls = signal_service
+    service.engine.applied_snapshot["ACQUISITION.sample_rate"] = None
+    for binding in service.engine.applied_snapshot["PLUGINS.bindings"]:
+        if binding["slot"] == "acquisition.source":
+            binding["parameters"] = {}
+    service.acquisition.cached_descriptor = {**deepcopy(metadata), "sample_rate": rate}
+    service.profiles.get_plugin_configuration = lambda *args: SimpleNamespace(
+        channel_requirements=DecoderChannelRequirements(min_sample_rate=200.0),
+    )
+
+    if accepted:
+        preview = service.preview_input({"outputs": [{"source_channel_id": "channel-0", "name": "O1"}]})
+        assert preview["plan"]["source"]["sample_rate"] == pytest.approx(rate)
+        receipt = service.prepare()
+        assert receipt["connection_id"] == metadata["connection_id"]
+        assert any(event is EventType.PrepareSignalProcessing for event, _ in calls)
+    else:
+        with pytest.raises(ConfigProfileValidationError, match="sample rate"):
+            service.preview_input({"outputs": [{"source_channel_id": "channel-0", "name": "O1"}]})
+        with pytest.raises(ConfigProfileValidationError, match="sample rate"):
+            service.prepare()
+        assert not calls

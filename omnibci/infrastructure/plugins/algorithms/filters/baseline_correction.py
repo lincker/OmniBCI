@@ -21,23 +21,15 @@ Contract notes:
   - Pure transform: no per-epoch state, safe to share across epochs.
 """
 
-from pathlib import Path
-from collections.abc import Mapping
 from numpy import typing as npt
 
-from omnibci.sdk import Filter, SignalInfo
+from omnibci.sdk import Filter
 
 
 class BaselineCorrection(Filter):
 
-    def __init__(
-        self, *, parameters: Mapping[str, object], resource_root: Path,
-        input_signal: SignalInfo,
-    ) -> None:
-        pass
-
-    def apply(self, data: npt.NDArray, *, pre_trigger_data: npt.NDArray | None) -> npt.NDArray:
-        if pre_trigger_data is None or pre_trigger_data.shape[1] == 0:
+    def apply(self, data: npt.NDArray, pre_trigger_data: npt.NDArray) -> npt.NDArray:
+        if pre_trigger_data.shape[1] == 0:
             return data
         # Use all supplied reference samples to estimate the per-channel baseline.
         baseline_mean = pre_trigger_data.mean(axis=1, keepdims=True)

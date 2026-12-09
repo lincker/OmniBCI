@@ -20,7 +20,6 @@ class PluginMarketService:
             expected_sha256=selected.sha256,
             expected_package_id=selected.package_id,
             expected_version=selected.version,
-            expected_domain=selected.domain,
             expected_contributions={
                 item.selection.contribution_id: item.kind for item in selected.contributions
             },

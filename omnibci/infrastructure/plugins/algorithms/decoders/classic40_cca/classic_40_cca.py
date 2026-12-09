@@ -8,10 +8,9 @@ Description:
 
 Copyright (c) 2025 by lincker, All Rights Reserved.
 '''
-from pathlib import Path
 from collections.abc import Mapping
 import math
-from typing import Optional
+from pathlib import Path
 
 import numpy as np
 from numpy import typing as npt
@@ -52,12 +51,13 @@ class Classic40CCA(Decoder):
             return template_set
 
     def __init__(
-        self, *, parameters: Mapping[str, object], resource_root: Path,
+        self,
+        *,
         input_signal: SignalInfo,
+        parameters: Mapping[str, object] = {},
+        resource_root: Path = Path("."),
     ) -> None:
-        super().__init__()
-        if not isinstance(input_signal, SignalInfo):
-            raise ValueError("Classic40CCA requires input_signal.sample_rate")
+        super().__init__(input_signal=input_signal, parameters=parameters, resource_root=resource_root)
         self.SAMPLE_RATE = input_signal.sample_rate
         window_duration = parameters.get('window_duration', 3.0)
         offset_time = parameters.get('offset_time', 0.14)
@@ -85,8 +85,8 @@ class Classic40CCA(Decoder):
     def decode(
         self,
         filtered_window: npt.NDArray,
-        *, latest_raw_segment: npt.NDArray,
-    ) -> Optional[Prediction]:
+        is_final: bool = False,
+    ) -> Prediction | None:
         calc_data = filtered_window[
             :,
             self.OFFSET_LENGTH:int(self.SAMPLE_COUNT + self.OFFSET_LENGTH),

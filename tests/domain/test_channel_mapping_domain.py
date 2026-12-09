@@ -14,12 +14,18 @@ from omnibci.domain.channel_mapping import (
     compile_processing_plan,
 )
 from omnibci.domain.decoder_input import DecoderChannelRequirements
+from omnibci.domain.ports.acquisition import SourceChunk
 from omnibci.domain.signal import SignalChunk
 
 
 def source(names=("C3", "C4", "AUX"), **overrides):
-    values = dict(sample_rate=500,
-                  channels=tuple(ChannelDescriptor(i, name, unit="uV", channel_id=f"id-{name}") for i, name in enumerate(names)))
+    values = dict(
+        sample_rate=500,
+        channels=tuple(
+            ChannelDescriptor(name, signal_type="unknown", unit="uV", index=i, channel_id=f"id-{name}")
+            for i, name in enumerate(names)
+        ),
+    )
     values.update(overrides)
     return SignalInfo(**values)
 
@@ -29,20 +35,22 @@ def test_mapping_preserves_values_trigger_dtype_and_source_metadata():
     mapping = ProcessingInput(outputs=(ChannelBinding("Right", "id-C4", "eeg"),
                                        ChannelBinding("Left", "id-C3", "eeg")))
     plan = compile_processing_plan(observed, mapping, "revision")
-    raw = np.array([[1, 2, 3], [4, 5, 6], [20, 30, 40], [0, 7, 0]], dtype=np.int16)
-    before = raw.copy()
-    chunk = SignalChunk(123, 17, raw)
+    samples = np.array([[1, 2, 3], [4, 5, 6], [20, 30, 40]], dtype=np.int16)
+    events = np.array([0, 7, 0], dtype=np.int64)
+    before = samples.copy()
+    chunk = SignalChunk(123, 17, SourceChunk(samples=samples, events=events))
     result = plan.apply(chunk)
     assert plan.source_indices == (1, 0)
     assert [c.name for c in plan.output_channels] == ["Right", "Left"]
     assert [c.signal_type for c in plan.output_channels] == ["eeg", "eeg"]
     assert [c.signal_type for c in observed.channels] == ["unknown"] * 3
     assert all(c.unit == "uV" for c in plan.output_channels)
-    np.testing.assert_array_equal(result.raw_data, before[[1, 0, 3], :])
-    np.testing.assert_array_equal(raw, before)
-    assert result.raw_data.dtype == raw.dtype
+    np.testing.assert_array_equal(result.samples, before[[1, 0], :])
+    np.testing.assert_array_equal(result.events, events)
+    np.testing.assert_array_equal(samples, before)
+    assert result.samples.dtype == samples.dtype
     assert (result.timestamp, result.sequence_id) == (123, 17)
-    assert not np.shares_memory(result.raw_data, raw)
+    assert not np.shares_memory(result.samples, samples)
     assert not plan.is_identity
     DecoderChannelRequirements(signal_type="eeg", min_count=2).validate_channels(plan.output_channels)
 
@@ -68,9 +76,11 @@ def test_manual_rows_resolve_custom_channel_ids_and_preserve_the_event_row():
     assert plan.source_indices == (1, 0)
     assert [channel.channel_id for channel in plan.output_channels] == ["id-C4", "id-C3"]
     assert [channel.name for channel in plan.output_channels] == ["Right", "Left"]
-    raw = np.array([[1, 2, 3], [4, 5, 6], [20, 30, 40], [0, 7, 255]])
-    chunk = plan.apply(SignalChunk(123, 17, raw))
-    np.testing.assert_array_equal(chunk.raw_data, raw[[1, 0, 3], :])
+    samples = np.array([[1, 2, 3], [4, 5, 6], [20, 30, 40]])
+    events = np.array([0, 7, 255], dtype=np.int64)
+    chunk = plan.apply(SignalChunk(123, 17, SourceChunk(samples=samples, events=events)))
+    np.testing.assert_array_equal(chunk.samples, samples[[1, 0], :])
+    np.testing.assert_array_equal(chunk.events, events)
     assert ResolvedSignalPlan.from_dict(plan.to_dict()) == plan
     assert ProcessingInput.from_dict(mapping.to_dict()) == mapping
     assert all("source_channel_id" not in row for row in mapping.to_dict()["outputs"])
@@ -133,14 +143,17 @@ def test_data_mapping_requirement_depends_only_on_complete_physical_order(channe
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_identity_preserves_nan_infinity_and_trigger_bits(dtype):
+def test_identity_preserves_nan_infinity_and_large_event_codes(dtype):
     observed = source(("C3",))
     plan = compile_processing_plan(observed, ProcessingInput())
-    raw = np.array([[np.nan, np.inf, -0.0], [0, 255, -1]], dtype=dtype)
-    mapped = plan.apply(SignalChunk(1, 2, raw))
+    samples = np.array([[np.nan, np.inf, -0.0]], dtype=dtype)
+    events = np.array([0, 16_777_217, 2**53 - 1], dtype=np.int64)
+    mapped = plan.apply(SignalChunk(1, 2, SourceChunk(samples=samples, events=events)))
     assert plan.is_identity
     assert plan.output_channels == observed.channels
-    assert mapped.raw_data.tobytes() == raw.tobytes()
+    assert mapped.samples.dtype == dtype
+    assert mapped.samples.tobytes() == samples.tobytes()
+    np.testing.assert_array_equal(mapped.events, events)
 
 
 def test_type_declaration_fills_unknown_without_overriding_reported_type():
@@ -241,8 +254,8 @@ def test_generated_names_stay_marked_until_renamed():
 
 
 def test_channel_ids_identify_duplicate_or_changed_display_names():
-    observed = source(channels=(ChannelDescriptor(0, "EEG", channel_id="left"),
-                                ChannelDescriptor(1, "EEG", channel_id="right")))
+    observed = source(channels=(ChannelDescriptor("EEG", signal_type="unknown", index=0, channel_id="left"),
+                                ChannelDescriptor("EEG", signal_type="unknown", index=1, channel_id="right")))
     assert compile_processing_plan(observed, ProcessingInput()).is_identity
     mapping = ProcessingInput(outputs=(ChannelBinding("Right", "right"),))
     plan = compile_processing_plan(observed, mapping)
@@ -254,14 +267,14 @@ def test_channel_ids_identify_duplicate_or_changed_display_names():
 
 
 def test_explicit_channel_ids_are_immutable():
-    channel = ChannelDescriptor(3, "C3", channel_id="channel-3")
+    channel = ChannelDescriptor("C3", index=3, channel_id="channel-3")
     assert channel.channel_id == "channel-3"
     with pytest.raises(FrozenInstanceError):
         channel.channel_id = "changed"
 
 
 def test_canonical_channel_types_allow_matching_declarations():
-    observed = source(channels=(ChannelDescriptor(0, "C3", signal_type=" EEG ", channel_id="channel-0"),))
+    observed = source(channels=(ChannelDescriptor("C3", signal_type=" EEG ", index=0, channel_id="channel-0"),))
     plan = compile_processing_plan(observed, ProcessingInput(outputs=(ChannelBinding("Left", "channel-0", "eeg"),)))
     assert observed.channels[0].signal_type == plan.output_channels[0].signal_type == "eeg"
 
@@ -329,3 +342,60 @@ def test_unselected_channels_and_trigger_do_not_satisfy_output_requirements():
         DecoderChannelRequirements(min_count=2).validate_channels(plan.output_channels)
     with pytest.raises(ValueError, match="missing required channels: Oz"):
         DecoderChannelRequirements(required_names=("Oz",)).validate_channels(plan.output_channels)
+
+
+def test_default_channel_identity_follows_reordered_names_and_rejects_positional_pretenders():
+    import importlib.util
+    from pathlib import Path
+
+    starter_file = Path(__file__).resolve().parents[2] / "examples" / "decoder_plugin" / "decoder.py"
+    spec = importlib.util.spec_from_file_location("starter_decoder_probe", starter_file)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    OzPolarityDemo = module.OzPolarityDemo
+
+    # 1. Unique named channels default channel_id to their electrode name.
+    first_source = SignalInfo(250, (ChannelDescriptor("Oz"), ChannelDescriptor("O1")))
+    assert [c.channel_id for c in first_source.channels] == ["Oz", "O1"]
+    saved_mapping = ProcessingInput(outputs=(
+        ChannelBinding("Oz", first_source.channels[0].channel_id),
+    ))
+    assert saved_mapping.outputs[0].source_channel_id == "Oz"
+
+    # Replaying the saved mapping against reordered [O1, Oz] still selects Oz samples (target 1).
+    reordered_source = SignalInfo(250, (ChannelDescriptor("O1"), ChannelDescriptor("Oz")))
+    plan = compile_processing_plan(reordered_source, saved_mapping)
+    assert plan.source_indices == (1,)
+    raw_chunk = SignalChunk(0, 0, SourceChunk(
+        samples=np.vstack([-5.0 * np.ones((1, 250)), 5.0 * np.ones((1, 250))]),
+        events=np.zeros(250, dtype=np.int64),
+    ))
+    mapped_chunk = plan.apply(raw_chunk)
+    mapped_input = SignalInfo(reordered_source.sample_rate, plan.output_channels)
+    decoder = OzPolarityDemo(input_signal=mapped_input, parameters={"window_duration": 1.0})
+    assert decoder.decode(mapped_chunk.samples, is_final=False).target_id == 1
+
+    # Missing saved channel stops preparation rather than selecting row 0.
+    missing_source = SignalInfo(250, (ChannelDescriptor("O1"), ChannelDescriptor("O2")))
+    with pytest.raises(ValueError, match="Missing acquisition channel: Oz"):
+        compile_processing_plan(missing_source, saved_mapping)
+
+    # 2. Generated names and duplicate names without explicit IDs require row-index mode.
+    generated_source = SignalInfo(250, (
+        ChannelDescriptor("CH1", name_provenance="generated"),
+        ChannelDescriptor("CH2", name_provenance="generated"),
+    ))
+    duplicate_source = SignalInfo(250, (
+        ChannelDescriptor("EEG"),
+        ChannelDescriptor("EEG"),
+    ))
+    for positional_source in (generated_source, duplicate_source):
+        assert compile_processing_plan(positional_source, ProcessingInput()).is_identity
+        with pytest.raises(ValueError, match="no stable channel_id"):
+            compile_processing_plan(positional_source, ProcessingInput(outputs=(
+                ChannelBinding("Selected", "channel-0"),
+            )))
+        row_plan = compile_processing_plan(positional_source, ProcessingInput(outputs=(
+            ChannelBinding("Selected", source_channel_index=1),
+        )))
+        assert row_plan.source_indices == (1,)

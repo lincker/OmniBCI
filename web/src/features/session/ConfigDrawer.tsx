@@ -11,11 +11,13 @@ import { selectionId, selectionKey, type ConfigurationModule } from "../../api/p
 import { useConsole } from "../../app/ConsoleProvider";
 import { ConfigDialog } from "../../shared/ui/ConfigDialog";
 import { processingInputErrors } from "../../domain/processing-input";
+import { emptyTargetMapping, targetMappingErrors } from "../../domain/target-mapping";
 import { sameParameters, schemaErrors } from "../../domain/schema-validation";
 import { emptyCurrentConfiguration } from "../../hooks/useCurrentConfiguration";
 import { translatePluginName, useI18n } from "../../i18n";
 import { ModuleRuntime } from "./ModuleRuntime";
 import { ProcessingInput } from "./ProcessingInput";
+import { TargetMappingEditor } from "./TargetMapping";
 import { SchemaForm } from "../../shared/ui/SchemaForm";
 import { Disclosure, Drawer } from "../../shared/ui";
 import { DrawerAdvancedSettings } from "./DrawerAdvancedSettings";
@@ -60,9 +62,11 @@ export function ConfigDrawer({
   const noTrigger = slot.kind === "trigger" && editor.plugin === "";
   const pluginProfiles = profiles.filter((p) => p.kind === slot.kind && selectionKey(p.selection) === editor.plugin);
   const baseline = editor.profile ? editorFromProfile(editor.profile, definitions) : emptyCurrentConfiguration;
-  const dirty = !!editor.profile && (!sameParameters(editor.parameters, baseline.parameters) || !sameParameters(editor.processingInput, baseline.processingInput));
+  const dirty = !!editor.profile && (!sameParameters(editor.parameters, baseline.parameters) || !sameParameters(editor.processingInput, baseline.processingInput)
+    || !sameParameters(editor.targetMapping ?? null, baseline.targetMapping ?? null));
   const schemaFieldErrors = definition?.schema ? schemaErrors(definition.schema, editor.parameters, t) : [];
-  const mappingErrors = slot.kind === "decoder" ? processingInputErrors(editor.processingInput, t) : [];
+  const mappingErrors = slot.kind === "decoder" ? processingInputErrors(editor.processingInput, t)
+    : slot.kind === "effector" ? targetMappingErrors(editor.targetMapping ?? null, definition?.actions, t) : [];
   const moduleValidation = current.validationError(module);
   const saveDisabled = busy || !definition?.schema || schemaFieldErrors.length > 0 || mappingErrors.length > 0 || (slot.kind === "decoder" && !editor.processingInput);
 
@@ -214,6 +218,19 @@ export function ConfigDrawer({
               decoderSelection={definition?.selection}
               channelRequirements={definition?.channel_requirements}
               onChange={(processingInput) => setEditor({ ...editor, requiresProcessingInputReview: false, processingInput })}
+            />
+          </section>
+        )}
+
+        {slot.kind === "effector" && definition && (
+          <section className="drawer-section">
+            <TargetMappingEditor
+              key={selectionKey(definition.selection)}
+              value={editor.targetMapping ?? emptyTargetMapping()}
+              busy={busy}
+              actions={definition.actions ?? []}
+              decoderSelection={current.entries["processing.decoder"]?.selection}
+              onChange={(targetMapping) => setEditor({ ...editor, targetMapping })}
             />
           </section>
         )}

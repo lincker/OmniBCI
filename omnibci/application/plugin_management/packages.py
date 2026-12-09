@@ -101,7 +101,6 @@ class PackageVersion:
     description: str | None
     sha256: str | None
     contributions: tuple[PackageContribution, ...]
-    domain: str | None
     enabled: bool = False
     available: bool = True
     error: str | None = None
@@ -127,7 +126,6 @@ class PluginPackageStore(Protocol):
         expected_sha256: str | None = None,
         expected_package_id: str | None = None,
         expected_version: str | None = None,
-        expected_domain: str | None = None,
         expected_contributions: Mapping[str, str] | None = None,
     ) -> PackageInstallation: ...
     def list_packages(self) -> list[PackageVersion]: ...

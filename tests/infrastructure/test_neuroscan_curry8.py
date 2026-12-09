@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, call
 import numpy as np
 import pytest
 
+from omnibci.domain.ports.acquisition import SourceChunk
 from omnibci.infrastructure.plugins.acquisition.neuroscan.curry8.curry8 import (
     BlockType,
     ClientRequest,
@@ -171,9 +172,10 @@ async def _run_fake_server_scenario(*, compressed: bool = False):
 
     try:
         assert await driver.connect() is None
-        metadata = await driver.observe()
-        assert isinstance(metadata.native_text, str)
-        assert json.loads(metadata.native_text) == {
+        descriptor = await driver.observe()
+        native_text = driver.native_metadata()
+        assert isinstance(native_text, str)
+        assert json.loads(native_text) == {
             "protocol_version": 803,
             "channel_count": 4,
             "sample_rate": 1000,
@@ -182,11 +184,10 @@ async def _run_fake_server_scenario(*, compressed: bool = False):
             "allow_recording_control": False,
             "channel_labels": ["Fz", "Cz", "Pz", "Trigger"],
         }
-        descriptor = metadata.signal_info
         assert descriptor.signal_channel_count == 3
-        assert descriptor.output_row_count == 4
-        assert descriptor.trigger_row_index == 3
-        assert metadata.native_event == "final-row"
+        assert not hasattr(descriptor, "output_row_count")
+        assert not hasattr(descriptor, "trigger_row_index")
+        assert driver.trigger_mode == "level"
         assert [channel.name for channel in descriptor.channels] == ["Fz", "Cz", "Pz"]
         assert await driver.start_stream() is None
 
@@ -196,10 +197,13 @@ async def _run_fake_server_scenario(*, compressed: bool = False):
             chunk = None
         else:
             chunk = await asyncio.wait_for(driver.read_chunk(), timeout=1.0)
+            second = await asyncio.wait_for(driver.read_chunk(), timeout=1.0)
+            assert isinstance(second, SourceChunk)
             np.testing.assert_array_equal(
-                await asyncio.wait_for(driver.read_chunk(), timeout=1.0),
-                np.asarray([[4.0], [40.0], [400.0], [9.0]], dtype=np.float32),
+                second.samples,
+                np.asarray([[4.0], [40.0], [400.0]], dtype=np.float32),
             )
+            np.testing.assert_array_equal(second.events, np.asarray([9], dtype=np.int64))
 
         assert await driver.stop_stream() is None
         assert await driver.disconnect() is None
@@ -236,8 +240,8 @@ def test_curry_host_port_timeout_are_explicit_parameters():
     assert (reader.data_provider_ip, reader.data_provider_port, reader.timeout) == ("192.0.2.4", 5678, 0.25)
     assert reader.reader is None and reader.writer is None
     assert (default_reader.data_provider_ip, default_reader.data_provider_port) == ("127.0.0.1", 4455)
-    with pytest.raises(TypeError, match="parameters"):
-        Curry8DataReader()
+    with pytest.raises(TypeError):
+        Curry8DataReader({})
 
 
 @pytest.mark.parametrize("timeout", [0, -1, True, None, "5", float("nan"), float("inf")])
@@ -280,8 +284,11 @@ async def test_single_data_packet_extracts_low_byte_triggers_without_waiting_for
 
     chunk = await driver.read_chunk()
 
-    np.testing.assert_array_equal(chunk, expected)
-    assert chunk.dtype == np.dtype(dtype)
+    assert isinstance(chunk, SourceChunk)
+    np.testing.assert_array_equal(chunk.samples, expected[:-1])
+    assert chunk.samples.dtype == np.dtype(dtype)
+    np.testing.assert_array_equal(chunk.events, np.asarray([0, 1, 7, 7, 255, 0], dtype=np.int64))
+    assert chunk.events.dtype == np.int64
 
 
 @pytest.mark.asyncio
@@ -296,23 +303,23 @@ async def test_metadata_requeries_the_stopped_device_and_keeps_event_rows_separa
         _channel_info(("C3", "C4", "Trigger")),
     ])
 
-    first = await driver.observe()
-    first_descriptor = first.signal_info
-    refreshed = await driver.observe()
-    refreshed_descriptor = refreshed.signal_info
+    first_descriptor = await driver.observe()
+    first_text = driver.native_metadata()
+    refreshed_descriptor = await driver.observe()
+    refreshed_text = driver.native_metadata()
 
-    assert json.loads(first.native_text)["channel_count"] == first_descriptor.output_row_count == 4
+    assert json.loads(first_text)["channel_count"] == 4
     assert first_descriptor.signal_channel_count == 3
-    assert json.loads(refreshed.native_text)["sample_rate"] == refreshed_descriptor.sample_rate == 500
-    assert json.loads(refreshed.native_text)["channel_count"] == refreshed_descriptor.output_row_count == 3
+    assert json.loads(refreshed_text)["sample_rate"] == refreshed_descriptor.sample_rate == 500.0
+    assert json.loads(refreshed_text)["channel_count"] == 3
     assert refreshed_descriptor.signal_channel_count == 2
-    assert json.loads(refreshed.native_text)["channel_labels"] == ["C3", "C4", "Trigger"]
+    assert json.loads(refreshed_text)["channel_labels"] == ["C3", "C4", "Trigger"]
     assert [channel.name for channel in refreshed_descriptor.channels] == ["C3", "C4"]
-    assert refreshed_descriptor.trigger_row_index == 2
-    assert refreshed.native_event == "final-row"
-    assert "signal_channel_count" not in refreshed.native_text
-    assert "native_event" not in refreshed.native_text
-    assert "provenance" not in refreshed.native_text
+    assert not hasattr(refreshed_descriptor, "trigger_row_index")
+    assert driver.trigger_mode == "level"
+    assert "signal_channel_count" not in refreshed_text
+    assert "native_event" not in refreshed_text
+    assert "provenance" not in refreshed_text
     assert driver._request_info.await_args_list == [
         call(ClientRequest.BASIC_INFO, InfoType.BASIC_INFO),
         call(ClientRequest.CHANNEL_INFO, InfoType.CHANNEL_INFO),
@@ -334,8 +341,7 @@ async def test_failed_observation_clears_previous_device_metadata():
         _channel_info(("C3", "C4", "Trigger")),
         Curry8ProtocolError("Invalid device reply"),
     ])
-    observation = await driver.observe()
-    descriptor = observation.signal_info
+    descriptor = await driver.observe()
     assert descriptor.signal_channel_count == 2
     assert driver._request_info.await_count == 2
 
@@ -374,11 +380,12 @@ async def test_stopped_metadata_skips_queued_stream_packets():
     ]))
 
     await driver.stop_stream()
-    metadata = await driver.observe()
+    await driver.observe()
+    native_text = driver.native_metadata()
 
-    assert json.loads(metadata.native_text)["channel_count"] == 3
-    assert json.loads(metadata.native_text)["sample_rate"] == 1000
-    assert json.loads(metadata.native_text)["channel_labels"] == ["Fz", "Cz", "Trigger"]
+    assert json.loads(native_text)["channel_count"] == 3
+    assert json.loads(native_text)["sample_rate"] == 1000
+    assert json.loads(native_text)["channel_labels"] == ["Fz", "Cz", "Trigger"]
 
 
 @pytest.mark.asyncio
@@ -397,18 +404,19 @@ async def test_stopped_metadata_rejects_unexpected_or_missing_reply(code, messag
 def test_stream_lifecycle_preserves_native_trigger_row_and_ignores_event_packets():
     chunk, requests = asyncio.run(_run_fake_server_scenario())
 
+    assert isinstance(chunk, SourceChunk)
     np.testing.assert_array_equal(
-        chunk,
+        chunk.samples,
         np.asarray(
             [
                 [1.0, 2.0, 3.0],
                 [10.0, 20.0, 30.0],
                 [100.0, 200.0, 300.0],
-                [0.0, 7.0, 0.0],
             ],
             dtype=np.float32,
         ),
     )
+    np.testing.assert_array_equal(chunk.events, np.asarray([0, 7, 0], dtype=np.int64))
     assert requests == [
         ClientRequest.VERSION,
         ClientRequest.BASIC_INFO,

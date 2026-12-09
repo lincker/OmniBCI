@@ -40,7 +40,7 @@ def _write_effector_manifest(
     (package_dir / "manifest.toml").write_text(tomlkit.dumps({
         "manifest_version": 1,
         "package": {"id": plugin_id, "publisher": publisher, "version": "1.0.0",
-                    "domain": "actuation", "api_version": "1"},
+                    "api_version": "1"},
         "contributions": [contribution],
     }), encoding="utf-8")
     return package_dir
@@ -239,16 +239,16 @@ def test_selected_entrypoint_supports_relative_imports_without_sys_path_pollutio
             from .helpers import ORIGIN
 
             class TestEffector(Effector):
-                def __init__(self, *, parameters, resource_root): pass
                 plugin_type = "relative"
 
-                def __init__(self, *, parameters, resource_root):
+                def __init__(self, **kwargs):
+                    super().__init__(**kwargs)
                     self.origin = ORIGIN
 
                 def setup(self):
                     pass
 
-                def execute(self, command):
+                def execute(self, action_id, confidence=None):
                     pass
 
                 def quiesce(self):
@@ -290,9 +290,8 @@ def test_selected_entrypoint_executes_validated_source_path(tmp_path):
 
             class TestEffector(Effector):
                 origin = "validated-python-source"
-                def __init__(self, *, parameters, resource_root): pass
                 def setup(self): pass
-                def execute(self, command): pass
+                def execute(self, action_id, confidence=None): pass
                 def quiesce(self): pass
                 def teardown(self): pass
             """
@@ -332,9 +331,11 @@ def test_nested_entrypoint_supports_parent_relative_import(tmp_path):
             from ..protocol import ORIGIN
 
             class NestedEffector(Effector):
-                def __init__(self, *, parameters, resource_root): self.origin = ORIGIN
+                def __init__(self, **kwargs):
+                    super().__init__(**kwargs)
+                    self.origin = ORIGIN
                 def setup(self): pass
-                def execute(self, command): pass
+                def execute(self, action_id, confidence=None): pass
                 def quiesce(self): pass
                 def teardown(self): pass
             """
@@ -401,9 +402,8 @@ def test_removed_registration_api_is_rejected(tmp_path):
 
             @register_plugin(Effector)
             class TestEffector(Effector):
-                def __init__(self, *, parameters, resource_root): pass
                 def setup(self): pass
-                def execute(self, command): pass
+                def execute(self, action_id, confidence=None): pass
                 def quiesce(self): pass
                 def teardown(self): pass
             """
@@ -449,9 +449,9 @@ def test_constructor_failure_retains_successfully_loaded_code(tmp_path):
             from omnibci.sdk import Effector
 
             class TestEffector(Effector):
-                def __init__(self, *, parameters, resource_root): raise RuntimeError("constructor failed")
+                def __init__(self, **kwargs): raise RuntimeError("constructor failed")
                 def setup(self): pass
-                def execute(self, command): pass
+                def execute(self, action_id, confidence=None): pass
                 def quiesce(self): pass
                 def teardown(self): pass
             """

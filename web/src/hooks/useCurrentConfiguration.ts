@@ -13,7 +13,8 @@ function currentFromBinding(binding: ModuleActivation["bindings"][number]): Curr
     configurationVersion: binding.configuration_version,
     requiresProcessingInputReview: binding.kind === "decoder" && !binding.processing_input, plugin: selectionKey(binding.selection), name: "",
     parameters: structuredClone(binding.parameters), processingInput: binding.processing_input
-      ? { ...structuredClone(binding.processing_input), outputs: structuredClone(binding.processing_input.outputs ?? []) } : null };
+      ? { ...structuredClone(binding.processing_input), outputs: structuredClone(binding.processing_input.outputs ?? []) } : null,
+    targetMapping: binding.target_mapping ? structuredClone(binding.target_mapping) : null };
 }
 
 export function currentBindings(module: ConfigurationModule, entries: Record<string, CurrentPluginConfiguration>,
@@ -31,7 +32,8 @@ export function currentBindings(module: ConfigurationModule, entries: Record<str
     if (!value?.selection) return [];
     return [{ slot, selection: structuredClone(value.selection), parameters: normalizedParameters(value.parameters, value.schema),
       ...(value.configurationVersion === undefined ? {} : { configuration_version: value.configurationVersion }),
-      ...(slot === "processing.decoder" ? { processing_input: structuredClone(value.processingInput) } : {}) }];
+      ...(slot === "processing.decoder" ? { processing_input: structuredClone(value.processingInput) } : {}),
+      ...(slot === "actuation.effector" && value.targetMapping ? { target_mapping: structuredClone(value.targetMapping) } : {}) }];
   });
 }
 

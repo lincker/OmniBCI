@@ -17,6 +17,8 @@ import logging
 import numpy as np
 import pytest
 
+from omnibci.domain.ports.algorithm import Prediction
+from omnibci.domain.ports.paradigm import Paradigm
 from omnibci.infrastructure.stimulation.stimulator import Stimulator
 
 
@@ -86,7 +88,7 @@ class TestStimulatorStart:
             return_value=mock_loop,
         ):
             asyncio.run(s.start_async())
-        mock_paradigm.setup.assert_called_once_with(renderer=mock_renderer, trigger=mock_trigger)
+        mock_paradigm.setup.assert_called_once_with(mock_renderer, mock_trigger)
 
     def test_render_loop_started(self):
         s, mock_renderer, mock_paradigm, _, mock_loop = _make_stimulator()
@@ -137,7 +139,7 @@ class TestStimulatorStart:
     @pytest.mark.parametrize("observed_hz", [60.0, 59.94])
     def test_nominal_display_rate_matches_logs_and_does_not_requery_on_trial(self, observed_hz, caplog):
         s, mock_renderer, mock_paradigm, _, mock_loop = _make_stimulator()
-        s._payload_schemas = {"trial": {"type": "object", "properties": {}, "additionalProperties": False}}
+        s._trial_schema = {"type": "object", "properties": {}, "additionalProperties": False}
         mock_paradigm.required_refresh_rate_hz = 60.0
         mock_renderer.refresh_rate_hz.return_value = observed_hz
         with caplog.at_level(logging.INFO, logger="omnibci.infrastructure.stimulation.render_loop"):
@@ -191,9 +193,8 @@ class TestStimulatorPresent:
         s.paradigm = MagicMock()
         s.paradigm.present_trial.return_value = None
         s.paradigm.present_result.return_value = None
-        s._payload_schemas = {name: {"type": "object", "properties": {key: {"type": "integer"}},
-                                    "required": [key], "additionalProperties": False}
-                              for name, key in (("trial", "event_id"), ("result", "target_id"))}
+        s._trial_schema = {"type": "object", "properties": {"event_id": {"type": "integer"}},
+                           "required": ["event_id"], "additionalProperties": False}
         return s, s.paradigm
 
     def test_present_trial_delegates(self):
@@ -203,8 +204,36 @@ class TestStimulatorPresent:
 
     def test_present_result_delegates(self):
         s, mock_paradigm = self._started()
-        s.present_result({"target_id": 3})
-        mock_paradigm.present_result.assert_called_once_with({"target_id": 3})
+        pred = Prediction(3, confidence=0.85)
+        s.present_result(pred)
+        mock_paradigm.present_result.assert_called_once_with(pred)
+
+    def test_present_result_rejects_non_prediction(self):
+        s, mock_paradigm = self._started()
+        with pytest.raises(TypeError, match="Prediction"):
+            s.present_result({"target_id": 3})
+        mock_paradigm.present_result.assert_not_called()
+
+    def test_open_loop_paradigm_inherits_noop_present_result(self):
+        from pathlib import Path
+
+        class OpenLoopParadigm(Paradigm):
+            def setup(self, renderer, trigger) -> None:
+                self.capabilities = (renderer, trigger)
+
+            def present_trial(self, parameters) -> None:
+                self.last_trial = parameters
+
+            def render_frame(self, elapsed_seconds: float) -> None:
+                self.last_frame = elapsed_seconds
+
+            def is_presenting(self) -> bool:
+                return False
+
+        s = Stimulator(settings_snapshot={})
+        s.paradigm = OpenLoopParadigm(parameters={}, resource_root=Path("."))
+        s.present_result(Prediction(1, confidence=0.9))
+        assert s.is_presenting is False
 
     def test_present_trial_requires_paradigm(self):
         s = Stimulator(settings_snapshot={})
@@ -214,7 +243,7 @@ class TestStimulatorPresent:
     def test_present_result_requires_paradigm(self):
         s = Stimulator(settings_snapshot={})
         with pytest.raises(RuntimeError, match="not been initialized"):
-            s.present_result(0)
+            s.present_result(Prediction(0))
 
 
 class TestStimulatorReadiness:
@@ -306,9 +335,9 @@ def make_owner(monkeypatch, failures=()):
     paradigm = SimpleNamespace(**{name: operation('paradigm.' + name) for name in
         ('teardown', 'render_frame', 'present_trial', 'present_result')})
 
-    def setup(*, renderer, trigger):
-        assert renderer is owner._renderer
-        assert trigger is owner.trigger
+    def setup(renderer_arg, trigger_arg):
+        assert renderer_arg is owner._renderer
+        assert trigger_arg is owner.trigger
         operation('paradigm.setup')()
 
     paradigm.setup = setup
@@ -409,6 +438,7 @@ def test_blocked_callback_retains_resources_until_it_returns(monkeypatch):
     failures = []
 
     def blocked_frame(elapsed_seconds):
+        assert isinstance(elapsed_seconds, float)
         entered.set()
         assert release.wait(2)
 
@@ -447,17 +477,37 @@ def test_no_trigger_uses_complete_explicit_lifecycle():
 
 def test_public_capabilities_exclude_host_lifecycle():
     from omnibci import sdk
+    from omnibci.domain.ports.acquisition import TriggerOutput
+    from omnibci.domain.ports.renderer import RenderSurface
     assert not hasattr(sdk, 'Renderer')
-    assert not hasattr(sdk.RenderSurface, 'initialize')
-    assert not hasattr(sdk.RenderSurface, 'end_frame')
-    assert not hasattr(sdk.TriggerOutput, 'setup')
-    assert not hasattr(sdk.TriggerOutput, 'teardown')
+    assert not hasattr(sdk, 'RenderSurface')
+    assert not hasattr(sdk, 'TriggerOutput')
+    assert not hasattr(RenderSurface, 'initialize')
+    assert not hasattr(RenderSurface, 'end_frame')
+    assert not hasattr(TriggerOutput, 'setup')
+    assert not hasattr(TriggerOutput, 'teardown')
 
 
-@pytest.mark.parametrize('missing', ['setup', 'teardown'])
-def test_trigger_cannot_omit_lifecycle(missing):
+def test_trigger_provides_default_lifecycle_hooks():
+    from pathlib import Path
+    from omnibci.sdk import TriggerEmitter
+
+    class MinimalTrigger(TriggerEmitter):
+        def send(self, event_id: int) -> None:
+            pass
+
+        def clear(self) -> None:
+            pass
+
+    trigger = MinimalTrigger(parameters={}, resource_root=Path("."))
+    assert trigger.setup() is None
+    assert trigger.teardown() is None
+
+
+@pytest.mark.parametrize('missing', ['send', 'clear'])
+def test_trigger_cannot_omit_required_methods(missing):
     from omnibci.domain.ports.acquisition import TriggerEmitter
-    methods = {name: lambda *args: None for name in ('setup', 'teardown', 'send', 'clear') if name != missing}
+    methods = {name: lambda *args: None for name in ('send', 'clear') if name != missing}
     with pytest.raises(TypeError, match='abstract'):
         type('IncompleteTrigger', (TriggerEmitter,), methods)()
 
@@ -491,3 +541,24 @@ def test_false_lifecycle_result_cannot_claim_success(monkeypatch, operation):
     with pytest.raises(TypeError, match='must return None'):
         asyncio.run(owner.start_async())
     assert calls[-1] == 'renderer.shutdown'
+
+
+def test_async_render_frame_fails_setup_before_opening_renderer(monkeypatch):
+    owner, calls, _, _, _, paradigm = make_owner(monkeypatch)
+
+    async def async_frame(frame):
+        return None
+
+    paradigm.render_frame = async_frame
+    with pytest.raises(TypeError, match='synchronous'):
+        asyncio.run(owner.start_async())
+    assert calls == []
+
+
+def test_non_none_render_frame_return_cleans_up_owned_resources(monkeypatch):
+    owner, calls, _, _, _, paradigm = make_owner(monkeypatch)
+    paradigm.render_frame = lambda frame: False
+    with pytest.raises(TypeError, match='must return None'):
+        asyncio.run(owner.start_async())
+    assert 'renderer.end_frame' not in calls
+    assert calls[-4:] == ['paradigm.teardown', 'trigger.clear', 'trigger.teardown', 'renderer.shutdown']

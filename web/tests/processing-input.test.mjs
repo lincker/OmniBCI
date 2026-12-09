@@ -573,3 +573,53 @@ test("reconnecting with unchanged configuration revisions refreshes channels via
     assert.equal(previewShown(view), false, "Late preview from previous source is discarded");
   });
 });
+
+test("decoder requirements display optional min_sample_rate when declared", async () => {
+  await withInput(async (view) => {
+    assert.match(text(view.tree), /Minimum sample rate: 200\.5 Hz/);
+  }, { requirements: { ...channelRequirements, min_sample_rate: 200.5 } });
+
+  await withInput(async (view) => {
+    assert.doesNotMatch(text(view.tree), /Minimum sample rate/);
+  }, { requirements: channelRequirements });
+});
+
+test("generated placeholder channel names bind by row index instead of positional channel IDs", async () => {
+  const generatedSource = {
+    source_id: "scan45",
+    sample_rate: 250,
+    trigger_row_index: 2,
+    provenance: "user-declared",
+    connection_id: "connection-scan45",
+    channels: [
+      { channel_id: "channel-0", index: 0, name: "CH1", signal_type: "unknown", name_provenance: "generated" },
+      { channel_id: "channel-1", index: 1, name: "CH2", signal_type: "unknown", name_provenance: "generated" },
+    ],
+  };
+  await withInput(async (view, calls) => {
+    assert.equal(button(view, "Use plugin defaults").props.disabled, true);
+    assert.equal(button(view, "Preview mapping").props.disabled, false);
+    await click(view, "Use CH2 only");
+    assert.deepEqual(view.props.value, {
+      schema_version: 2,
+      outputs: [{ name: "CH2", source_channel_index: 1 }],
+    });
+    await click(view, "Use all channels");
+    await change(view, "Input 1 type", "eeg", "select");
+    assert.deepEqual(view.props.value, {
+      schema_version: 2,
+      outputs: [
+        { name: "CH1", source_channel_index: 0, signal_type: "eeg" },
+        { name: "CH2", source_channel_index: 1 },
+      ],
+    });
+    assert.equal(calls.change.some((item) => item.outputs.some((row) => "source_channel_id" in row)), false);
+  }, { value: mapping(), descriptor: generatedSource, requirements: { default_names: ["CH1"] } });
+
+  await withInput(async (view) => {
+    assert.equal(button(view, "Preview mapping").props.disabled, true);
+  }, {
+    value: { schema_version: 2, outputs: [{ name: "CH1", source_channel_id: "channel-0" }] },
+    descriptor: generatedSource,
+  });
+});

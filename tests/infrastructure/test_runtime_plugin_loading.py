@@ -81,8 +81,12 @@ def test_schema_version_requires_migration_before_loading():
 
 
 def _output_binding(slot, kind, alias):
+    from omnibci.domain.target_mapping import TargetMapping
     descriptor = PluginCatalog().resolve_selection(kind, builtin_selection(kind, alias))
-    return ProfileBinding(slot, kind, None, descriptor.selection, {}).to_dict()
+    return ProfileBinding(
+        slot, kind, None, descriptor.selection, {},
+        target_mapping=TargetMapping() if kind == "effector" else None,
+    ).to_dict()
 
 
 def test_selected_paradigm_loads_without_borrowing_hardware():
@@ -117,8 +121,9 @@ def test_stimulation_without_selected_trigger_starts_and_clears_without_hardware
     asyncio.run(stimulator.start_async())
     create_renderer.assert_called_once_with("moderngl")
     loop.run_async.assert_awaited_once()
-    assert paradigm.setup.call_args.kwargs["renderer"] is renderer
-    assert isinstance(paradigm.setup.call_args.kwargs["trigger"], TriggerEmitter)
+    setup_renderer, setup_trigger = paradigm.setup.call_args.args
+    assert setup_renderer is renderer
+    assert isinstance(setup_trigger, TriggerEmitter)
     renderer.shutdown.assert_called_once()
     assert stimulator.trigger is None
 
@@ -153,7 +158,8 @@ def test_selected_effector_keeps_host_revision_private():
     actuator.setup()
     assert not hasattr(actuator.effector, "module_revision")
     assert actuator._settings_snapshot["CONFIG.module_revisions"]["actuation"] == "selected-revision"
-    actuator.execute({"target_id": 1})
+    from omnibci.domain.ports.effector import ActionCommand
+    actuator.execute(ActionCommand(action_id="move_up"))
     actuator.teardown()
     assert actuator.effector is None
 
@@ -161,7 +167,7 @@ def test_selected_effector_keeps_host_revision_private():
 def test_trigger_constructor_does_not_receive_host_revision(monkeypatch):
     selected = _output_binding("stimulation.trigger", "trigger", "neuroscan_scan45_trigger")
     descriptor = PluginCatalog().resolve_selection("trigger", builtin_selection("trigger", "neuroscan_scan45_trigger"))
-    assert descriptor.package.domain == "acquisition"
+    assert not hasattr(descriptor.package, "domain")
     monkeypatch.setattr(sys, "platform", "win32")
     loader = Mock()
     load_configured_plugin(prepared_snapshot({"PLUGINS.bindings": [selected], "CONFIG.module_revisions": {

@@ -386,7 +386,7 @@ def _make_trig_app(monkeypatch, *, clear_error=False, render_error=False, setup_
             steps.append("renderer-shutdown")
 
     class Paradigm:
-        def setup(self, *, renderer, trigger):
+        def setup(self, renderer, trigger):
             if setup_error:
                 raise RuntimeError("paradigm initialization failed")
         def render_frame(self, elapsed_seconds):

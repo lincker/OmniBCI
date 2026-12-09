@@ -17,6 +17,7 @@ from omnibci.application.ports.ipc_port import ACTUATION_PEER
 from omnibci.application.ports.output_process import ActuationProcess
 from omnibci.application.services.command_result_service import request_command_async
 from omnibci.application.services.output_session import OutputSession
+from omnibci.domain.classification import MAX_SAFE_TARGET_ID
 from omnibci.shared.events import Event, EventType
 
 logger = logging.getLogger(__name__)
@@ -24,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 class ActuationAppService(OutputSession[ActuationProcess]):
     role = ACTUATION_PEER
-    _VALID_ACK_STATUSES = frozenset({"ok", "superseded", "stale", "cancelled"})
+    _VALID_ACK_STATUSES = frozenset({"ok", "superseded", "stale", "cancelled", "unmapped"})
     _enabled_connection = None
     _activation = None
     _settled_connection = None
@@ -257,7 +258,7 @@ class ActuationAppService(OutputSession[ActuationProcess]):
             "code": code if isinstance(code, str) and code else "UNKNOWN",
             "source": fault.get("source") if isinstance(fault.get("source"), str) else None,
             "command_id": fault.get("command_id") if isinstance(fault.get("command_id"), str) else None,
-            "target_id": target_id if type(target_id) is int else None,
+            "target_id": target_id if type(target_id) is int and 0 <= target_id <= MAX_SAFE_TARGET_ID else None,
             "message": fault.get("message") if isinstance(fault.get("message"), str) else None,
             "quarantined": quarantined,
             "session": session,

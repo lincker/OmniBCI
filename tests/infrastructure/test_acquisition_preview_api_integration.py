@@ -9,6 +9,7 @@ import pytest
 
 from omnibci.application.services.acquisition_service import AcquisitionAppService
 from omnibci.application.services.command_result_service import CommandResultBroker
+from omnibci.domain.ports.acquisition import SourceChunk
 from omnibci.infrastructure.acquisition.acquisition import AcquisitionCommand, AcquisitionRuntime
 from omnibci.infrastructure.acquisition.preview_cache import PreviewCache
 from omnibci.infrastructure.acquisition.preview_channel import PreviewChannel
@@ -82,7 +83,7 @@ async def test_real_capture_round_trip_preserves_selected_values_and_main_stream
         assert started.status_code == 200, started.text
         capture_id = started.json()["data"]["capture_id"]
         raw = np.array([[0, 2**60, 3], [4, 5, 6], [0, 7, 0]], dtype=np.int64)
-        await source.input.put(raw)
+        await source.input.put(SourceChunk(samples=raw[:-1].copy(), events=raw[-1].copy()))
         async with asyncio.timeout(2):
             while not cache.read(capture_id)["chunks"]:
                 await asyncio.sleep(0.01)
@@ -100,7 +101,9 @@ async def test_real_capture_round_trip_preserves_selected_values_and_main_stream
         assert data["original_shape"] == [3, 3] and data["sample_start"] == 1
         assert isinstance(data["timestamp_ns"], str)
         assert data["descriptor"] is None
-        np.testing.assert_array_equal(main.get_nowait().raw_data, raw)
+        delivered_first = main.get_nowait()
+        np.testing.assert_array_equal(delivered_first.samples, raw[:-1])
+        np.testing.assert_array_equal(delivered_first.events, raw[-1])
         assert source.is_streaming
         missing = await asyncio.to_thread(client.get, "/api/v1/acquisition/preview/chunks/99", params=params)
         assert missing.status_code == 404
@@ -164,7 +167,7 @@ async def test_automatic_rolling_preview_retains_latest_chunks_without_changing_
         expected = [frame.copy() for frame in frames]
         async with asyncio.timeout(10):
             for sequence, frame in enumerate(frames):
-                await source.input.put(frame)
+                await source.input.put(SourceChunk(samples=frame[:-1].copy(), events=frame[-1].copy()))
                 while cache.read(capture_id, sequence)["chunk"] is None:
                     await asyncio.sleep(0.005)
 
@@ -191,7 +194,7 @@ async def test_automatic_rolling_preview_retains_latest_chunks_without_changing_
         delayed = asyncio.get_running_loop().create_future()
         with monkeypatch.context() as delivery:
             delivery.setattr(cache, "accept", delayed.set_result)
-            await source.input.put(frames[-1].copy())
+            await source.input.put(SourceChunk(samples=frames[-1][:-1].copy(), events=frames[-1][-1].copy()))
             payload = await asyncio.wait_for(delayed, 2)
             await runtime._on_stop_stream()
             stopped = await asyncio.to_thread(client.get, "/api/v1/acquisition/preview", params=params)
@@ -212,11 +215,13 @@ async def test_automatic_rolling_preview_retains_latest_chunks_without_changing_
         for sequence, original in enumerate(expected):
             delivered = main.get_nowait()
             assert delivered.sequence_id == sequence
-            np.testing.assert_array_equal(delivered.raw_data, original)
+            np.testing.assert_array_equal(delivered.samples, original[:-1])
+            np.testing.assert_array_equal(delivered.events, original[-1])
             np.testing.assert_array_equal(frames[sequence], original)
         last = main.get_nowait()
         assert last.sequence_id == 40
-        np.testing.assert_array_equal(last.raw_data, expected[-1])
+        np.testing.assert_array_equal(last.samples, expected[-1][:-1])
+        np.testing.assert_array_equal(last.events, expected[-1][-1])
         assert main.empty()
 
         await runtime._on_start_stream()

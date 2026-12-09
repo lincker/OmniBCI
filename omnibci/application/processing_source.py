@@ -69,7 +69,7 @@ def validate_source_binding(snapshot, metadata):
     if expected_rate is not None and expected_rate != info.sample_rate:
         raise ValueError(f"Configured sample rate {expected_rate} differs from source rate {info.sample_rate}")
     expected_rows = snapshot.get("ACQUISITION.channel_count")
-    if expected_rows is not None and expected_rows != info.output_row_count:
+    if expected_rows is not None and expected_rows != info.signal_channel_count + 1:
         raise ValueError("Source channel count differs from the selected acquisition profile")
 
 

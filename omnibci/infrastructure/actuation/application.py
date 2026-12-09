@@ -15,7 +15,8 @@ loaded Effector plugin. Differences from stimulation:
     the server's link watchdog treats inbound silence past the timeout as
     LINK_LOST, so a dialled-in peer must keep talking;
   - validation rejects only the malformed intent with INVALID_COMMAND before
-    enqueue. If execute() raises, the node pauses device commands, cancels
+    enqueue. A target without a bound action is acked with status="unmapped"
+    and never reaches the device. If execute() raises, the node pauses device commands, cancels
     queued intents, and emits an ActuationFault with code COMMAND_FAILED.
     The controller quarantines the affected actuation session.
   - SettleActuation waits for any active command to finish and calls quiesce()
@@ -249,10 +250,20 @@ class Actuation(OutputNodeHost):
                 make_actuation_ack(command, status="stale"),
             ))
             return
+        device_command = self.actuator.device_command(payload)
+        if device_command is None:
+            # Unbound targets are expected operator choices, not device faults.
+            logger.info("Command id=%s target_id=%s has no bound action", command.command_id, target)
+            self._publish_command_outcome(Event(
+                EventType.ActuationAck,
+                make_actuation_ack(command, status="unmapped",
+                                   message=f"No action is bound to target_id {target}"),
+            ))
+            return
         try:
             self._outputs_settled = False
             self._execution_task = asyncio.create_task(
-                self._call_device(self.actuator.execute, payload),
+                self._call_device(self.actuator.execute, device_command),
             )
             await await_owned(self._execution_task)
             reply = Event(EventType.ActuationAck,

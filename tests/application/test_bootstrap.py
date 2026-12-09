@@ -513,7 +513,7 @@ async def test_bootstrap_shares_pinned_plugin_selection_between_status_and_engin
             profiles.repository.save_module(profiles.propose(module, [
                 binding for binding in bindings if binding["slot"].startswith(f"{module}.")
             ], settings=profiles.default_module_settings(module)), expected_revision=None)
-        assert container.acquisition_service._device_metadata() == ("OmniBCI.neuroscan_scan45_reader/default@0.1.0", None, None)
+        assert container.acquisition_service._device_metadata() == ("omnibci.neuroscan_scan45_reader/default@0.1.0", None, None)
         with patch("omnibci.application.services.engine_service.Thread"):
             await container.engine_service.handle_start_engine(StartEngineCommand())
         snapshot = builder.call_args.kwargs["settings_snapshot"]
@@ -990,7 +990,6 @@ def test_configured_market_is_published_by_real_lifespan_and_installs_disabled(m
     key = _configure_market(monkeypatch, tmp_path)
     archive = package_archive(tmp_path).read_bytes()
     index = _index(archive)
-    index["packages"][0]["domain"] = "actuation"
     index["packages"][0]["contributions"] = [{"id": "output", "kind": "effector"}]
     app = create_app()
     with TestClient(app) as client:

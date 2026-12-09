@@ -30,9 +30,7 @@ def _write_package(root: Path, directory="device", *, publisher="acme",
     location.mkdir(parents=True)
     package = {
         "id": "device", "publisher": publisher, "version": version,
-        "api_version": "1", "domain": {"acquisition": "acquisition", "trigger": "stimulation",
-            "filter": "processing", "epoch_detector": "processing", "decoder": "processing",
-            "effector": "actuation", "paradigm": "stimulation"}[(contributions or [_contribution()])[0]["kind"]],
+        "api_version": "1",
         **(package_fields or {}),
     }
     document = {
@@ -226,10 +224,9 @@ def test_v2_effector_can_be_loaded_from_exact_selection(tmp_path):
     (location / "driver.py").write_text(
         "from omnibci.domain.ports.effector import Effector\n"
         "class Driver(Effector):\n"
-        "    def __init__(self, *, parameters, resource_root): pass\n"
         "    def setup(self): pass\n"
         "    def teardown(self): pass\n"
-        "    def execute(self, command): self.command = command\n"
+        "    def execute(self, action_id, confidence=None): self.command = (action_id, confidence)\n"
         "    def quiesce(self): pass\n",
         encoding="utf-8",
     )
@@ -238,10 +235,10 @@ def test_v2_effector_can_be_loaded_from_exact_selection(tmp_path):
     )
 
     instance = PluginLoader.instantiate(descriptor, Effector, parameters={})
-    instance.execute({"target_id": 2})
+    instance.execute("move_up", 0.5)
 
     assert isinstance(instance, Effector)
-    assert instance.command == {"target_id": 2}
+    assert instance.command == ("move_up", 0.5)
 
 
 
@@ -276,7 +273,7 @@ def test_manifest_rejects_removed_plugin_type_field(tmp_path):
 
 def test_duplicate_package_version_is_ambiguous_across_categories(tmp_path):
     _write_package(tmp_path, "source")
-    _write_package(tmp_path, "trigger", contributions=[_contribution("trigger", "trigger")], package_fields={"domain": "acquisition"})
+    _write_package(tmp_path, "trigger", contributions=[_contribution("trigger", "trigger")])
     catalog = _catalog(PluginRoot(tmp_path, "user", 0))
 
     for category, contribution in (("acquisition", "reader"), ("trigger", "trigger")):

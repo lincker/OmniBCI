@@ -195,13 +195,46 @@ class IpcRuntime:
         host = settings[f"{role.upper()}.server_ip"]
         port = settings[f"{role.upper()}.server_port"]
         managed = settings[f"{role.upper()}.auto_spawn"]
-        identity = None if managed else PeerIdentity(role, revision, snapshot.get("CONFIG.engine_revision"),
-            generation, operation, bindings_fingerprint(snapshot["PLUGINS.bindings"], role))
+        if managed:
+            expected_contents = None
+            identity = None
+        else:
+            bindings = snapshot.get("PLUGINS.bindings")
+            if not isinstance(bindings, list):
+                raise ValueError("External peer requires pinned PLUGINS.bindings")
+            expected_slots = {
+                item["slot"] for item in bindings
+                if isinstance(item, dict) and isinstance(item.get("slot"), str)
+                and item["slot"].split(".", 1)[0] == role
+            }
+            if not expected_slots:
+                raise ValueError(f"External {role} peer requires at least one pinned plugin binding")
+            raw_expected = snapshot.get("PLUGINS.expected_content_sha256")
+            if not isinstance(raw_expected, dict) or any(not isinstance(slot, str) for slot in raw_expected):
+                raise ValueError("External peer requires PLUGINS.expected_content_sha256 for every selected slot")
+            expected_contents = {
+                slot: digest for slot, digest in raw_expected.items()
+                if slot.split(".", 1)[0] == role
+            }
+            if set(expected_contents) != expected_slots:
+                raise ValueError("PLUGINS.expected_content_sha256 must match every selected slot for this role")
+            identity = PeerIdentity(
+                role, revision, snapshot.get("CONFIG.engine_revision"),
+                generation, operation, bindings_fingerprint(bindings, role),
+                expected_content_sha256=expected_contents,
+            )
         options = {"identity": identity, "record_execution": self._record_execution}
         watchdog = settings.get("ACTUATION.watchdog_timeout_s") if role == ACTUATION else None
         config = (actuation_peer_config(host, port, watchdog, **options) if role == ACTUATION
                   else stimulation_peer_config(host, port, **options))
-        await self._ensure(role, config, (generation, operation, revision, host, port, managed, watchdog), identity)
+        expected_key = (
+            tuple(sorted(expected_contents.items())) if isinstance(expected_contents, dict) else None
+        )
+        await self._ensure(
+            role, config,
+            (generation, operation, revision, host, port, managed, watchdog, expected_key),
+            identity,
+        )
 
     async def ensure_peer_ready(self, role, snapshot):
         await asyncio.wrap_future(self.submit(self._prepare_peer(role, snapshot)))

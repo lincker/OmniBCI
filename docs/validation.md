@@ -13,9 +13,17 @@ Three GitHub Actions workflows guard repository changes:
     executes the unit and headless suite (`not gui and not hardware and not integration`),
     builds a release wheel, force-reinstalls it over the editable checkout, and runs
     [check_installed_wheel.py](../.github/scripts/check_installed_wheel.py) under
-    `python -I`. That isolated smoke check verifies all 13 built-in Plugin API v1
-    contributions across all seven kinds, the 18 canonical `omnibci.sdk` exports, the
-    `omnibci-plugin` entry point (`validate` and deterministic `package` against
+    `python -I`. That isolated smoke check requires all 13 built-in Plugin API v1
+    contributions across all seven kinds, the canonical `omnibci.sdk` exports defined in
+    [plugin-api-v1.md](plugin-api-v1.md#2-public-export-inventory),
+    PEP 561 `py.typed`, isolated `omnibci.sdk` import without server/device/render
+    modules, type-hint resolution on the 7 role ABCs, external `mypy` static type
+    checking on a copied [decoder.py](../examples/decoder_plugin/decoder.py) outside
+    the checkout, full isolated `pytest` replay of the self-contained 7-role 1.0
+    compatibility fixture
+    ([test_sdk_v1_compatibility_fixture.py](../tests/infrastructure/test_sdk_v1_compatibility_fixture.py))
+    using the archived ZIP and original 1.0 Profile files, the `omnibci-plugin` entry
+    point (`validate` and deterministic `package` against
     [examples/decoder_plugin](../examples/decoder_plugin)), Engine and module settings
     defaults, all 321 Classic40 SSVEP frame-pack entries, 11 Command10 SSVEP label
     textures, and 10 synthetic Command10 FBCCA target predictions. Build release wheels
@@ -82,13 +90,21 @@ The automated suites verify the following contracts:
   `settings.toml` with atomic writes and rollback on failure; direct application of
   current module configurations without requiring saved Profiles; and explicit runtime
   snapshots isolated from subsequent disk edits or pending restart-only Server settings.
-- **Plugin API v1 and development snapshots**: one unified catalog across all seven
-  contribution kinds (`acquisition`, `decoder`, `filter`, `epoch_detector`, `paradigm`,
-  `trigger`, `effector`); static ZIP validation and deterministic source packaging
-  without executing plugin code; host-owned preparation and execution-history receipts;
-  and isolated `omnibci-plugin develop` hosts that defer console interrupt signals in
-  managed children to host shutdown, remove clean run directories, and retain artifacts
-  only when shutdown is unconfirmed.
+- **Plugin API v1, 1.0 compatibility fixture, and cross-OS/peer execution**: one unified
+  catalog across all seven contribution kinds (`acquisition`, `decoder`, `filter`,
+  `epoch_detector`, `paradigm`, `trigger`, `effector`); static ZIP validation, AST import
+  checking, and deterministic source packaging without executing plugin code; cross-OS
+  static install/enable/Profile workflows with pre-import `platforms`, `engines.omnibci`,
+  and PEP 440 `[package.requires]` checks on the executing node; recursive `"format": "path"`
+  resolution and readable `package_id@version` execution logs; controller-pinned
+  `content_sha256` verification before import and at peer handshake; the archived
+  hardware-free 7-role 1.0 compatibility fixture
+  ([compat-kit-1.0.0.zip](../tests/fixture/plugin_sdk_v1/compat-kit-1.0.0.zip) and
+  [test_sdk_v1_compatibility_fixture.py](../tests/infrastructure/test_sdk_v1_compatibility_fixture.py))
+  exercising waiting, `Prediction`, early `Abstention`, mapped `Effector.execute(action_id, confidence)` delivery, and
+  `omnibci >=1.1,<2` pre-import rejection; and isolated `omnibci-plugin develop` hosts
+  that defer console interrupt signals in managed children to host shutdown, remove clean
+  run directories, and retain artifacts only when shutdown is unconfirmed.
 - **Engine, IPC, and module lifecycles**: independent Acquisition, Processing,
   Stimulation, and Actuation start/stop transitions; lifespan dual-root OS
   controller/worker locks (`config_root` and `plugin_root`) with post-crash
@@ -112,6 +128,14 @@ Authoritative specifications live in [architecture.md](architecture.md),
 [plugin-api-v1.md](plugin-api-v1.md), [plugin-manifest.md](plugin-manifest.md),
 [plugin-development.md](plugin-development.md),
 [frontend-separation.md](frontend-separation.md), and [desktop.md](desktop.md).
+
+## 1.x release replay and evidence checklist
+
+For `1.0` and every subsequent `1.x` release, verify and record the following before tagging:
+
+1. **Automated CI matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`)**: Confirm `headless` (including installed-wheel `check_installed_wheel.py` with external `mypy` and isolated 7-role 1.0 fixture replay against the unchanged [compat-kit-1.0.0.zip](../tests/fixture/plugin_sdk_v1/compat-kit-1.0.0.zip) and archived 1.0 Profile files in [profiles/](../tests/fixture/plugin_sdk_v1/profiles/)), `integration`, `frontend`, `architecture`, `contract.yml`, and `desktop.yml` all pass on the target commit.
+2. **Release evidence to record**: Commit SHA / host build version, tested OS/architecture for each run, the verified wheel and `compat-kit-1.0.0.zip` SHA-256 digests, and any cross-node execution check results.
+3. **Physical hardware and display observations**: Record the tested EEG amplifier, trigger interface, actuator device, monitor model, and nominal display refresh mode separately. Any timing or physical onset claim requires independent optical or electrical measurement; keep unavailable platform or hardware observations visibly pending rather than inferred from headless runs.
 
 ## Performance and physical-device checks
 

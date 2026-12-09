@@ -21,9 +21,11 @@ import moderngl as mgl
 import glfw
 
 from omnibci.domain.ports.renderer import (
-    Color, Rect, TextureHandle,
+    ColorLike, RectLike, TextureHandle, coerce_color, coerce_rect,
 )
-from omnibci.infrastructure.stimulation.ui.window import window_refresh_rate_hz
+from omnibci.infrastructure.stimulation.ui.window import (
+    window_refresh_rate_hz, window_viewport_size,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -192,6 +194,11 @@ class ModernGLRenderer:
         self._ensure_open()
         return glfw.window_should_close(self._window)
 
+    @property
+    def viewport_size(self) -> tuple[int, int]:
+        self._ensure_open()
+        return window_viewport_size(self._window)
+
     def refresh_rate_hz(self) -> float | None:
         self._ensure_open()
         return window_refresh_rate_hz(self._window)
@@ -249,15 +256,17 @@ class ModernGLRenderer:
 
     # ── Drawing ─────────────────────────────────────────────────────────────
 
-    def clear(self, color: Color = Color(0.0, 0.0, 0.0)) -> None:
+    def clear(self, color: ColorLike = (0.0, 0.0, 0.0, 1.0)) -> None:
         self._ensure_open()
-        self._ctx.clear(color.r, color.g, color.b, color.a)
+        resolved = coerce_color(color)
+        self._ctx.clear(resolved.r, resolved.g, resolved.b, resolved.a)
 
-    def draw_texture(self, handle: TextureHandle, rect: Rect) -> None:
+    def draw_texture(self, handle: TextureHandle, rect: RectLike) -> None:
         self._check_handle(handle)
         if handle not in self._textures:
             raise ValueError("Texture handle has been released")
-        x, y, w, h = rect.x, rect.y, rect.w, rect.h
+        resolved_rect = coerce_rect(rect)
+        x, y, w, h = resolved_rect.x, resolved_rect.y, resolved_rect.w, resolved_rect.h
         verts = np.array([
             x,     y,     0.0, 0.0,   # bottom-left
             x + w, y,     1.0, 0.0,   # bottom-right
@@ -269,9 +278,11 @@ class ModernGLRenderer:
         self._prog_tex["uTexture"].value = 0
         self._vao_tex.render(mgl.TRIANGLES)
 
-    def draw_rect(self, rect: Rect, color: Color) -> None:
+    def draw_rect(self, rect: RectLike, color: ColorLike) -> None:
         self._ensure_open()
-        x, y, w, h = rect.x, rect.y, rect.w, rect.h
+        resolved_rect = coerce_rect(rect)
+        resolved_color = coerce_color(color)
+        x, y, w, h = resolved_rect.x, resolved_rect.y, resolved_rect.w, resolved_rect.h
         verts = np.array([
             x,     y,
             x + w, y,
@@ -279,5 +290,7 @@ class ModernGLRenderer:
             x,     y + h,
         ], dtype=np.float32)
         self._vbo_col.write(verts.tobytes())
-        self._prog_col["uColor"].value = (color.r, color.g, color.b, color.a)
+        self._prog_col["uColor"].value = (
+            resolved_color.r, resolved_color.g, resolved_color.b, resolved_color.a,
+        )
         self._vao_col.render(mgl.TRIANGLES)

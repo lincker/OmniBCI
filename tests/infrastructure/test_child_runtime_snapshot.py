@@ -42,7 +42,7 @@ def _snapshot(key, revision="a" * 64):
         snapshot["PLUGINS.bindings"][0].update({
             "parameters": {},
             "slot": "stimulation.paradigm", "kind": "paradigm",
-            "selection": {"package_id": "OmniBCI.classic40SSVEP",
+            "selection": {"package_id": "omnibci.classic40_ssvep",
                           "contribution_id": "default", "version": "0.1.0"},
             "configuration_version": 1, "profile_revision": 0,
         })
@@ -110,7 +110,7 @@ def test_snapshot_transport_and_revision_restart(monkeypatch, tmp_path, module, 
     assert factory.call_count == 1
     spawned = factory.call_args.kwargs
     if component == "Stimulation":
-        assert manager.current_paradigm == "OmniBCI.classic40SSVEP/default@0.1.0"
+        assert manager.current_paradigm == "omnibci.classic40_ssvep/default@0.1.0"
     else:
         assert manager.current_effector == "test.effector/default@1.0.0"
     assert pickle.loads(pickle.dumps(spawned["kwargs"])) == {

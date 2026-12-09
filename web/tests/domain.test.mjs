@@ -77,7 +77,7 @@ test("stimulation running before engine reports waitingForEngine until engine_li
       engine: { data: { running: engineLinked, acquisition_alive: false, processor_alive: false, stimulation_connected: engineLinked, actuation_connected: false }, error: null },
       acquisition: { data: null, error: null, readPending: false, stopReadPending: false },
       stimulation: {
-        data: { active: true, connected: true, engine_linked: engineLinked, process_alive: true, paradigm: "OmniBCI.classic40SSVEP/default" },
+        data: { active: true, connected: true, engine_linked: engineLinked, process_alive: true, paradigm: "omnibci.classic40_ssvep/default" },
         error: null,
       },
       actuation: { data: null, error: null, readPending: false, stopReadPending: false },
@@ -96,9 +96,9 @@ test("stimulation running before engine reports waitingForEngine until engine_li
         module: "stimulation",
         revision: "rev-1",
         settings: {},
-        bindings: [{ slot: "stimulation.paradigm", kind: "paradigm", selection: { package_id: "OmniBCI.classic40SSVEP", contribution_id: "default", version: "0.1.0" }, parameters: {} }],
+        bindings: [{ slot: "stimulation.paradigm", kind: "paradigm", selection: { package_id: "omnibci.classic40_ssvep", contribution_id: "default", version: "0.1.0" }, parameters: {} }],
       },
-      bindings: [{ slot: "stimulation.paradigm", selection: { package_id: "OmniBCI.classic40SSVEP", contribution_id: "default", version: "0.1.0" }, parameters: {} }],
+      bindings: [{ slot: "stimulation.paradigm", selection: { package_id: "omnibci.classic40_ssvep", contribution_id: "default", version: "0.1.0" }, parameters: {} }],
       entries: {},
       settings: {},
       changed: false,
@@ -171,7 +171,7 @@ test("deriveModuleState covers acquisition, processing, and independent output a
       label: "acquisition streaming blocks disconnect until stop reading and flags restartNeeded when edited",
       input: baseInput({
         name: "acquisition",
-        bindings: [{ slot: "acquisition.source", selection: { package_id: "OmniBCI.file_reader", contribution_id: "default", version: "0.1.0" }, parameters: { data_file_path: "/a.cnt" } }],
+        bindings: [{ slot: "acquisition.source", selection: { package_id: "omnibci.file_reader", contribution_id: "default", version: "0.1.0" }, parameters: { data_file_path: "/a.cnt" } }],
         changed: true,
       }),
       expect: {
@@ -189,7 +189,7 @@ test("deriveModuleState covers acquisition, processing, and independent output a
       label: "processing missing epoch detector explains missing detector and disables stop when idle",
       input: baseInput({
         name: "processing",
-        bindings: [{ slot: "processing.decoder", selection: { package_id: "OmniBCI.classic40_cca", contribution_id: "default", version: "0.1.0" }, parameters: {} }],
+        bindings: [{ slot: "processing.decoder", selection: { package_id: "omnibci.classic40_cca", contribution_id: "default", version: "0.1.0" }, parameters: {} }],
       }),
       expect: {
         startLabel: "run.startProcessing",
@@ -204,7 +204,7 @@ test("deriveModuleState covers acquisition, processing, and independent output a
       input: baseInput({
         name: "stimulation",
         stimulation: { data: { active: false, connected: true, engine_linked: false, process_alive: false, paradigm: null }, error: null },
-        bindings: [{ slot: "stimulation.paradigm", selection: { package_id: "OmniBCI.classic40SSVEP", contribution_id: "default", version: "0.1.0" }, parameters: {} }],
+        bindings: [{ slot: "stimulation.paradigm", selection: { package_id: "omnibci.classic40_ssvep", contribution_id: "default", version: "0.1.0" }, parameters: {} }],
         settings: { stimulation: { "STIMULATION.auto_spawn": false } },
       }),
       expect: {
@@ -219,7 +219,7 @@ test("deriveModuleState covers acquisition, processing, and independent output a
       label: "external actuation not connected offers Prepare external actuation when effector is selected",
       input: baseInput({
         name: "actuation",
-        bindings: [{ slot: "actuation.effector", selection: { package_id: "OmniBCI.log_effector", contribution_id: "default", version: "0.1.0" }, parameters: {} }],
+        bindings: [{ slot: "actuation.effector", selection: { package_id: "omnibci.log_effector", contribution_id: "default", version: "0.1.0" }, parameters: {} }],
         settings: { actuation: { "ACTUATION.auto_spawn": false } },
       }),
       expect: {
@@ -273,15 +273,15 @@ test("preflight report flags missing recording paths and treats unconfigured act
     bindingsByModule: {
       acquisition: [{
         slot: "acquisition.source",
-        selection: { package_id: "OmniBCI.file_reader", contribution_id: "default", version: "0.1.0" },
+        selection: { package_id: "omnibci.file_reader", contribution_id: "default", version: "0.1.0" },
         parameters: { data_file_path: "   " },
       }],
       processing: [
-        { slot: "processing.decoder", selection: { package_id: "OmniBCI.classic40_cca", contribution_id: "default", version: "0.1.0" }, parameters: {} },
-        { slot: "processing.epoch_detector", selection: { package_id: "OmniBCI.epoch", contribution_id: "default", version: "0.1.0" }, parameters: {} },
+        { slot: "processing.decoder", selection: { package_id: "omnibci.classic40_cca", contribution_id: "default", version: "0.1.0" }, parameters: {} },
+        { slot: "processing.epoch_detector", selection: { package_id: "omnibci.epoch", contribution_id: "default", version: "0.1.0" }, parameters: {} },
       ],
       stimulation: [
-        { slot: "stimulation.paradigm", selection: { package_id: "OmniBCI.classic40SSVEP", contribution_id: "default", version: "0.1.0" }, parameters: {} },
+        { slot: "stimulation.paradigm", selection: { package_id: "omnibci.classic40_ssvep", contribution_id: "default", version: "0.1.0" }, parameters: {} },
       ],
       actuation: [],
     },
@@ -291,7 +291,7 @@ test("preflight report flags missing recording paths and treats unconfigured act
     t,
   });
 
-  assert.equal(recordingPathMissing({ selection: { package_id: "OmniBCI.file_reader" }, parameters: { data_file_path: "" } }), true);
+  assert.equal(recordingPathMissing({ selection: { package_id: "omnibci.file_reader" }, parameters: { data_file_path: "" } }), true);
   assert.equal(report.requiredCount, 3);
   assert.equal(report.readyCount, 2);
   assert.equal(report.allReady, false);
@@ -338,4 +338,12 @@ test("domain validators run without loading React components, hooks, or CSS modu
     ),
     [t("processing.uniqueNames")],
   );
+
+  const pathSchema = {
+    type: "object",
+    properties: { data_file_path: { type: "string", title: "Recording path", format: "path" } },
+  };
+  assert.deepEqual(schemaErrors(pathSchema, { data_file_path: "" }, t), []);
+  assert.deepEqual(schemaErrors(pathSchema, { data_file_path: "data/run.cnt" }, t), []);
+  assert.match(schemaErrors(pathSchema, { data_file_path: "   \t" }, t)[0], /whitespace/);
 });

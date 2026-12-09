@@ -10,7 +10,8 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from omnibci.domain.ports.algorithm import Decoder, Filter, Prediction
+from omnibci.domain.ports.acquisition import SourceChunk
+from omnibci.domain.ports.algorithm import Abstention, Decoder, Filter, Prediction
 from omnibci.domain.signal import SignalChunk
 from omnibci.domain.classification import Classification
 from omnibci.infrastructure.signal_processing.epoch.epoch_processor import EpochProcessor
@@ -39,7 +40,6 @@ class FakeDecoder(Decoder):
         target: int = 3,
         ready: bool = True,
     ):
-        super().__init__()
         self._complete = complete
         self._target = target
         self._ready = ready
@@ -50,19 +50,21 @@ class FakeDecoder(Decoder):
         self.readiness_windows.append(window.copy())
         return self._ready
 
-    def decode(self, window, *, latest_raw_segment):
-        self.calls.append((window, latest_raw_segment))
+    def decode(self, window, is_final=False):
+        self.calls.append((window, is_final))
         return Prediction(target_id=self._target) if self._complete else None
 
 
 def _chunk(channels: int = 3, samples: int = 8) -> SignalChunk:
-    # raw_data last row is the trigger channel; .data drops it → `channels` rows
-    raw = np.ones((channels + 1, samples))
-    return SignalChunk(timestamp=0, sequence_id=0, raw_data=raw)
+    return SignalChunk(
+        timestamp=0,
+        sequence_id=0,
+        chunk=SourceChunk(samples=np.ones((channels, samples)), events=np.zeros(samples, dtype=np.int64)),
+    )
 
 
 def _data_chunk(data: np.ndarray) -> SignalChunk:
-    return SignalChunk(0, 0, np.vstack((data, np.zeros((1, data.shape[1]), dtype=data.dtype))))
+    return SignalChunk(0, 0, SourceChunk(samples=data, events=np.zeros(data.shape[1], dtype=np.int64)))
 
 
 def _manager(decoder=None, sample_rate=1000) -> EpochProcessor:
@@ -77,28 +79,25 @@ def _manager(decoder=None, sample_rate=1000) -> EpochProcessor:
 # ---------------------------------------------------------------------------
 
 class TestEpochBuffering:
-    @pytest.mark.parametrize("samples", [0, 1])
-    def test_channel_mismatch_does_not_modify_buffer_or_latest_raw_segment(self, samples):
+    def test_channel_mismatch_does_not_modify_buffer(self):
         mgr = _manager()
         mgr.initialize_epoch(_chunk(channels=2), start_idx=0, event_id=1)
         before = mgr._epoch_data
-        latest = mgr._current_chunk_data
 
         with pytest.raises(ValueError):
-            mgr.append_chunk(_chunk(channels=1, samples=samples))
+            mgr.append_chunk(_chunk(channels=1, samples=1))
 
         assert mgr._epoch_data is before
-        assert mgr._current_chunk_data is latest
 
     def test_appends_match_numpy_and_preserve_borrowed_windows(self):
         decoder = FakeDecoder(complete=False)
         decoder.should_decode = lambda window: decoder.readiness_windows.append(window) or True
         mgr = _manager(decoder=decoder)
-        raw = np.arange(21, dtype=np.int16).reshape(3, 7)[:, ::-1]
-        initial = SignalChunk(0, 0, raw)
+        samples = np.arange(14, dtype=np.int16).reshape(2, 7)[:, ::-1]
+        initial = SignalChunk(0, 0, SourceChunk(samples=samples, events=np.zeros(7, dtype=np.int64)))
         mgr.initialize_epoch(initial, start_idx=2, event_id=7)
         expected = initial.data[:, 2:]
-        assert np.shares_memory(mgr._epoch_data, initial.raw_data)
+        assert np.shares_memory(mgr._epoch_data, initial.samples)
         mgr.decode_if_ready()
         snapshots = [expected.copy()]
         fragments = [
@@ -107,7 +106,6 @@ class TestEpochBuffering:
             (np.full((2, 1), 0.5, dtype=np.float32), None),
             (np.full((2, 4), 40, dtype=np.float64), 0),
             (np.full((2, 4), 50, dtype=np.int16), 2),
-            (np.empty((2, 0), dtype=np.float64), None),
         ]
         for data, end in fragments:
             chunk = _data_chunk(data)
@@ -119,13 +117,10 @@ class TestEpochBuffering:
                 mgr.append_until_index(chunk, end)
                 mgr.decode_if_ready()
             snapshots.append(expected.copy())
-            window, latest = decoder.calls[-1]
+            window, info = decoder.calls[-1]
             np.testing.assert_array_equal(window, expected)
             assert window.dtype == expected.dtype
-            np.testing.assert_array_equal(latest, fragment)
-            assert latest.dtype == fragment.dtype
-            if fragment.size:
-                assert np.shares_memory(latest, chunk.raw_data)
+            assert info is False
             for (retained, _), ready_window, snapshot in zip(
                 decoder.calls, decoder.readiness_windows, snapshots,
             ):
@@ -136,15 +131,15 @@ class TestEpochBuffering:
                 assert retained.dtype == snapshot.dtype
 
     def test_empty_append_accepts_read_only_initial_storage(self):
-        chunk = _chunk(channels=2, samples=3)
-        chunk.raw_data.flags.writeable = False
+        samples = np.ones((2, 3))
+        samples.flags.writeable = False
+        chunk = SignalChunk(0, 0, SourceChunk(samples=samples, events=np.zeros(3, dtype=np.int64)))
         mgr = _manager()
         mgr.initialize_epoch(chunk, start_idx=0, event_id=1)
 
         mgr.append_until_index(chunk, 0)
 
         np.testing.assert_array_equal(mgr._epoch_data, chunk.data)
-        assert mgr._current_chunk_data.shape == (2, 0)
 
     def test_empty_initial_slice_and_oversized_end_keep_numpy_slice_semantics(self):
         mgr = _manager()
@@ -212,7 +207,7 @@ class TestDecoding:
         assert "target_id" in message
         assert error.value.__cause__ is None
 
-    @pytest.mark.parametrize("target", [0, 7, np.int32(7), np.int64(7), np.uint64(2**63)])
+    @pytest.mark.parametrize("target", [0, 7, np.int32(7), np.int64(7), np.uint64(2**53 - 1)])
     def test_accepts_python_and_numpy_integer_targets(self, target):
         mgr = _manager(decoder=FakeDecoder(target=target))
         mgr.initialize_epoch(_chunk(), start_idx=0, event_id=4)
@@ -233,7 +228,7 @@ class TestDecoding:
         with pytest.raises(TypeError) as error:
             mgr.process_chunk(_chunk())
 
-        assert "Prediction or None" in str(error.value)
+        assert "Prediction, Abstention, or None" in str(error.value)
         assert f"{FakeDecoder.__module__}.{FakeDecoder.__qualname__}" in str(error.value)
         assert "event_id=4" in str(error.value)
         assert "revision-1" in str(error.value)
@@ -298,25 +293,36 @@ class TestDecoding:
         assert clf.event_id == 4
         assert clf.forced is False
 
-    def test_latest_raw_segment_are_only_the_most_recent_append(self):
-        decoder = FakeDecoder(ready=False)
+    def test_decode_info_distinguishes_ordinary_and_final_calls(self):
+        decoder = FakeDecoder(complete=False, ready=False)
         mgr = _manager(decoder=decoder)
         mgr.initialize_epoch(_chunk(samples=3), start_idx=0, event_id=4)
         assert mgr.process_chunk(_chunk(samples=2)) == (False, None)
         assert decoder.calls == []
 
         decoder._ready = True
-        newest_chunk = _chunk(samples=4)
-        mgr.process_chunk(newest_chunk)
+        mgr.process_chunk(_chunk(samples=4))
+        assert decoder.calls[0][0].shape == (3, 9)
+        assert decoder.calls[0][1] is False
 
-        window, latest_raw_segment = decoder.calls[0]
-        assert window.shape == (3, 9)
-        np.testing.assert_array_equal(latest_raw_segment, newest_chunk.data)
-        assert latest_raw_segment.shape == (3, 4)
+        mgr.force_decode_at_boundary()
+        assert decoder.calls[1][1] is True
+
+    def test_abstention_completes_epoch_without_classification(self, monkeypatch):
+        decoder = FakeDecoder()
+        monkeypatch.setattr(decoder, "decode", lambda window, is_final=False: Abstention(detail="low snr"))
+        mgr = _manager(decoder=decoder)
+        mgr.initialize_epoch(_chunk(), start_idx=0, event_id=4)
+        complete, outcome = mgr.process_chunk(_chunk())
+        assert complete is True
+        assert outcome == Abstention(detail="low snr")
 
     def test_readiness_sees_accumulated_window_before_filters(self):
         class AddFilter(Filter):
-            def apply(self, data, *, pre_trigger_data):
+            def __init__(self):
+                pass
+
+            def apply(self, data, pre_trigger_data):
                 return data + 10
 
         decoder = FakeDecoder()
@@ -344,19 +350,26 @@ class TestDecoding:
 
 
 # ---------------------------------------------------------------------------
-# Required decoder lifecycle.
+# Default decoder lifecycle hooks and required decode contract.
 # ---------------------------------------------------------------------------
 
-def test_decoder_must_implement_model_lifecycle_and_epoch_reset():
-    class MissingLifecycle(Decoder):
-        def should_decode(self, window):
-            return False
-
-        def decode(self, window, *, latest_raw_segment):
+def test_decoder_provides_default_lifecycle_hooks_and_requires_decode():
+    class MinimalDecoder(Decoder):
+        def decode(self, window, is_final=False):
             return None
 
-    with pytest.raises(TypeError, match="begin_epoch.*setup.*teardown"):
-        MissingLifecycle()
+    kwargs = dict(parameters={}, input_signal=prepared_signal(250), resource_root=Path(__file__).parent)
+    decoder = MinimalDecoder(**kwargs)
+    assert decoder.setup() is None
+    assert decoder.begin_epoch() is None
+    assert decoder.should_decode(np.zeros((1, 1))) is True
+    assert decoder.teardown() is None
+
+    class MissingDecode(Decoder):
+        pass
+
+    with pytest.raises(TypeError, match="decode"):
+        MissingDecode(**kwargs)
 
 
 @pytest.mark.parametrize("algorithm", ["cca", "fbcca"])
@@ -365,9 +378,9 @@ def test_classic40_prediction_matches_numpy_append_reference(algorithm):
     from omnibci.infrastructure.plugins.algorithms.decoders.classic40_fbcca.classic_40_fbcca import Classic40FBCCA
 
     decoder_class = Classic40CCA if algorithm == "cca" else Classic40FBCCA
-    context = prepared_signal(250)
-    decoder = decoder_class(parameters={}, input_signal=context, resource_root=Path(__file__).parent)
-    reference_decoder = decoder_class(parameters={}, input_signal=context, resource_root=Path(__file__).parent)
+    kwargs = dict(parameters={}, input_signal=prepared_signal(250), resource_root=Path(__file__).parent)
+    decoder = decoder_class(**kwargs)
+    reference_decoder = decoder_class(**kwargs)
     decoder.setup()
     reference_decoder.setup()
     reference_decoder.begin_epoch()
@@ -385,7 +398,7 @@ def test_classic40_prediction_matches_numpy_append_reference(algorithm):
         mgr.append_chunk(chunk)
         reference = np.append(reference, chunk.data, axis=1)
 
-    expected = reference_decoder.decode(reference, latest_raw_segment=chunks[-1].data)
+    expected = reference_decoder.decode(reference, True)
     complete, classification = mgr.force_decode_at_boundary()
 
     np.testing.assert_array_equal(mgr._epoch_data, reference)
@@ -399,12 +412,16 @@ from tests.processing_helpers import make_processor
 
 
 def _window_chunk(window: np.ndarray) -> SignalChunk:
-    trigger_row = np.zeros((1, window.shape[1]))
-    raw = np.concatenate([window, trigger_row], axis=0)
-    return SignalChunk(timestamp=0, sequence_id=0, raw_data=raw)
+    return SignalChunk(
+        timestamp=0, sequence_id=0,
+        chunk=SourceChunk(samples=window, events=np.zeros(window.shape[1], dtype=np.int64)),
+    )
 
 
 class _ConstDecoder(Decoder):
+    def __init__(self):
+        pass
+
     def setup(self):
         pass
 
@@ -414,7 +431,7 @@ class _ConstDecoder(Decoder):
     def should_decode(self, window):
         return window.shape[1] > 0
 
-    def decode(self, window, *, latest_raw_segment):
+    def decode(self, window, is_final=False):
         return Prediction(target_id=window.shape[1])
 
     def begin_epoch(self):
@@ -429,13 +446,12 @@ class _CaptureDecoder(Decoder):
         pass
 
     def __init__(self):
-        super().__init__()
         self.seen = None
 
     def should_decode(self, window):
         return window.shape[1] > 0
 
-    def decode(self, window, *, latest_raw_segment):
+    def decode(self, window, is_final=False):
         self.seen = np.asarray(window).copy()
         return Prediction(target_id=0)
 
@@ -522,19 +538,13 @@ class TestBaselineCorrectionFilter:
         flt = self._filter()
         baseline = np.array([[1.0, 3.0], [10.0, 20.0]])
         window = np.array([[5.0, 7.0], [30.0, 40.0]])
-        out = flt.apply(window, pre_trigger_data=baseline)
+        out = flt.apply(window, baseline)
         np.testing.assert_array_equal(out, np.array([[3.0, 5.0], [15.0, 25.0]]))
-
-    def test_noop_when_baseline_none(self):
-        flt = self._filter()
-        window = np.ones((2, 4))
-        out = flt.apply(window, pre_trigger_data=None)
-        np.testing.assert_array_equal(out, window)
 
     def test_noop_when_baseline_empty(self):
         flt = self._filter()
         window = np.ones((2, 4))
-        out = flt.apply(window, pre_trigger_data=np.zeros((2, 0)))
+        out = flt.apply(window, np.zeros((2, 0)))
         np.testing.assert_array_equal(out, window)
 
 

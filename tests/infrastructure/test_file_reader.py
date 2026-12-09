@@ -10,8 +10,11 @@ import mne
 import numpy as np
 import pytest
 
+from omnibci.application.plugin_management.identity import PluginSelection
 from omnibci.application.source_checkpoint import checkpoint_for_restore
-from omnibci.domain.ports.acquisition import SignalSource, SourceCheckpoint
+from omnibci.domain.ports.acquisition import SignalSource, SourceCheckpoint, SourceChunk
+from omnibci.infrastructure.plugin_management.catalog import PluginCatalog
+from omnibci.infrastructure.plugin_management.loader import PluginLoader
 from omnibci.infrastructure.plugins.acquisition.file.reader import FileReader
 
 _CNT_FIXTURE = Path(__file__).parents[1] / "fixture" / "train.cnt"
@@ -25,15 +28,18 @@ class _FakeAdapter:
     trigger_mode = "events"
     resume_mode = "restart-only"
 
-    def __init__(self, total_samples: int = 1000, channels: int = 9):
-        self.data = np.arange(total_samples * channels).reshape(channels, total_samples)
+    def __init__(self, total_samples: int = 1000, channels: int = 8):
+        self.samples = np.arange(total_samples * channels, dtype=np.float64).reshape(channels, total_samples)
+        self.events = np.zeros(total_samples, dtype=np.int64)
         self.closed = False
         self.read_calls = []
 
     async def read_chunk(self, start: int, end: int):
         self.read_calls.append((start, end))
-        sl = self.data[:, start:end]
-        return sl if sl.shape[1] > 0 else None
+        sl = self.samples[:, start:end]
+        if sl.shape[1] == 0:
+            return None
+        return SourceChunk(samples=sl, events=self.events[start:end])
 
     async def close(self):
         self.closed = True
@@ -50,13 +56,16 @@ class _CheckpointFakeAdapter:
     resume_mode = "restart-only"
 
     def __init__(self, _path):
-        self.data = np.arange(22).reshape(2, 11)
+        self.samples = np.arange(22, dtype=np.float64).reshape(2, 11)
+        self.events = np.arange(11, dtype=np.int64)
         self.read_calls = []
 
     async def read_chunk(self, start, end):
         self.read_calls.append((start, end))
-        chunk = self.data[:, start:end]
-        return chunk if chunk.shape[1] else None
+        sl = self.samples[:, start:end]
+        if not sl.shape[1]:
+            return None
+        return SourceChunk(samples=sl, events=self.events[start:end])
 
     async def close(self):
         pass
@@ -99,8 +108,8 @@ def test_file_reader_uses_explicit_path_and_chunk_size(tmp_path):
     assert reader._chunk_size == 37
     assert reader.file_pointer == 0
     assert reader.reader_adapter is None
-    with pytest.raises(TypeError, match="parameters"):
-        FileReader()
+    with pytest.raises(TypeError):
+        FileReader({})
 
 
 class TestFileReaderLifecycle:
@@ -181,7 +190,9 @@ class TestFileReaderLifecycle:
 
     def test_observation_returns_adapter_metadata_without_a_layout(self):
         r = self._reader()
-        assert _run(r.observe()).native_text == "fake-device"
+        with pytest.raises(NotImplementedError):
+            _run(r.observe())
+        assert r.native_metadata() == "fake-device"
 
 
 def test_cnt_metadata_preserves_native_info_before_output_channel_selection(monkeypatch):
@@ -198,11 +209,23 @@ def test_cnt_metadata_preserves_native_info_before_output_channel_selection(monk
     assert "signal_channel_count" not in adapter.get_metadata()
     descriptor = adapter.describe_output()
     assert [channel.name for channel in descriptor.channels] == ["C3"]
-    assert descriptor.output_row_count == adapter.data.shape[0] == 2
-    assert descriptor.sample_rate == 500
+    assert descriptor.signal_channel_count == adapter.samples.shape[0] == 1
+    assert adapter.events.shape == (10,) and adapter.events.dtype == np.int64
+    assert descriptor.sample_rate == 500.0
 
     adapter._metadata = "Native information is display text, not structured input."
     assert adapter.describe_output() == descriptor
+
+
+def test_cnt_metadata_preserves_fractional_sample_rate(monkeypatch):
+    from omnibci.infrastructure.plugins.acquisition.file.adapter import CNTReaderAdapter
+
+    raw = mne.io.RawArray(np.zeros((2, 10)), mne.create_info(["C3", "C4"], 1925.926, "eeg"))
+    monkeypatch.setattr(mne.io, "read_raw_cnt", lambda **kwargs: raw)
+    adapter = CNTReaderAdapter("fractional.cnt")
+    descriptor = adapter.describe_output()
+    assert isinstance(descriptor.sample_rate, float)
+    assert descriptor.sample_rate == pytest.approx(1925.926)
 
 
 def test_resume_delivers_every_sample_once_and_manual_start_resets(reader_factory):
@@ -213,24 +236,28 @@ def test_resume_delivers_every_sample_once_and_manual_start_resets(reader_factor
         chunks = [await first.read_chunk(), await first.read_chunk()]
         await first.stop_stream()
         checkpoint = first.checkpoint()
-        assert checkpoint.state["next_sample"] == 8
+        assert checkpoint["state"]["next_sample"] == 8
         await first.disconnect()
 
         resumed = reader_factory()
         await resumed.connect()
         resumed.restore_checkpoint(checkpoint)
-        checkpoint.state["next_sample"] = 0
+        checkpoint["state"]["next_sample"] = 0
         await resumed.start_stream()
         chunks.append(await resumed.read_chunk())
-        assert chunks[-1].shape[1] == 3
+        assert chunks[-1].samples.shape[1] == 3
         assert resumed.file_pointer == 11
         assert await resumed.read_chunk() is None
-        assert resumed.checkpoint().state["next_sample"] == 11
-        np.testing.assert_array_equal(np.concatenate(chunks, axis=1), _CheckpointFakeAdapter(None).data)
+        assert resumed.checkpoint()["state"]["next_sample"] == 11
+        expected = _CheckpointFakeAdapter(None)
+        np.testing.assert_array_equal(np.concatenate([c.samples for c in chunks], axis=1), expected.samples)
+        np.testing.assert_array_equal(np.concatenate([c.events for c in chunks]), expected.events)
 
         await resumed.start_stream()
         assert resumed.file_pointer == 0
-        np.testing.assert_array_equal(await resumed.read_chunk(), _CheckpointFakeAdapter(None).data[:, :4])
+        first_restarted = await resumed.read_chunk()
+        np.testing.assert_array_equal(first_restarted.samples, expected.samples[:, :4])
+        np.testing.assert_array_equal(first_restarted.events, expected.events[:4])
 
     asyncio.run(scenario())
 
@@ -261,7 +288,7 @@ def test_cancelled_read_does_not_advance_cursor(reader_factory, monkeypatch, dur
         with pytest.raises(asyncio.CancelledError):
             await task
         assert reader.file_pointer == 0
-        assert reader.checkpoint().state["next_sample"] == 0
+        assert reader.checkpoint()["state"]["next_sample"] == 0
 
     asyncio.run(scenario())
 
@@ -310,13 +337,16 @@ def test_identity_survives_path_alias_and_chunk_size_change(reader_factory):
         resumed = reader_factory(alias)
         resumed._chunk_size = 2
         await resumed.connect()
-        restored = checkpoint_for_restore(previous, resumed.checkpoint())
+        from dataclasses import asdict
+
+        restored = checkpoint_for_restore(SourceCheckpoint(**previous), SourceCheckpoint(**resumed.checkpoint()))
         assert restored is not None
-        resumed.restore_checkpoint(restored)
+        resumed.restore_checkpoint(asdict(restored))
         await resumed.start_stream()
         next_chunk = await resumed.read_chunk()
-        np.testing.assert_array_equal(delivered, _CheckpointFakeAdapter(None).data[:, :4])
-        np.testing.assert_array_equal(next_chunk, _CheckpointFakeAdapter(None).data[:, 4:6])
+        expected = _CheckpointFakeAdapter(None)
+        np.testing.assert_array_equal(delivered.samples, expected.samples[:, :4])
+        np.testing.assert_array_equal(next_chunk.samples, expected.samples[:, 4:6])
 
     asyncio.run(scenario())
 
@@ -352,7 +382,7 @@ def test_checkpoint_rejects_malformed_or_out_of_range_data(reader_factory, field
         reader = reader_factory()
         await reader.connect()
         checkpoint = deepcopy(reader.checkpoint())
-        checkpoint.state[field] = value
+        checkpoint["state"][field] = value
         with pytest.raises(ValueError):
             reader.restore_checkpoint(checkpoint)
 
@@ -370,10 +400,10 @@ def test_non_checkpoint_sources_use_none_and_reject_restore():
         async def stop_stream(self): return None
         async def disconnect(self): return None
 
-    source = LiveSource()
+    source = LiveSource(parameters={}, resource_root=Path("."))
     assert source.checkpoint() is None
     with pytest.raises(NotImplementedError):
-        source.restore_checkpoint(SourceCheckpoint(resource_id="file", resource_revision="rev", state={}))
+        source.restore_checkpoint({"resource_id": "file", "resource_revision": "rev", "state": {}})
 
 
 @pytest.mark.integration
@@ -385,25 +415,27 @@ def test_real_cnt_lifecycle_and_first_chunk():
             assert await reader.connect() is None
             assert reader.reader_adapter is not None
             assert type(reader.reader_adapter).__name__ == "CNTReaderAdapter"
-            metadata = await reader.observe()
-            assert isinstance(metadata.native_text, str)
-            assert "sfreq: 1000.0 Hz" in metadata.native_text
-            assert "Annotations" in metadata.native_text
-            descriptor = metadata.signal_info
+            descriptor = await reader.observe()
+            native_text = reader.native_metadata()
+            assert isinstance(native_text, str)
+            assert "sfreq: 1000.0 Hz" in native_text
+            assert "Annotations" in native_text
             assert descriptor.signal_channel_count == 9
-            assert descriptor.output_row_count == 10
-            assert descriptor.sample_rate == 1000
+            assert not hasattr(descriptor, "output_row_count")
+            assert descriptor.sample_rate == 1000.0
             assert [channel.unit for channel in descriptor.channels] == ["V"] * 9
-            assert metadata.native_event == "annotations"
-            assert metadata.provenance == "file-reported"
+            assert reader.trigger_mode == "events"
+            assert reader.provenance == "file-reported"
             assert reader.file_pointer == 0
 
             assert await reader.start_stream() is None
             assert reader._is_streaming is True
 
             chunk = await reader.read_chunk()
-            assert chunk.shape == (10, 100)
-            assert np.isfinite(chunk).all()
+            assert isinstance(chunk, SourceChunk)
+            assert chunk.samples.shape == (9, 100)
+            assert chunk.events.shape == (100,) and chunk.events.dtype == np.int64
+            assert np.isfinite(chunk.samples).all()
             assert reader.file_pointer == 100
             with pytest.raises(RuntimeError, match="Stop"):
                 await reader.observe()
@@ -434,12 +466,15 @@ def test_file_reader_resolves_relative_paths_against_config_root_not_cwd(tmp_pat
         decoy.parent.mkdir(parents=True)
         decoy.write_bytes(content)
 
+    descriptor = PluginCatalog().resolve_selection(
+        "acquisition", PluginSelection("omnibci.file_reader", "default", "0.1.0"),
+    )
     monkeypatch.setenv("OMNIBCI_CONFIG_DIR", str(config_dir))
     for launch_dir in (cwd_a, cwd_b):
         monkeypatch.chdir(launch_dir)
-        reader = FileReader(
+        reader = PluginLoader.instantiate(
+            descriptor, SignalSource,
             parameters={"data_file_path": "recordings/subject.cnt"},
-            resource_root=Path(__file__).parent,
         )
         assert Path(reader.file_path) == expected_file.resolve()
         assert Path(reader.file_path).read_bytes() == b"expected-config-recording"
@@ -449,8 +484,8 @@ def test_file_reader_resolves_relative_paths_against_config_root_not_cwd(tmp_pat
     absolute_file.parent.mkdir(parents=True)
     absolute_file.write_bytes(b"direct-absolute")
     monkeypatch.chdir(cwd_a)
-    absolute_reader = FileReader(
+    absolute_reader = PluginLoader.instantiate(
+        descriptor, SignalSource,
         parameters={"data_file_path": str(absolute_file)},
-        resource_root=Path(__file__).parent,
     )
     assert Path(absolute_reader.file_path) == absolute_file.resolve()

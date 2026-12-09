@@ -10,14 +10,58 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 from math import isfinite
-from typing import Any, Literal, Protocol
+from pathlib import Path
+from types import MappingProxyType
+from typing import Literal, Protocol
 
-from numpy import typing as npt
+import numpy as np
 
-from omnibci.domain.signal_info import SignalInfo, name
+from omnibci.domain.signal_info import MAX_SAFE_INT, SignalInfo, name
+
+_EMPTY_PARAMETERS: Mapping[str, object] = MappingProxyType({})
 
 
-@dataclass(frozen=True, kw_only=True)
+def _init_plugin_fields(
+    instance: object,
+    parameters: Mapping[str, object],
+    resource_root: Path,
+) -> None:
+    if not isinstance(parameters, Mapping):
+        raise TypeError("parameters must be a mapping")
+    if not isinstance(resource_root, Path):
+        raise TypeError("resource_root must be a pathlib.Path")
+    instance.parameters = dict(parameters)
+    instance.resource_root = resource_root
+
+
+@dataclass(frozen=True, slots=True)
+class SourceChunk:
+    """One transferred acquisition block of mapped signal samples and event codes."""
+
+    samples: np.ndarray
+    events: np.ndarray
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.samples, np.ndarray) or isinstance(self.samples, np.ma.MaskedArray):
+            raise TypeError("samples must be a numpy.ndarray")
+        if not isinstance(self.events, np.ndarray) or isinstance(self.events, np.ma.MaskedArray):
+            raise TypeError("events must be a numpy.ndarray")
+        if self.samples.ndim != 2 or self.samples.shape[0] < 1 or self.samples.shape[1] < 1:
+            raise ValueError("samples must be a nonempty 2D array with shape (channels, samples)")
+        if self.samples.dtype.kind not in ("i", "u", "f") or self.samples.dtype.itemsize > 8:
+            raise ValueError(f"Unsupported sample dtype: {self.samples.dtype}")
+        if self.events.ndim != 1 or self.events.shape != (self.samples.shape[1],):
+            raise ValueError("events must be a 1D array matching samples.shape[1]")
+        if self.events.dtype.kind not in ("i", "u") or self.events.dtype.itemsize > 8:
+            raise ValueError(f"Unsupported event dtype: {self.events.dtype}")
+        raw_events = np.asarray(self.events)
+        if raw_events.dtype.kind == "i" and int(raw_events.min()) < 0:
+            raise ValueError("events must be non-negative")
+        if raw_events.dtype.itemsize == 8 and int(raw_events.max()) > MAX_SAFE_INT:
+            raise ValueError(f"events must not exceed {MAX_SAFE_INT}")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class SourceObservation:
     native_text: str
     signal_info: SignalInfo | None
@@ -39,7 +83,7 @@ class SourceObservation:
             raise ValueError("A valid SignalInfo requires layout_error=None")
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class SourceCheckpoint:
     resource_id: str
     resource_revision: str
@@ -80,34 +124,52 @@ def _validate_json(value):
 class SignalSource(ABC):
     """A source owns its transport; the host owns lifecycle state and read ordering."""
 
+    parameters: dict[str, object]
+    resource_root: Path
+    provenance: Literal["device-reported", "file-reported", "protocol-defined", "user-declared"] = "user-declared"
+
+    def __init__(
+        self,
+        *,
+        parameters: Mapping[str, object] = _EMPTY_PARAMETERS,
+        resource_root: Path = Path("."),
+    ) -> None:
+        """Store validated parameters and package directory; stateless sources may omit overriding this."""
+        _init_plugin_fields(self, parameters, resource_root)
+
     @property
     @abstractmethod
     def trigger_mode(self) -> Literal["events", "level"]:
         """Fixed normalization mode, available immediately without I/O."""
 
     @property
-    @abstractmethod
     def resume_mode(self) -> Literal["restart-only", "live-current", "checkpoint"]:
-        """Fixed resume policy; live-current may lose samples during a pause."""
+        """Fixed resume policy; defaults to restart-only."""
+        return "restart-only"
 
     @abstractmethod
     async def connect(self) -> None:
         """Connect successfully or raise; cleanup must tolerate partial setup."""
 
     @abstractmethod
-    async def observe(self) -> SourceObservation:
-        """Inspect a connected, stopped source with no pending read."""
+    async def observe(self) -> SignalInfo:
+        """Inspect a connected, stopped source with no pending read; raise ValueError on invalid layout."""
+
+    def native_metadata(self) -> str:
+        """Return cached raw device or file diagnostic text without new device I/O."""
+        return ""
 
     @abstractmethod
     async def start_stream(self) -> None:
         """Start delivery; a prior observation is not required."""
 
     @abstractmethod
-    async def read_chunk(self) -> npt.NDArray[Any] | None:
-        """Transfer a nonempty real matrix with a final event row, or None at EOF.
+    async def read_chunk(self) -> SourceChunk | None:
+        """Transfer a nonempty SourceChunk, or None at EOF.
 
         Only one read may be active. Cancellation must settle before stopping,
-        observing, checkpointing or disconnecting. Do not mutate returned data.
+        observing, checkpointing or disconnecting. The sample dtype stays fixed
+        for the duration of each start_stream() run. Do not mutate returned arrays.
         """
 
     @abstractmethod
@@ -118,11 +180,11 @@ class SignalSource(ABC):
     async def disconnect(self) -> None:
         """Release resources, including after partial connection or prior cleanup."""
 
-    def checkpoint(self) -> SourceCheckpoint | None:
+    def checkpoint(self) -> dict[str, object] | None:
         """Checkpoint sources override this to capture the next undelivered sample."""
         return None
 
-    def restore_checkpoint(self, checkpoint: SourceCheckpoint) -> None:
+    def restore_checkpoint(self, checkpoint: Mapping[str, object]) -> None:
         """Stage the next start while connected and stopped, with no pending read."""
         raise NotImplementedError("This signal source does not support checkpoints")
 
@@ -140,7 +202,18 @@ class TriggerOutput(Protocol):
 
 
 class TriggerEmitter(ABC):
-    @abstractmethod
+    parameters: dict[str, object]
+    resource_root: Path
+
+    def __init__(
+        self,
+        *,
+        parameters: Mapping[str, object] = _EMPTY_PARAMETERS,
+        resource_root: Path = Path("."),
+    ) -> None:
+        """Store validated parameters and package directory; stateless emitters may omit overriding this."""
+        _init_plugin_fields(self, parameters, resource_root)
+
     def setup(self) -> None:
         """Acquire driver resources on the host's rendering thread."""
 
@@ -152,6 +225,5 @@ class TriggerEmitter(ABC):
     def clear(self) -> None:
         """Clear trigger output according to the device's timing contract."""
 
-    @abstractmethod
     def teardown(self) -> None:
         """Release driver resources, including resources from partial setup."""

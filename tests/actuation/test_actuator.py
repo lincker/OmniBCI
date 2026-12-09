@@ -5,12 +5,11 @@ import json
 
 import pytest
 
-from omnibci.domain.ports.effector import Effector
+from omnibci.domain.ports.effector import ActionCommand, Effector
 from omnibci.infrastructure.actuation.actuator import Actuator
 
 
-COMMAND_SCHEMA = json.loads((Path(__file__).parents[2] /
-    "omnibci/infrastructure/plugins/effectors/logger/command.schema.json").read_text())
+DECLARED_ACTIONS = frozenset({"move_up", "move_down", "move_left", "move_right", "confirm", "cancel"})
 
 
 class _FakeEffector(Effector):
@@ -25,8 +24,8 @@ class _FakeEffector(Effector):
     def teardown(self):
         self.calls.append("teardown")
 
-    def execute(self, command):
-        self.calls.append(("execute", dict(command)))
+    def execute(self, action_id, confidence=None):
+        self.calls.append(("execute", action_id, confidence))
 
     def quiesce(self):
         self.calls.append("quiesce")
@@ -35,13 +34,16 @@ class _FakeEffector(Effector):
 class _ExplodingEffector(Effector):
     plugin_type = "exploding_for_actuator_test"
 
+    def __init__(self):
+        pass
+
     def setup(self):
         pass
 
     def teardown(self):
         pass
 
-    def execute(self, command):
+    def execute(self, action_id, confidence=None):
         raise RuntimeError("device jam")
 
     def quiesce(self):
@@ -51,7 +53,7 @@ class _ExplodingEffector(Effector):
 def _actuator_with(effector) -> Actuator:
     a = Actuator(settings_snapshot={})
     a.effector = effector
-    a._command_schema = COMMAND_SCHEMA
+    a._declared_actions = DECLARED_ACTIONS
     return a
 
 
@@ -60,11 +62,11 @@ def test_void_lifecycle_results_do_not_accept_false_as_success(monkeypatch, oper
     effector = _FakeEffector()
     monkeypatch.setattr(effector, operation, lambda *args: False)
     actuator = Actuator(settings_snapshot={})
-    actuator._command_schema = COMMAND_SCHEMA
+    actuator._declared_actions = DECLARED_ACTIONS
     monkeypatch.setattr(actuator, "_load_effector", lambda: effector)
     if operation != "setup":
         actuator.setup()
-    arguments = ({"target_id": 1},) if operation == "execute" else ()
+    arguments = (ActionCommand(action_id="move_up"),) if operation == "execute" else ()
     with pytest.raises(TypeError, match=operation):
         getattr(actuator, operation)(*arguments)
 
@@ -73,17 +75,18 @@ class TestExecute:
     def test_execute_passes_command_through(self):
         eff = _FakeEffector()
         a = _actuator_with(eff)
-        a.execute({"target_id": 3, "event_id": 7, "confidence": 0.9})
-        assert ("execute", {"target_id": 3, "event_id": 7, "confidence": 0.9}) in eff.calls
+        cmd = ActionCommand(action_id="move_left", confidence=0.9)
+        a.execute(cmd)
+        assert ("execute", "move_left", 0.9) in eff.calls
 
     def test_execute_before_setup_raises(self):
         with pytest.raises(RuntimeError):
-            Actuator(settings_snapshot={}).execute({"target_id": 1})
+            Actuator(settings_snapshot={}).execute(ActionCommand(action_id="move_up"))
 
     def test_execute_exception_propagates(self):
         a = _actuator_with(_ExplodingEffector())
         with pytest.raises(RuntimeError, match="device jam"):
-            a.execute({"target_id": 1})
+            a.execute(ActionCommand(action_id="move_up"))
 
 
 class TestLifecycle:
@@ -99,15 +102,15 @@ class TestLifecycle:
                 id = "user-device"
                 publisher = "alice"
                 version = "1.0.0"
-                domain = "actuation"
                 api_version = "1"
                 [[contributions]]
                 id = "default"
                 kind = "effector"
                 entrypoint = "driver:UserDevice"
                 display_name = "User Device"
-                [contributions.payload_schemas]
-                command = "command.schema.json"
+                [[contributions.actions]]
+                action_id = "grip"
+                label = "Grip"
                 [contributions.configuration]
                 schema = "schema.json"
                 schema_version = 1
@@ -115,7 +118,6 @@ class TestLifecycle:
             ),
             encoding="utf-8",
         )
-        (package_dir / "command.schema.json").write_text('{"type":"object","properties":{"target_id":{"type":"integer"}},"required":["target_id"],"additionalProperties":false}')
         (package_dir / "schema.json").write_text('{"type":"object","properties":{},"additionalProperties":false}')
         (package_dir / "driver.py").write_text(
             dedent(
@@ -124,13 +126,14 @@ class TestLifecycle:
 
                 class UserDevice(Effector):
                     def __init__(self, *, parameters, resource_root):
+                        super().__init__(parameters=parameters, resource_root=resource_root)
                         self.calls = []
 
                     def setup(self):
                         self.calls.append("setup")
 
-                    def execute(self, command):
-                        self.calls.append(("execute", dict(command)))
+                    def execute(self, action_id, confidence=None):
+                        self.calls.append(("execute", action_id, confidence))
 
                     def quiesce(self):
                         self.calls.append("quiesce")
@@ -146,17 +149,24 @@ class TestLifecycle:
         install_package_root(package_dir)
         from omnibci.application.configuration.models import ProfileBinding
         from omnibci.application.plugin_management.identity import PluginSelection
+        from omnibci.domain.target_mapping import TargetBinding, TargetMapping
         from omnibci.infrastructure.plugin_management.catalog import PluginCatalog
         descriptor = PluginCatalog().resolve_selection("effector", PluginSelection("alice.user-device", "default", "1.0.0"))
-        binding = ProfileBinding("actuation.effector", "effector", None, descriptor.selection, {})
+        binding = ProfileBinding(
+            "actuation.effector", "effector", None, descriptor.selection, {},
+            target_mapping=TargetMapping(bindings=(TargetBinding(7, "grip"),)),
+        )
         actuator = Actuator(settings_snapshot=prepared_snapshot({"PLUGINS.bindings": [binding.to_dict()]}))
         actuator.setup()
         loaded = actuator.effector
-        actuator.execute({"target_id": 7})
+        device_cmd = actuator.device_command({"target_id": 7, "event_id": 7, "confidence": 0.9})
+        assert device_cmd == ActionCommand(action_id="grip", confidence=0.9)
+        assert actuator.device_command({"target_id": 8}) is None
+        actuator.execute(device_cmd)
         actuator.teardown()
 
         assert loaded is not None
-        assert loaded.calls == ["setup", ("execute", {"target_id": 7}), "teardown"]
+        assert loaded.calls == ["setup", ("execute", "grip", 0.9), "teardown"]
         assert actuator.effector is None
 
     def test_setup_without_configured_effector_raises(self, monkeypatch):
@@ -236,3 +246,36 @@ class TestLifecycle:
             a.setup()
         a.teardown()
         assert a.effector is None
+
+
+@pytest.mark.parametrize("command", [
+    ActionCommand(action_id="move_up"),
+    ActionCommand(action_id="move_up", confidence=0.0),
+    ActionCommand(action_id="move_up", confidence=0.7),
+    ActionCommand(action_id="move_up", confidence=1.0),
+])
+def test_actuator_executes_declared_actions_with_optional_confidence(command):
+    eff = _FakeEffector()
+    a = _actuator_with(eff)
+    a.execute(command)
+    assert eff.calls == [("execute", command.action_id, command.confidence)]
+
+
+@pytest.mark.parametrize("bad_payload", [
+    ActionCommand(action_id="undeclared"),
+    {"action": "move_up"},
+    "move_up",
+    None,
+])
+def test_actuator_rejects_undeclared_actions_and_non_action_commands(bad_payload):
+    eff = _FakeEffector()
+    a = _actuator_with(eff)
+    with pytest.raises((TypeError, ValueError)):
+        a.execute(bad_payload)
+    assert eff.calls == []
+
+
+@pytest.mark.parametrize("bad_confidence", [-0.1, 1.1, float("nan"), float("inf"), True, "0.5"])
+def test_action_command_rejects_invalid_confidence(bad_confidence):
+    with pytest.raises((TypeError, ValueError)):
+        ActionCommand(action_id="move_up", confidence=bad_confidence)

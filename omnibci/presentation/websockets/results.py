@@ -19,6 +19,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from omnibci.shared.events import Event, EventType
 from omnibci.application.events import TrialOutcome
+from omnibci.domain.classification import MAX_SAFE_TARGET_ID
 from omnibci.presentation.schemas.ws import (
     ActuationFaultMessage,
     ActuationStateMessage,
@@ -84,7 +85,7 @@ def event_to_wire(event: Event) -> dict | None:
             "code": str(data.get("code") or "UNKNOWN"),
             "source": data.get("source") if isinstance(data.get("source"), str) else None,
             "command_id": data.get("command_id") if isinstance(data.get("command_id"), str) else None,
-            "target_id": target_id if type(target_id) is int else None,
+            "target_id": target_id if type(target_id) is int and 0 <= target_id <= MAX_SAFE_TARGET_ID else None,
             "message": data.get("message") if isinstance(data.get("message"), str) else None,
             "quarantined": bool(data.get("quarantined", False)),
             "session": data.get("session") if isinstance(data.get("session"), str) else None,

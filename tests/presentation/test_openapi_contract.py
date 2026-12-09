@@ -172,7 +172,8 @@ class TestResponseDtos:
         assert set(scopes) == {"acquisition", "processing", "stimulation", "actuation", "engine"}
         node = _schema(spec, "NodeConfigurationResponse")["properties"]
         assert set(node) == {"format_version", "role", "module_revisions", "engine_revision",
-                             "generation", "operation_id", "settings", "bindings"}
+                             "generation", "operation_id", "settings", "bindings",
+                             "expected_content_sha256"}
         assert node["format_version"]["const"] == 1
 
     def test_host_configuration_has_no_application_profile_contract(self, spec):
@@ -194,11 +195,47 @@ class TestResponseDtos:
 
 
     def test_trial_response_fields(self, spec):
+        from omnibci.domain.classification import MAX_SAFE_TARGET_ID
+
         props = _schema(spec, "TrialResponse")["properties"]
         assert set(props) == {
             "generation", "trial_number", "target_id", "event_id", "confidence", "forced", "produced_at",
             "processing_revision", "acquisition_revision",
         }
+        assert props["target_id"]["minimum"] == 0 and props["target_id"]["maximum"] == MAX_SAFE_TARGET_ID
+        assert props["event_id"]["minimum"] == 1 and props["event_id"]["maximum"] == MAX_SAFE_TARGET_ID
+
+        epoch_schema = _schema(spec, "EpochSummary")
+        assert "event_id" in epoch_schema["required"]
+        epoch_props = epoch_schema["properties"]
+        assert "decoder_abstained" in epoch_props["reason"]["enum"]
+        assert "detail" in epoch_props and "error" in epoch_props
+        detail_string = next(item for item in epoch_props["detail"]["anyOf"] if item.get("type") == "string")
+        assert detail_string["maxLength"] == 256
+        epoch_result = _schema(spec, "EpochResult")["properties"]
+        assert epoch_result["target_id"]["minimum"] == 0 and epoch_result["target_id"]["maximum"] == MAX_SAFE_TARGET_ID
+
+        req_props = _schema(spec, "DecoderChannelRequirementsResponse")["properties"]
+        rate_schema = next(item for item in req_props["min_sample_rate"]["anyOf"] if item.get("type") == "number")
+        assert rate_schema["exclusiveMinimum"] == 0
+
+        from omnibci.application.plugin_management.identity import (
+            IDENTIFIER_PATTERN, PACKAGE_ID_PATTERN, VERSION_PATTERN,
+        )
+        selection = _schema(spec, "PluginSelectionResponse")["properties"]
+        assert selection["package_id"]["pattern"] == PACKAGE_ID_PATTERN
+        assert selection["contribution_id"]["pattern"] == IDENTIFIER_PATTERN
+        assert selection["version"]["pattern"] == VERSION_PATTERN
+        assert selection["version"]["maxLength"] == 128
+
+        market_req = _schema(spec, "InstallMarketPackageRequest")["properties"]
+        assert market_req["package_id"]["pattern"] == PACKAGE_ID_PATTERN
+        assert market_req["version"]["pattern"] == VERSION_PATTERN
+        version_req = _schema(spec, "ProfileVersionRequest")["properties"]
+        assert version_req["target_version"]["pattern"] == VERSION_PATTERN
+
+        assert "domain" not in _schema(spec, "PackageVersionResponse")["properties"]
+        assert "domain" not in _schema(spec, "MarketPackageResponse")["properties"]
 
     def test_runtime_configuration_uses_scoped_operations_and_recovery(self, spec):
         schema = _schema(spec, "RuntimeConfigurationResponse")
@@ -248,6 +285,12 @@ class TestResponseDtos:
         comparison = _schema(spec, "SourceExpectationsModel")["properties"]
         assert set(comparison) == {"status", "sample_rate", "channel_count"}
         assert set(comparison["status"]["enum"]) == {"unconfirmed", "matched", "mismatched", "unverified"}
+        rate_cmp = _schema(spec, "SampleRateComparisonModel")["properties"]
+        assert rate_cmp["actual"]["type"] == "number"
+        assert {item["type"] for item in rate_cmp["expected"]["anyOf"]} == {"number", "null"}
+        count_cmp = _schema(spec, "ChannelCountComparisonModel")["properties"]
+        assert count_cmp["actual"]["type"] == "integer"
+        assert {item["type"] for item in count_cmp["expected"]["anyOf"]} == {"integer", "null"}
         refresh = spec["paths"]["/api/v1/acquisition/metadata/refresh"]["post"]
         assert all(parameter["name"] != "profile_id" for parameter in refresh.get("parameters", []))
 

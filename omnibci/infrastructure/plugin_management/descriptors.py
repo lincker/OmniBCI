@@ -13,6 +13,7 @@ from typing import Any, Mapping
 
 from omnibci.application.plugin_management import identity as plugin_identity
 from omnibci.domain.decoder_input import DecoderChannelRequirements
+from omnibci.domain.target_mapping import DecoderTarget, EffectorAction
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +61,6 @@ class PluginPackageDescriptor:
     location: Path
     api_version: str
     version: str
-    domain: str
     manifest_version: int = 1
     engines: Mapping[str, str] = field(default_factory=dict)
     requires: tuple[tuple[str, str], ...] = ()
@@ -106,7 +106,9 @@ class PluginDescriptor:
     configuration_schema: Mapping[str, Any] | None = None
     configuration_version: int | None = None
     channel_requirements: DecoderChannelRequirements | None = None
-    payload_schemas: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    targets: tuple[DecoderTarget, ...] = ()
+    actions: tuple[EffectorAction, ...] = ()
+    trial_schema: Mapping[str, Any] | None = None
 
     def supports_platform(self, platform_name: str) -> bool:
         """Both package and contribution constraints must permit the host."""

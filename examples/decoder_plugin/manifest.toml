@@ -5,8 +5,7 @@
 manifest_version = 1
 
 [package]
-domain = "processing"
-# Publisher and id form the case-sensitive installed identity: example.oz-polarity-demo.
+# Publisher and id form the lowercase installed identity: example.oz-polarity-demo.
 id = "oz-polarity-demo"
 publisher = "example"
 # Package release version. Change this when distributing changed package contents.
@@ -15,10 +14,11 @@ version = "0.1.0"
 api_version = "1"
 # Optional OS restriction; omit to allow every supported OS.
 # platforms = ["darwin", "linux", "win32"]
-# Optional exact OmniBCI version requirement; use [package.engines] for ranges.
-# host_version = "1.0.0"
+# Optional OmniBCI host version requirement.
+# [package.engines]
+# omnibci = ">=1.0,<2"
 
-# Optional installed host-library requirements (exact version or comma-separated >=, >, <=, <, ==).
+# Optional installed host-library requirements (comma-separated >=, >, <=, <, ==).
 # These are compatibility checks, not a request to install dependencies.
 # [package.requires]
 # numpy = ">=2.0"

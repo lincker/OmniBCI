@@ -17,8 +17,8 @@ def configuration_receipt(command_id, status, *, generation, revision, engine_re
 class ConfigurationTransactions:
     """Own pending updates and replay receipts without installing runtime state."""
 
-    def __init__(self, release_decoder):
-        self._release_decoder = release_decoder
+    def __init__(self, release_pipeline):
+        self._release_pipeline = release_pipeline
         self._pending: tuple[str, ConfiguredPipeline] | None = None
         # Receipts live for this worker generation. A cancelled command cannot
         # become a new update if a delayed duplicate arrives later.
@@ -102,9 +102,10 @@ class ConfigurationTransactions:
         command_id, candidate = self._pending
         self._pending = None
         try:
-            self._release_decoder(candidate.decoder)
+            self._release_pipeline(candidate.filters, candidate.decoder)
         except Exception as exc:
-            message = f"{message}; decoder cleanup failed: {exc}"
+            detail = exc.message if isinstance(exc, BaseExceptionGroup) else str(exc)
+            message = f"{message}; pipeline cleanup failed: {detail}"
             error_code = "PROCESSING_CLEANUP_FAILED"
         return self._finish(command_id, ok=False, message=message,
                             error_code=error_code,

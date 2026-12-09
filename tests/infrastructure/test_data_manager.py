@@ -8,14 +8,17 @@ import numpy as np
 import pytest
 
 from omnibci.application.events import StreamBarrier
+from omnibci.domain.ports.acquisition import SourceChunk
 from omnibci.domain.signal import SignalChunk
 from omnibci.infrastructure.ipc import data_manager as module
 from omnibci.infrastructure.ipc.data_manager import DataManager
 
 
 def _chunk(sequence=17):
-    return SignalChunk(1_700_000_000_000_000_000, sequence,
-                       np.array([[1., 2., 3.], [7., 0., 0.]], dtype=np.float32))
+    return SignalChunk(
+        1_700_000_000_000_000_000, sequence,
+        SourceChunk(samples=np.array([[1., 2., 3.]], dtype=np.float32), events=np.array([7, 0, 0], dtype=np.int64)),
+    )
 
 
 def _barrier():
@@ -104,8 +107,9 @@ def test_spawned_producer_preserves_chunk_then_barrier_payloads_and_fifo(caplog)
         assert isinstance(chunk, SignalChunk)
         assert chunk.timestamp == expected_chunk.timestamp
         assert chunk.sequence_id == expected_chunk.sequence_id
-        assert chunk.raw_data.dtype == expected_chunk.raw_data.dtype
-        np.testing.assert_array_equal(chunk.raw_data, expected_chunk.raw_data)
+        assert chunk.samples.dtype == expected_chunk.samples.dtype
+        np.testing.assert_array_equal(chunk.samples, expected_chunk.samples)
+        np.testing.assert_array_equal(chunk.events, expected_chunk.events)
         assert barrier == expected_barrier
         records = _timing_records(caplog)
         assert [record.item_type for record in records] == ["SignalChunk", "StreamBarrier"]

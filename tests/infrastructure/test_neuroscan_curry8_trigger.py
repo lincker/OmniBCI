@@ -170,7 +170,7 @@ def test_stimulator_loads_exact_curry_trigger_and_free_run_keeps_zero(driver, ad
     pack.iter_result_frames.return_value = iter(())
     monkeypatch.setattr(module, "_frame_pack_path", lambda root: "fake.ofp")
     monkeypatch.setattr(module, "FramePack", lambda path: pack)
-    paradigm.setup(renderer=Mock(), trigger=output)
+    paradigm.setup(Mock(), output)
     driver.Out32.reset_mock()
     paradigm.present_trial({"event_id": 0})
     base = int(address, 16)

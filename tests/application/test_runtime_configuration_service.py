@@ -23,7 +23,7 @@ from tests.plugin_configuration_helpers import accept_profiles, builtin_selectio
 
 
 def prepared_signal_plan(snapshot, *, sample_rate, signal_channel_count):
-    channels = tuple(ChannelDescriptor(index, f"EEG{index + 1}", signal_type="eeg", channel_id=f"channel-{index}") for index in range(signal_channel_count))
+    channels = tuple(ChannelDescriptor(f"EEG{index + 1}", signal_type="eeg", index=index, channel_id=f"channel-{index}") for index in range(signal_channel_count))
     source = SignalInfo(sample_rate=sample_rate, channels=channels)
     return compile_processing_plan(source, processing_input(snapshot) or ProcessingInput())
 
@@ -653,7 +653,7 @@ def test_acquisition_can_be_selected_and_started_without_other_modules(mod_profi
     _accept_plan(mod_profiles, rt, plan)
     snapshot = accepted_runtime_settings(profiles=mod_profiles)
     assert [item["slot"] for item in snapshot["PLUGINS.bindings"]] == ["acquisition.source"]
-    assert source_id_for(snapshot) == "OmniBCI.neuroscan_scan45_reader/default@0.1.0"
+    assert source_id_for(snapshot) == "omnibci.neuroscan_scan45_reader/default@0.1.0"
     assert "ACQUISITION.signal_source" not in snapshot
 
 

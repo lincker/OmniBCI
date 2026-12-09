@@ -13,11 +13,12 @@ from pathlib import Path
 from collections.abc import Mapping
 import logging
 import math
+from numbers import Real
 import string
 import threading
 from enum import Enum, auto
 
-from omnibci.sdk import Paradigm, Rect, RenderSurface, TextureHandle, TriggerOutput
+from omnibci.sdk import Paradigm, Prediction
 from .feedback_display import FeedbackDisplay
 from .frame_pack import FramePack
 
@@ -47,17 +48,17 @@ def _frame_pack_path(resource_root: Path) -> Path:
     return pack
 
 
-def _center_rect(cx_px: int, cy_px: int, w_px: int, h_px: int) -> Rect:
+def _center_rect(cx_px: int, cy_px: int, w_px: int, h_px: int) -> tuple[float, float, float, float]:
     """Pixel center (y-up from screen center) → NDC Rect (bottom-left origin)."""
     cx = (cx_px / _WIN_W) * 2
     cy = (cy_px / _WIN_H) * 2
     hw = w_px / _WIN_W
     hh = h_px / _WIN_H
-    return Rect(x=cx - hw, y=cy - hh, w=hw * 2, h=hh * 2)
+    return (cx - hw, cy - hh, hw * 2, hh * 2)
 
 
 # Preserve the 1920×990 frame pack's aspect ratio below the 90-pixel feedback area.
-_STIM_RECT: Rect = _center_rect(0, -45, _WIN_W, 990)
+_STIM_RECT: tuple[float, float, float, float] = _center_rect(0, -45, _WIN_W, 990)
 
 
 # ---------------------------------------------------------------------------
@@ -79,17 +80,21 @@ class Classic40SSVEP_2(Paradigm):
     required_refresh_rate_hz = float(_REFRESH_RATE_HZ)
 
     def __init__(
-        self, *, parameters: Mapping[str, object], resource_root: Path,
+        self,
+        *,
+        parameters: Mapping[str, object] = {},
+        resource_root: Path = Path("."),
     ) -> None:
-        self._resource_root = resource_root
-        self.trigger: TriggerOutput | None = None
-        self._renderer: RenderSurface | None = None
+        super().__init__(parameters=parameters, resource_root=resource_root)
+        self._resource_root = self.resource_root
+        self.trigger = None
+        self._renderer = None
 
         # GPU texture handles (populated in setup)
-        self._init_tex: TextureHandle | None     = None
-        self._stim_textures: list[TextureHandle] = []
-        self._cue_textures:  list[TextureHandle] = []
-        self._result_textures: list[TextureHandle] = []
+        self._init_tex: object | None = None
+        self._stim_textures: list[object] = []
+        self._cue_textures: list[object] = []
+        self._result_textures: list[object] = []
 
         # Text feedback widget
         self._text_view = FeedbackDisplay(pos_x=0, pos_y=495)
@@ -109,12 +114,14 @@ class Classic40SSVEP_2(Paradigm):
         self._marker_sent      = False
         self._missed_frames    = 0
         self._result_target_id = 0
-        self._last_drawn_tex: TextureHandle | None = None
+        self._last_drawn_tex: object | None = None
 
     # ── Paradigm port ──────────────────────────────────────────────────────
 
-    def setup(self, *, renderer: RenderSurface, trigger: TriggerOutput) -> None:
+    def setup(self, renderer, trigger) -> None:
         """Borrow host capabilities and retain every uploaded texture."""
+        if renderer is None or trigger is None:
+            raise TypeError("setup requires renderer and trigger capabilities")
         self._renderer = renderer
         self.trigger = trigger
 
@@ -173,16 +180,14 @@ class Classic40SSVEP_2(Paradigm):
 
     # ── RenderLoop interface ───────────────────────────────────────────────
 
-    def render_frame(self, t: float = 0.0) -> None:
-        """Draw current frame using monotonic *t* without extending missed trials."""
+    def render_frame(self, elapsed_seconds: float) -> None:
+        """Draw current frame using monotonic *elapsed_seconds* without extending missed trials."""
         r = self._renderer
         if r is None:
             return
-        if isinstance(t, bool) or not isinstance(t, (int, float)):
-            raise TypeError("elapsed_seconds must be a real number")
-        t = float(t)
-        if not math.isfinite(t) or t < 0:
-            raise ValueError("elapsed_seconds must be finite and nonnegative")
+        if isinstance(elapsed_seconds, bool) or not isinstance(elapsed_seconds, Real) or not math.isfinite(elapsed_seconds) or elapsed_seconds < 0:
+            raise ValueError("elapsed_seconds must be a finite non-negative number")
+        t = float(elapsed_seconds)
 
         with self._lock:
             if self._state == _State.IDLE:
@@ -292,12 +297,13 @@ class Classic40SSVEP_2(Paradigm):
                 self._marker_sent = True
                 self._state = _State.STIM
 
-    def present_result(self, result: Mapping[str, object]) -> None:
+    def present_result(self, prediction: Prediction) -> None:
         """Update feedback for the explicitly selected target."""
-        if (not isinstance(result, Mapping) or set(result) != {"target_id"}
-                or type(result["target_id"]) is not int or not 1 <= result["target_id"] <= _N_TARGETS):
+        if not isinstance(prediction, Prediction):
+            raise TypeError("Result requires a Prediction instance")
+        target_id = prediction.target_id
+        if not 1 <= target_id <= _N_TARGETS:
             raise ValueError("Result requires target_id as an integer in 1..40")
-        target_id = result["target_id"]
         text = self._parse_feedback(target_id)
         logging.info(f"feedback target_id={target_id!r}, char={text!r}")
         with self._lock:
@@ -312,7 +318,7 @@ class Classic40SSVEP_2(Paradigm):
 
     # ── Private ────────────────────────────────────────────────────────────
 
-    def _draw_frame(self, r: RenderSurface, tex: TextureHandle) -> None:
+    def _draw_frame(self, r, tex) -> None:
         """Clear and draw the selected texture + text view. Caller must hold _lock."""
         r.clear()
         r.draw_texture(tex, _STIM_RECT)

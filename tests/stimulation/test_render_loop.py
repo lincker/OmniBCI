@@ -14,6 +14,7 @@ from omnibci.infrastructure.stimulation.render_loop import RenderLoop
 
 def _make_loop(iterations=0):
     renderer, paradigm = MagicMock(), MagicMock()
+    paradigm.render_frame.return_value = None
     renderer.should_close.side_effect = [False] * iterations + [True]
     return RenderLoop(renderer, paradigm), renderer, paradigm
 
@@ -125,3 +126,47 @@ def test_render_loop_logs_periodic_measured_refresh_rate(monkeypatch, caplog):
     messages = [record.getMessage() for record in caplog.records]
     assert any("RenderLoop measured refresh rate: 59.94 Hz" in msg for msg in messages)
     assert any("RenderLoop session measured refresh rate: 59.94 Hz" in msg for msg in messages)
+
+
+def test_async_render_frame_override_is_rejected_at_construction():
+    class _AsyncParadigm:
+        async def render_frame(self, frame):
+            raise AssertionError("must not run")
+
+    renderer = MagicMock()
+    with pytest.raises(TypeError, match="synchronous"):
+        RenderLoop(renderer, _AsyncParadigm())
+    renderer.end_frame.assert_not_called()
+
+
+def test_sync_wrapper_returning_coroutine_closes_it_without_warning_or_submission():
+    import gc
+    import warnings
+
+    class _WrappingParadigm:
+        async def _draw(self, frame):
+            return None
+
+        def render_frame(self, frame):
+            return self._draw(frame)
+
+    renderer = MagicMock()
+    renderer.should_close.side_effect = [False, True]
+    loop = RenderLoop(renderer, _WrappingParadigm())
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(TypeError, match="must return None"):
+            asyncio.run(loop.run_async())
+        gc.collect()
+    renderer.end_frame.assert_not_called()
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+
+
+def test_non_none_render_frame_return_fails_before_submission():
+    loop, renderer, paradigm = _make_loop(1)
+    paradigm.render_frame.return_value = False
+    with pytest.raises(TypeError, match="must return None"):
+        asyncio.run(loop.run_async())
+    renderer.end_frame.assert_not_called()
+    paradigm.teardown.assert_not_called()
+    renderer.shutdown.assert_not_called()

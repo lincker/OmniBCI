@@ -22,7 +22,8 @@ def synthetic_execution_snapshot(snapshot):
             "location": str(Path(__file__).resolve().parent),
             "plugin_dir": str(Path(__file__).resolve().parent),
             "entrypoint": "driver:Plugin", "content_sha256": "e" * 64,
-            "environment_sha256": "f" * 64, "node_id": "test-node", "target": "test-target",
+            "environment_sha256": "f" * 64, "dependencies": ["numpy", "scipy"],
+            "node_id": "test-node", "target": "test-target",
             "binding_sha256": fingerprint(ProfileBinding.from_dict(binding).to_dict()),
             "origin": "local", "verified_repository": None,
         } for binding in snapshot["PLUGINS.bindings"]

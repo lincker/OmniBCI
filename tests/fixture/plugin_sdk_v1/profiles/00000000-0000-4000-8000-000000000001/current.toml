@@ -1,0 +1,15 @@
+format_version = 2
+profile_id = "00000000-0000-4000-8000-000000000001"
+name = "Compat Source 1.0"
+kind = "acquisition"
+configuration_version = 1
+revision = 1
+
+[selection]
+package_id = "example.compat_kit"
+contribution_id = "source"
+version = "1.0.0"
+
+[parameters]
+sample_rate = 250.0
+data_path = "recordings/sample.cnt"

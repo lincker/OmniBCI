@@ -1,32 +1,38 @@
 """Read and validate package declarations without discovery or plugin imports."""
 from __future__ import annotations
 
+import ast
 from collections.abc import Mapping
 from pathlib import Path
 
 import tomlkit
 
 from omnibci.application.plugin_management.identity import (
-    PACKAGE_DOMAINS, PLUGIN_KINDS, SUPPORTED_PLATFORMS, is_valid_identifier, is_valid_version,
+    PLUGIN_KINDS, SUPPORTED_PLATFORMS, is_valid_identifier, is_valid_version,
 )
 from omnibci.application.plugin_management.schema import PluginSchemaError, validate_controls, validate_schema
 from omnibci.domain.decoder_input import DecoderChannelRequirements
+from omnibci.domain.target_mapping import DecoderTarget, EffectorAction, unique_declarations
 from omnibci.infrastructure.plugin_management.descriptors import (
     PluginDescriptor, PluginEntrypoint, PluginPackageDescriptor,
 )
-from omnibci.infrastructure.plugin_management.compatibility import check_host_compatibility
+from omnibci.infrastructure.plugin_management.compatibility import (
+    validate_dependency_declarations, validate_engines,
+)
+from omnibci.infrastructure.plugin_management.inventory import is_bytecode_path
 from omnibci.infrastructure.storage import strict_json_loads
 
 MANIFEST_NAME = "manifest.toml"
 SUPPORTED_API_VERSIONS = frozenset({"1"})
 _PACKAGE_FIELDS = frozenset({
-    "id", "publisher", "version", "api_version", "platforms", "host_version",
+    "id", "publisher", "version", "api_version", "platforms",
     "requires", "display_name", "description", "license", "homepage", "repository",
-    "icon", "readme", "domain", "engines",
+    "icon", "readme", "engines",
 })
 _CONTRIBUTION_FIELDS = frozenset({
     "id", "kind", "entrypoint", "display_name", "description",
-    "controls", "platforms", "configuration", "channel_requirements", "payload_schemas",
+    "controls", "platforms", "configuration", "channel_requirements", "trial_schema",
+    "targets", "actions",
 })
 
 
@@ -105,13 +111,26 @@ def _optional_string(
     return value.strip()
 
 
+def _raw_required_string(
+    table: Mapping,
+    field: str,
+    manifest_path: Path,
+    *,
+    section: str = "package",
+) -> str:
+    value = table.get(field)
+    if not isinstance(value, str) or not value:
+        raise PluginManifestError(f"{manifest_path}: [{section}].{field} is required")
+    return value
+
+
 def _identifier(
     table: Mapping, field: str, manifest_path: Path, *, section: str = "package",
 ) -> str:
-    value = _required_string(table, field, manifest_path, section=section)
+    value = _raw_required_string(table, field, manifest_path, section=section)
     if not is_valid_identifier(value):
         raise PluginManifestError(
-            f"{manifest_path}: invalid {field} {value!r}; use letters, digits, '_' or '-'"
+            f"{manifest_path}: invalid {field} {value!r}; must match ^[a-z0-9][a-z0-9_-]{{0,63}}$"
         )
     return value
 
@@ -139,25 +158,22 @@ def _parse_contributions(
         )
     _fields(document, {"manifest_version", "package", "contributions"}, "manifest", manifest_path)
     _fields(package, _PACKAGE_FIELDS, "package", manifest_path)
-    api_version = _required_string(package, "api_version", manifest_path)
+    api_version = _raw_required_string(package, "api_version", manifest_path)
     if api_version not in SUPPORTED_API_VERSIONS:
         raise PluginManifestError(
             f"{manifest_path}: unsupported api_version {api_version!r}"
         )
-    domain = _required_string(package, "domain", manifest_path)
-    if domain not in PACKAGE_DOMAINS:
-        raise PluginManifestError(f"{manifest_path}: unsupported package domain {domain!r}")
     try:
-        check_host_compatibility(package, host_version)
+        engines = validate_engines(package)
     except ValueError as exc:
         raise PluginManifestError(f"{manifest_path}: {exc}") from exc
-    version = _required_string(package, "version", manifest_path)
+    version = _raw_required_string(package, "version", manifest_path)
     if not is_valid_version(version):
-        raise PluginManifestError(f"{manifest_path}: package version must be an exact portable version")
-    requirements = package.get("requires", {})
-    if not isinstance(requirements, dict) or any(not isinstance(name, str) or not name
-            or not isinstance(version, str) or not version for name, version in requirements.items()):
-        raise PluginManifestError(f"{manifest_path}: invalid host library requirements")
+        raise PluginManifestError(f"{manifest_path}: package version must be an exact dot-separated numeric version")
+    try:
+        requires = validate_dependency_declarations(package.get("requires", {}))
+    except ValueError as exc:
+        raise PluginManifestError(f"{manifest_path}: {exc}") from exc
     metadata = PluginPackageDescriptor(
         name=_identifier(package, "id", manifest_path),
         publisher=_identifier(package, "publisher", manifest_path),
@@ -165,8 +181,8 @@ def _parse_contributions(
         location=package_dir.resolve(),
         api_version=api_version,
         version=version,
-        domain=domain, engines=dict(package.get("engines", {})),
-        requires=tuple(sorted(requirements.items())),
+        engines=engines,
+        requires=requires,
         manifest_version=1,
         platforms=_platforms(package, manifest_path),
         precedence=precedence,
@@ -188,7 +204,7 @@ def _parse_contributions(
                 f"{manifest_path}: duplicate contribution id {identifier!r}"
             )
         identifiers.add(identifier)
-        category = _required_string(contribution, "kind", manifest_path, section="contributions")
+        category = _raw_required_string(contribution, "kind", manifest_path, section="contributions")
         if category not in PLUGIN_KINDS:
             raise PluginManifestError(
                 f"{manifest_path}: unknown contribution kind {category!r}"
@@ -210,14 +226,17 @@ def _parse_contributions(
         configuration_schema, configuration_version = _configuration(contribution, package_dir)
         requirements = None
         if category == "decoder":
-            if "channel_requirements" not in contribution:
-                raise PluginManifestError(f"{manifest_path}: decoder requires channel_requirements")
-            try:
-                requirements = DecoderChannelRequirements.from_dict(contribution["channel_requirements"])
-            except ValueError as exc:
-                raise PluginManifestError(f"{manifest_path}: invalid channel_requirements: {exc}") from exc
+            if "channel_requirements" in contribution:
+                try:
+                    requirements = DecoderChannelRequirements.from_dict(contribution["channel_requirements"])
+                except ValueError as exc:
+                    raise PluginManifestError(f"{manifest_path}: invalid channel_requirements: {exc}") from exc
         elif "channel_requirements" in contribution:
             raise PluginManifestError(f"{manifest_path}: channel_requirements is only valid for a decoder")
+        targets = _declarations(contribution, "targets", "decoder", category, DecoderTarget, "target_id",
+                                manifest_path, required=False)
+        actions = _declarations(contribution, "actions", "effector", category, EffectorAction, "action_id",
+                                manifest_path, required=True)
         descriptors.append(PluginDescriptor(
             package=metadata,
             contribution_id=identifier,
@@ -234,42 +253,63 @@ def _parse_contributions(
             configuration_schema=configuration_schema,
             configuration_version=configuration_version,
             channel_requirements=requirements,
-            payload_schemas=_payload_schemas(contribution, category, package_dir),
+            targets=targets,
+            actions=actions,
+            trial_schema=_trial_schema(contribution, category, package_dir),
         ))
     return tuple(descriptors)
 
 
-def _configuration(contribution: Mapping, package_dir: Path) -> tuple[dict | None, int | None]:
+def _declarations(contribution: Mapping, field: str, owner: str, kind: str, model, key: str,
+                  manifest_path: Path, *, required: bool) -> tuple:
+    """Parse a read-only [[contributions.<field>]] array owned by a single kind."""
+    if field not in contribution:
+        if required and kind == owner:
+            raise PluginManifestError(f"{manifest_path}: {owner} requires [[contributions.{field}]]")
+        return ()
+    if kind != owner:
+        raise PluginManifestError(f"{manifest_path}: {field} is only valid for a {owner}")
+    try:
+        values = contribution[field]
+        if not isinstance(values, list) or any(not isinstance(item, Mapping) for item in values):
+            raise ValueError(f"{field} must be an array of tables")
+        if required and not values:
+            raise ValueError(f"{field} must not be empty")
+        return unique_declarations(tuple(model.from_dict(dict(item)) for item in values), key, field)
+    except (TypeError, ValueError) as exc:
+        raise PluginManifestError(f"{manifest_path}: invalid {field}: {exc}") from exc
+
+
+def _configuration(contribution: Mapping, package_dir: Path) -> tuple[dict, int]:
     declaration = contribution.get("configuration")
     if declaration is None:
-        return None, None
+        return {"type": "object", "properties": {}, "additionalProperties": False}, 1
     try:
         if not isinstance(declaration, Mapping) or set(declaration) != {"schema", "schema_version"}:
             raise ValueError("configuration requires schema and schema_version")
         version = declaration["schema_version"]
         if type(version) is not int or version < 1:
             raise ValueError("configuration.schema_version must be a positive integer")
-        return _schema(declaration["schema"], package_dir), version
+        return _schema(declaration["schema"], package_dir, allow_path_format=True), version
     except (OSError, ValueError, RecursionError) as exc:
         raise PluginManifestError(f"{package_dir / MANIFEST_NAME}: invalid configuration: {exc}") from exc
 
 
-def _payload_schemas(contribution: Mapping, kind: str, package_dir: Path) -> dict:
-    expected = {"trial", "result"} if kind == "paradigm" else {"command"} if kind == "effector" else set()
-    declaration = contribution.get("payload_schemas")
+def _trial_schema(contribution: Mapping, kind: str, package_dir: Path) -> dict | None:
+    declaration = contribution.get("trial_schema")
     try:
-        if not expected:
-            if "payload_schemas" in contribution:
-                raise ValueError(f"{kind} does not accept payload_schemas")
-            return {}
-        if not isinstance(declaration, Mapping) or set(declaration) != expected:
-            raise ValueError(f"{kind} requires exactly {sorted(expected)}")
-        return {name: _schema(declaration[name], package_dir) for name in sorted(expected)}
+        if kind != "paradigm":
+            if "trial_schema" in contribution:
+                raise ValueError(f"{kind} does not accept trial_schema")
+            return None
+        if "trial_schema" not in contribution:
+            raise ValueError("paradigm requires trial_schema")
+        return _schema(declaration, package_dir, allow_path_format=False)
     except (OSError, ValueError, RecursionError) as exc:
-        raise PluginManifestError(f"{package_dir / MANIFEST_NAME}: invalid payload_schemas: {exc}") from exc
+        raise PluginManifestError(f"{package_dir / MANIFEST_NAME}: invalid trial_schema: {exc}") from exc
 
 
-def _schema(name: object, package_dir: Path) -> dict:
+def _schema(name: object, package_dir: Path, *, allow_path_format: bool = True) -> dict:
     if (not isinstance(name, str) or not name or "\\" in name
             or ":" in name or Path(name).is_absolute() or ".." in Path(name).parts):
         raise ValueError("schema must be a relative package path")
@@ -279,7 +319,55 @@ def _schema(name: object, package_dir: Path) -> dict:
     if path.stat().st_size > 1024 * 1024:
         raise ValueError("schema exceeds 1 MiB")
     schema = strict_json_loads(path.read_text(encoding="utf-8"))
-    return validate_schema(schema)
+    return validate_schema(schema, allow_path_format=allow_path_format)
+
+
+def validate_package_imports(package_dir: Path) -> None:
+    """Statically verify Python imports without executing plugin code.
+
+    Imports of ``omnibci`` must target ``omnibci.sdk`` exclusively, and relative
+    imports must remain within *package_dir*.
+    """
+    root = package_dir.resolve()
+    for path in sorted(root.rglob("*.py")):
+        relative = path.relative_to(root)
+        if is_bytecode_path(relative):
+            continue
+        if path.is_symlink() or not path.resolve().is_relative_to(root):
+            raise PluginManifestError(f"{relative.as_posix()}: Python source resolves outside package root")
+        if not path.is_file():
+            continue
+        label = relative.as_posix()
+        try:
+            source = path.read_bytes()
+            tree = ast.parse(source, filename=label)
+        except (OSError, UnicodeDecodeError, SyntaxError, ValueError, LookupError) as exc:
+            raise PluginManifestError(f"{label}: invalid Python source: {exc}") from exc
+        max_level = len(relative.parts)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "omnibci" or (
+                        alias.name.startswith("omnibci.") and alias.name != "omnibci.sdk"
+                    ):
+                        raise PluginManifestError(
+                            f"{label}:{node.lineno}: private OmniBCI import {alias.name!r}; import from omnibci.sdk"
+                        )
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    if node.level > max_level:
+                        raise PluginManifestError(
+                            f"{label}:{node.lineno}: relative import escapes the plugin package root"
+                        )
+                elif node.module == "omnibci":
+                    if any(alias.name != "sdk" for alias in node.names):
+                        raise PluginManifestError(
+                            f"{label}:{node.lineno}: private OmniBCI import; import from omnibci.sdk"
+                        )
+                elif node.module and node.module.startswith("omnibci.") and node.module != "omnibci.sdk":
+                    raise PluginManifestError(
+                        f"{label}:{node.lineno}: private OmniBCI import {node.module!r}; import from omnibci.sdk"
+                    )
 
 
 def resolve_entrypoint_path(
@@ -352,8 +440,9 @@ def parse_manifest(
         # They prevent a broken package from exposing another copy as a fallback.
         publisher = package.get("publisher")
         name, version = package.get("id"), package.get("version")
-        if isinstance(publisher, str) and publisher.strip() and isinstance(name, str) and name.strip():
-            exc.package_id = f"{publisher.strip()}.{name.strip()}"
-        if isinstance(version, str) and version.strip():
-            exc.version = version.strip()
+        if (isinstance(publisher, str) and publisher and publisher == publisher.strip()
+                and isinstance(name, str) and name and name == name.strip()):
+            exc.package_id = f"{publisher}.{name}"
+        if isinstance(version, str) and version and version == version.strip():
+            exc.version = version
         raise

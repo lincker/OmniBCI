@@ -29,13 +29,14 @@ class OutputSession(ABC, Generic[Process]):
 
     def __init__(self, ipc_host: PeerHostPort, process_manager: Process | None = None,
                  command_results: CommandExecutor | None = None, admission=None, *,
-                 plugin_preparer=None, snapshot_provider=None):
+                 plugin_preparer=None, external_content_pinner=None, snapshot_provider=None):
         self.auto_spawn_key = f"{self.role.upper()}.auto_spawn"
         self._host = ipc_host
         self._process_manager = process_manager
         self._command_results = command_results
         self._admission = admission or RuntimeAdmission()
         self._plugin_preparer = plugin_preparer
+        self._external_content_pinner = external_content_pinner
         self._snapshot_provider = snapshot_provider
         self._state_lock = RLock()
         self._state_listeners = []
@@ -133,8 +134,11 @@ class OutputSession(ABC, Generic[Process]):
         snapshot = module_runtime_settings(selected, self.role)
         snapshot.update({"CONFIG.generation": str(uuid4()), "CONFIG.operation_id": uuid4().hex,
                          "CONFIG.engine_revision": None})
-        if snapshot_is_auto_spawn(snapshot, self.role) and self._plugin_preparer is not None:
-            snapshot = self._plugin_preparer(snapshot, (self.role,))
+        if snapshot_is_auto_spawn(snapshot, self.role):
+            if self._plugin_preparer is not None:
+                snapshot = self._plugin_preparer(snapshot, (self.role,))
+        elif self._external_content_pinner is not None:
+            snapshot = self._external_content_pinner(snapshot, (self.role,))
         return snapshot
 
     def _prepare(self, selected: RuntimeSnapshot) -> RuntimeSnapshot:

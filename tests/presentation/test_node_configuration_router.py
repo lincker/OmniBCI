@@ -41,7 +41,20 @@ def node_api(stimulation_host, actuation_service):
     app = FastAPI()
     register_exception_handlers(app)
     app.include_router(router, prefix="/api/v1")
-    stimulation = StimulationAppService(stimulation_host, admission=engine.admission)
+    def pin_external(snap, modules):
+        return {
+            **snap,
+            "PLUGINS.expected_content_sha256": {
+                item["slot"]: "e" * 64
+                for item in snap.get("PLUGINS.bindings", ())
+                if item["slot"].split(".", 1)[0] in modules
+            },
+        }
+
+    actuation_service._external_content_pinner = pin_external
+    stimulation = StimulationAppService(
+        stimulation_host, admission=engine.admission, external_content_pinner=pin_external,
+    )
     app.state.container = SimpleNamespace(stimulation=stimulation, actuation=actuation_service,
         node_configuration=NodeConfigurationService(profiles, stimulation=stimulation, actuation=actuation_service))
     with TestClient(app) as client:

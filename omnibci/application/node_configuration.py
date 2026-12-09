@@ -65,12 +65,14 @@ class NodeConfiguration:
     operation_id: str | None
     _settings_json: str = field(repr=False)
     _bindings_json: str = field(repr=False)
+    _expected_content_sha256_json: str | None = field(repr=False)
     format_version: int = 1
 
     def __init__(self, role: str, module_revisions: dict[str, str], engine_revision: str | None,
                  generation: str | None, settings: dict,
                  bindings: tuple[ProfileBinding, ...], format_version: int = 1,
-                 *, operation_id: str | None = None):
+                 *, operation_id: str | None = None,
+                 expected_content_sha256: dict[str, str] | None = None):
         _validate_role(role)
         if type(format_version) is not int or format_version != 1:
             raise PluginSchemaError("Unsupported node configuration format_version")
@@ -100,6 +102,21 @@ class NodeConfiguration:
         missing = _REQUIRED_SLOTS[role] - slots
         if missing:
             raise PluginSchemaError("Missing required node selections: " + ", ".join(sorted(missing)))
+        if generation is not None and expected_content_sha256 is None:
+            raise PluginSchemaError(
+                "Running node configuration requires expected_content_sha256 for every selected slot"
+            )
+        if generation is None and expected_content_sha256 is not None:
+            raise PluginSchemaError(
+                "Selected node configuration must not include expected_content_sha256"
+            )
+        if expected_content_sha256 is not None:
+            if (not isinstance(expected_content_sha256, dict)
+                    or set(expected_content_sha256) != slots
+                    or any(not is_valid_sha256(digest) for digest in expected_content_sha256.values())):
+                raise PluginSchemaError(
+                    "Node expected_content_sha256 must map every selected slot to a valid SHA-256 digest"
+                )
         object.__setattr__(self, "role", role)
         object.__setattr__(self, "_module_revisions_json", _canonical(module_revisions))
         object.__setattr__(self, "engine_revision", engine_revision)
@@ -108,6 +125,15 @@ class NodeConfiguration:
         object.__setattr__(self, "format_version", format_version)
         object.__setattr__(self, "_settings_json", _canonical(settings))
         object.__setattr__(self, "_bindings_json", _canonical([binding.to_dict() for binding in bindings]))
+        object.__setattr__(
+            self,
+            "_expected_content_sha256_json",
+            _canonical(expected_content_sha256) if expected_content_sha256 is not None else None,
+        )
+
+    @property
+    def expected_content_sha256(self) -> dict[str, str] | None:
+        return json.loads(self._expected_content_sha256_json) if self._expected_content_sha256_json is not None else None
 
     @property
     def module_revisions(self) -> dict[str, str]:
@@ -125,11 +151,15 @@ class NodeConfiguration:
         return {"format_version": self.format_version, "role": self.role,
                 "module_revisions": self.module_revisions, "engine_revision": self.engine_revision,
                 "generation": self.generation, "operation_id": self.operation_id, "settings": self.settings,
-                "bindings": json.loads(self._bindings_json)}
+                "bindings": json.loads(self._bindings_json),
+                "expected_content_sha256": self.expected_content_sha256}
 
     @classmethod
     def from_dict(cls, data: dict) -> NodeConfiguration:
-        fields = {"format_version", "role", "module_revisions", "engine_revision", "generation", "operation_id", "settings", "bindings"}
+        fields = {
+            "format_version", "role", "module_revisions", "engine_revision",
+            "generation", "operation_id", "settings", "bindings", "expected_content_sha256",
+        }
         if not isinstance(data, dict) or set(data) != fields or not isinstance(data["bindings"], list):
             raise PluginSchemaError("Node configuration has missing or unknown fields")
         return cls(**{**data, "bindings": tuple(ProfileBinding.from_dict(item) for item in data["bindings"])})
@@ -144,6 +174,18 @@ def project_node_configuration(runtime_snapshot: dict, role: str) -> NodeConfigu
                      if item.get("kind") in _ROLE_KINDS[role])
     if len({binding.slot for binding in bindings}) != len(bindings):
         raise PluginSchemaError("Duplicate activation slot")
+    raw_expected = runtime_snapshot.get("PLUGINS.expected_content_sha256")
+    expected_content_sha256 = None
+    if raw_expected is not None:
+        if not isinstance(raw_expected, dict) or any(not isinstance(slot, str) for slot in raw_expected):
+            raise PluginSchemaError("Node expected_content_sha256 must map slots to SHA-256 digests")
+        role_expected = {
+            slot: digest
+            for slot, digest in raw_expected.items()
+            if slot.split(".", 1)[0] == role
+        }
+        if role_expected:
+            expected_content_sha256 = role_expected
     settings = {key: value for key, value in runtime_snapshot.items() if key in _ROLE_SETTING_KEYS[role]}
     return NodeConfiguration(
         role=role, module_revisions={module: runtime_snapshot.get("CONFIG.module_revisions", {}).get(module)
@@ -152,6 +194,7 @@ def project_node_configuration(runtime_snapshot: dict, role: str) -> NodeConfigu
         generation=runtime_snapshot.get("CONFIG.generation"), settings=settings,
         operation_id=runtime_snapshot.get("CONFIG.operation_id"),
         bindings=bindings,
+        expected_content_sha256=expected_content_sha256,
     )
 
 
@@ -165,7 +208,9 @@ def materialize_node_configuration(configuration: NodeConfiguration,
         if definition.kind != binding.kind or definition.selection != binding.selection:
             raise PluginSchemaError(f"{binding.slot}: the exact selected plugin is unavailable")
         if not definition.available:
-            raise PluginSchemaError(f"{binding.slot}: unavailable on this platform")
+            raise PluginSchemaError(
+                f"{binding.slot}: {definition.availability_error or 'unavailable on this platform'}"
+            )
         if definition.schema is None:
             raise PluginSchemaError(f"{binding.slot}: plugin has no configuration schema")
         if definition.configuration_version != binding.configuration_version:
@@ -175,6 +220,8 @@ def materialize_node_configuration(configuration: NodeConfiguration,
             raise PluginSchemaError(f"{binding.slot}: snapshot must include resolved defaults")
         bindings.append(binding.to_dict())
     result["PLUGINS.bindings"] = bindings
+    if configuration.expected_content_sha256 is not None:
+        result["PLUGINS.expected_content_sha256"] = configuration.expected_content_sha256
     result["CONFIG.module_revisions"] = configuration.module_revisions
     result["CONFIG.engine_revision"] = configuration.engine_revision
     if configuration.generation is not None:

@@ -18,13 +18,13 @@ class PluginSchemaError(ValueError):
 _MAX_SCHEMA_DEPTH = 16
 _MAX_JSON_DEPTH = 64
 _MAX_PARAMETER_BYTES = 1024 * 1024
-_COMMON = {"type", "title", "description", "default", "enum", "x-scope", "x-apply", "x-widget"}
+_COMMON = {"type", "title", "description", "default", "enum", "x-scope", "x-apply"}
 _KEYWORDS = {
     "object": {"properties", "required", "additionalProperties"},
     "array": {"items", "minItems", "maxItems"},
     "integer": {"minimum", "maximum"},
     "number": {"minimum", "maximum"},
-    "string": {"minLength", "maxLength"},
+    "string": {"minLength", "maxLength", "format"},
     "boolean": set(),
 }
 
@@ -59,7 +59,7 @@ def _copy_json(value: Any, path: str, depth: int = 0) -> Any:
     _fail(path, "value must contain JSON-compatible types only")
 
 
-def _validate_schema_node(schema: Any, path: str, depth: int = 0) -> None:
+def _validate_schema_node(schema: Any, path: str, depth: int = 0, *, allow_path_format: bool = True) -> None:
     if depth > _MAX_SCHEMA_DEPTH:
         _fail(path, f"schema nesting exceeds depth {_MAX_SCHEMA_DEPTH}")
     if not isinstance(schema, dict):
@@ -77,8 +77,11 @@ def _validate_schema_node(schema: Any, path: str, depth: int = 0) -> None:
                          ("x-apply", {"restart", "module", "trial"})):
         if key in schema and (not isinstance(schema[key], str) or schema[key] not in allowed):
             _fail(_field(path, key), f"must be one of {', '.join(sorted(allowed))}")
-    if "x-widget" in schema and (kind != "string" or schema["x-widget"] != "file-path"):
-        _fail(_field(path, "x-widget"), "file-path is supported only for string fields")
+    if "format" in schema:
+        if schema["format"] != "path":
+            _fail(_field(path, "format"), "only format 'path' is supported")
+        if not allow_path_format:
+            _fail(_field(path, "format"), "format 'path' is only supported in configuration schemas")
 
     if kind == "object":
         if schema.get("additionalProperties") is not False:
@@ -93,11 +96,13 @@ def _validate_schema_node(schema: Any, path: str, depth: int = 0) -> None:
         if any(key not in properties for key in required):
             _fail(_field(path, "required"), "contains an undeclared property")
         for key, child in properties.items():
-            _validate_schema_node(child, _field(f"{path}.properties", key), depth + 1)
+            _validate_schema_node(child, _field(f"{path}.properties", key), depth + 1,
+                                  allow_path_format=allow_path_format)
     elif kind == "array":
         if "items" not in schema:
             _fail(_field(path, "items"), "an item schema is required")
-        _validate_schema_node(schema["items"], _field(path, "items"), depth + 1)
+        _validate_schema_node(schema["items"], _field(path, "items"), depth + 1,
+                              allow_path_format=allow_path_format)
 
     bounds = {"integer": ("minimum", "maximum"), "number": ("minimum", "maximum"),
               "string": ("minLength", "maxLength"), "array": ("minItems", "maxItems")}
@@ -176,15 +181,17 @@ def _validate_value(schema: dict, value: Any, path: str, *,
                 _fail(path, f"must contain at least {schema['minLength']} characters")
             if "maxLength" in schema and len(value) > schema["maxLength"]:
                 _fail(path, f"must contain at most {schema['maxLength']} characters")
+            if schema.get("format") == "path" and value != "" and not value.strip():
+                _fail(path, "path must not be whitespace-only")
     if check_enum and "enum" in schema and result not in schema["enum"]:
         _fail(path, "must match one of the declared enum values")
     return result
 
 
-def validate_schema(schema: dict) -> dict:
+def validate_schema(schema: dict, *, allow_path_format: bool = True) -> dict:
     """Return a validated, independent schema copy or raise PluginSchemaError."""
     result = _copy_json(schema, "schema")
-    _validate_schema_node(result, "schema")
+    _validate_schema_node(result, "schema", allow_path_format=allow_path_format)
     if result["type"] != "object":
         _fail("schema.type", "configuration root must be an object")
     return result

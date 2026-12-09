@@ -9,10 +9,11 @@ def source_descriptor(observation: SourceObservation, *, source_id: str, connect
     info = observation.signal_info
     if info is None:
         return None
+    signal_count = info.signal_channel_count
     return {**info.to_dict(), "source_id": source_id, "connection_id": connection_id,
             "native_event": observation.native_event, "provenance": observation.provenance,
-            "trigger_row_index": info.trigger_row_index, "signal_channel_count": info.signal_channel_count,
-            "output_row_count": info.output_row_count}
+            "trigger_row_index": signal_count, "signal_channel_count": signal_count,
+            "output_row_count": signal_count + 1}
 
 
 def descriptor_layout(value: dict) -> SignalInfo:
@@ -25,15 +26,31 @@ def descriptor_layout(value: dict) -> SignalInfo:
     info = SignalInfo.from_dict({key: data.get(key) for key in ("sample_rate", "channels")})
     SourceObservation(native_text="", signal_info=info,
                       native_event=data.get("native_event"), provenance=data.get("provenance"))
-    for field in ("trigger_row_index", "signal_channel_count", "output_row_count"):
+    expected = {
+        "trigger_row_index": info.signal_channel_count,
+        "signal_channel_count": info.signal_channel_count,
+        "output_row_count": info.signal_channel_count + 1,
+    }
+    for field, count in expected.items():
         integer(data.get(field), field, 1)
-        if data[field] != getattr(info, field):
+        if data[field] != count:
             raise ValueError(f"{field} does not match acquisition channels")
     return info
 
 
 def source_fingerprint(descriptor: dict) -> str:
-    return fingerprint({key: value for key, value in descriptor.items() if key != "connection_id"})
+    info = descriptor_layout(descriptor)
+    signal_count = info.signal_channel_count
+    canonical = {
+        **info.to_dict(),
+        "source_id": descriptor["source_id"],
+        "native_event": descriptor["native_event"],
+        "provenance": descriptor["provenance"],
+        "trigger_row_index": signal_count,
+        "signal_channel_count": signal_count,
+        "output_row_count": signal_count + 1,
+    }
+    return fingerprint(canonical)
 
 
 def metadata_receipt(value: dict) -> dict:

@@ -32,15 +32,22 @@ from omnibci.shared.events import EventType
 async def test_scan45_ch1_to_ch9_numeric_mapping_publishes_trial_without_session_commands(monkeypatch):
     sample_rate = 500
     generation, revision = "scan45-generation", "scan45-revision"
+    from omnibci.domain.ports.acquisition import SourceObservation
     reader = Scan45DataReader(parameters={'channel_count': 10, 'sample_rate': sample_rate}, resource_root=Path(__file__).parent)
     reader._is_connected = True
-    observation = await reader.observe()
-    source = observation.signal_info
+    source = await reader.observe()
+    observation = SourceObservation(
+        native_text=reader.native_metadata(),
+        signal_info=source,
+        native_event=reader.trigger_mode,
+        provenance=reader.provenance,
+    )
     assert [channel.name for channel in source.channels] == [f"CH{index}" for index in range(1, 10)]
-    assert source.output_row_count == 10 and source.trigger_row_index == 9
+    assert source.signal_channel_count == 9
+    assert not hasattr(source, "output_row_count") and not hasattr(source, "trigger_row_index")
     inputs = ProcessingInput(outputs=tuple(
-        ChannelBinding(str(index + 1), channel.channel_id, "eeg")
-        for index, channel in enumerate(source.channels)
+        ChannelBinding(str(index + 1), signal_type="eeg", source_channel_index=index)
+        for index in range(source.signal_channel_count)
     ))
     plan = compile_processing_plan(source, inputs, acquisition_revision=revision)
     assert [channel.name for channel in plan.output_channels] == [str(index) for index in range(1, 10)]
@@ -132,8 +139,8 @@ async def test_scan45_ch1_to_ch9_numeric_mapping_publishes_trial_without_session
         for start, end in bounds:
             body = raw[:, start:end].T.astype("<u4").tobytes()
             parsed = reader._parse_body_data(Scan45Message.Header("DATA", 2, 2, len(body)), body)
-            np.testing.assert_array_equal(parsed[:-1], eeg[:, start:end])
-            np.testing.assert_array_equal(parsed[-1], expected_events[start:end])
+            np.testing.assert_array_equal(parsed.samples, eeg[:, start:end])
+            np.testing.assert_array_equal(parsed.events, expected_events[start:end])
             parsed_chunks.append(parsed)
 
         monkeypatch.setattr(reader, "read_chunk", AsyncMock(side_effect=[*parsed_chunks, None]))
@@ -151,7 +158,7 @@ async def test_scan45_ch1_to_ch9_numeric_mapping_publishes_trial_without_session
         normalized_events = np.zeros(times.size, dtype=int)
         normalized_events[25] = 1
         for chunk, parsed, (start, end) in zip(acquired, parsed_chunks, bounds, strict=True):
-            np.testing.assert_array_equal(parsed[-1], expected_events[start:end])
+            np.testing.assert_array_equal(parsed.events, expected_events[start:end])
             np.testing.assert_array_equal(chunk.data, eeg[:, start:end])
             np.testing.assert_array_equal(chunk.triggers, normalized_events[start:end])
             mapped = plan.apply(chunk)

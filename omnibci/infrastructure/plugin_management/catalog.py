@@ -18,7 +18,10 @@ from typing import Callable, Iterable, Literal, Optional
 
 import omnibci
 from omnibci.infrastructure.plugin_management.registry import enabled_package_directories
-from omnibci.infrastructure.plugin_management.compatibility import installed_host_version
+from omnibci.infrastructure.plugin_management.compatibility import (
+    check_engines,
+    installed_host_version,
+)
 
 from omnibci.application.plugin_management.identity import PLUGIN_KINDS, PluginSelection
 from omnibci.application.plugin_management.packages import PluginPackageStorageError
@@ -391,22 +394,43 @@ class PluginCatalog:
         return tuple(resolved)
 
 
-def adapt_descriptor(descriptor: PluginDescriptor, platform_name: str):
+def adapt_descriptor(
+    descriptor: PluginDescriptor,
+    platform_name: str,
+    *,
+    host_version: str | None = None,
+):
     """Adapt a read-only plugin descriptor to application configuration metadata."""
     from copy import deepcopy
     from omnibci.application.plugin_management.catalog import PluginConfiguration
 
+    effective_host = host_version if host_version is not None else installed_host_version()
+    availability_error: str | None = None
+    if not descriptor.supports_platform(platform_name):
+        if descriptor.package.platforms and descriptor.platforms:
+            required = tuple(p for p in descriptor.platforms if p in descriptor.package.platforms)
+        else:
+            required = descriptor.platforms or descriptor.package.platforms
+        detail = f" (requires {', '.join(required)})" if required else ""
+        availability_error = f"unavailable on platform {platform_name}{detail}"
+    else:
+        try:
+            check_engines(descriptor.package.engines, effective_host)
+        except ValueError as exc:
+            availability_error = f"unavailable on this host: {exc}"
     return PluginConfiguration(
         selection=descriptor.selection,
         kind=descriptor.category,
-        domain=descriptor.package.domain,
         label=descriptor.display_name,
         description=descriptor.description,
         schema=deepcopy(descriptor.configuration_schema),
         configuration_version=descriptor.configuration_version,
-        available=descriptor.supports_platform(platform_name),
+        available=availability_error is None,
+        availability_error=availability_error,
         controls=deepcopy(dict(descriptor.controls)),
         channel_requirements=descriptor.channel_requirements,
+        targets=descriptor.targets,
+        actions=descriptor.actions,
     )
 
 
@@ -420,12 +444,19 @@ class CatalogConfigurationAdapter:
         self.platform_name = platform_name if platform_name is not None else sys.platform
 
     def list(self, kind: str):
-        return [adapt_descriptor(descriptor, self.platform_name) for descriptor in self.catalog.list_contributions(kind)]
+        return [
+            adapt_descriptor(descriptor, self.platform_name, host_version=self.catalog.host_version)
+            for descriptor in self.catalog.list_contributions(kind)
+        ]
 
     def get(self, kind: str, selection: PluginSelection):
         from omnibci.application.plugin_management.schema import PluginSchemaError
 
         try:
-            return adapt_descriptor(self.catalog.resolve_selection(kind, selection), self.platform_name)
+            return adapt_descriptor(
+                self.catalog.resolve_selection(kind, selection),
+                self.platform_name,
+                host_version=self.catalog.host_version,
+            )
         except PluginResolutionError as exc:
             raise PluginSchemaError(str(exc)) from exc

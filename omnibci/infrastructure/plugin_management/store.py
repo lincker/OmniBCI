@@ -7,7 +7,11 @@ import shutil
 from typing import Callable, Mapping
 from uuid import uuid4
 
-from omnibci.application.plugin_management.identity import PluginSelection
+from omnibci.application.plugin_management.identity import (
+    PluginSelection,
+    is_valid_package_id,
+    is_valid_version,
+)
 from omnibci.application.plugin_management.packages import (
     MarketVerification,
     PackageContribution,
@@ -27,8 +31,15 @@ from omnibci.infrastructure.plugin_management.catalog import (
 )
 from omnibci.infrastructure.plugin_management.installer import PackageInstallError, PluginPackageInstaller
 from omnibci.infrastructure.plugin_management.manifest import PluginResolutionError
-from omnibci.infrastructure.plugin_management.paths import managed_package_path
+from omnibci.infrastructure.plugin_management.paths import is_legacy_package_identity, managed_package_path
 from omnibci.infrastructure.plugin_management.registry import InstalledPackageRegistry
+
+
+def _legacy_identity_error(package_id: str, version: str) -> str:
+    return (
+        f"Incompatible pre-v1 package identity {package_id}@{version}; "
+        "disable and remove or reinstall a v1 release"
+    )
 
 
 class ManagedPluginPackageStore:
@@ -47,8 +58,8 @@ class ManagedPluginPackageStore:
         self.registry = InstalledPackageRegistry(self.plugin_dir)
         self.max_archive_bytes = self.installer.limits.max_archive_bytes
 
-    def _path(self, package_id: str, version: str) -> Path:
-        path = managed_package_path(self.packages_dir, package_id, version)
+    def _path(self, package_id: str, version: str, *, allow_legacy: bool = False) -> Path:
+        path = managed_package_path(self.packages_dir, package_id, version, allow_legacy=allow_legacy)
         if not path.is_dir():
             raise PluginPackageNotFoundError(f"Installed package not found: {package_id}@{version}")
         return path
@@ -61,12 +72,21 @@ class ManagedPluginPackageStore:
         return descriptors
 
     def _read_package(self, package_id: str, version: str, *, enabled: bool) -> PackageVersion:
+        if not (is_valid_package_id(package_id) and is_valid_version(version)):
+            self._path(package_id, version, allow_legacy=True)
+            return PackageVersion(
+                package_id, version, package_id, None, None, (),
+                enabled=enabled, available=False, error=_legacy_identity_error(package_id, version),
+            )
         location = self._path(package_id, version)
         try:
             receipt = self.installer.read_receipt(location, package_id, version)
             descriptors = self._descriptors(package_id, version)
             first = descriptors[0]
-            definitions = [adapt_descriptor(item, self.installer.platform_name) for item in descriptors]
+            definitions = [
+                adapt_descriptor(item, self.installer.platform_name, host_version=self.installer.host_version)
+                for item in descriptors
+            ]
             return PackageVersion(
                 package_id,
                 version,
@@ -77,7 +97,6 @@ class ManagedPluginPackageStore:
                     PackageContribution(item.selection, item.kind, item.label, item.available)
                     for item in definitions
                 ),
-                domain=first.package.domain,
                 enabled=enabled,
                 available=any(item.available for item in definitions),
                 origin=receipt["origin"],
@@ -90,7 +109,7 @@ class ManagedPluginPackageStore:
         except (OSError, ValueError, KeyError, PluginResolutionError, PackageInstallError, PluginPackageError) as exc:
             return PackageVersion(
                 package_id, version, package_id, None, None, (),
-                domain=None, enabled=enabled, available=False, error=str(exc),
+                enabled=enabled, available=False, error=str(exc),
             )
 
     def install_archive(
@@ -101,7 +120,6 @@ class ManagedPluginPackageStore:
         expected_sha256: str | None = None,
         expected_package_id: str | None = None,
         expected_version: str | None = None,
-        expected_domain: str | None = None,
         expected_contributions: Mapping[str, str] | None = None,
     ) -> PackageInstallation:
         try:
@@ -111,7 +129,6 @@ class ManagedPluginPackageStore:
                 expected_sha256=expected_sha256,
                 expected_package_id=expected_package_id,
                 expected_version=expected_version,
-                expected_domain=expected_domain,
                 expected_contributions=expected_contributions,
             )
             return PackageInstallation(
@@ -139,6 +156,7 @@ class ManagedPluginPackageStore:
             raise PluginPackageStorageError("Managed packages directory must not be a symlink")
         enabled = self.registry.read()
         packages = []
+        seen: set[tuple[str, str]] = set()
         try:
             for family in sorted(self.packages_dir.iterdir()) if self.packages_dir.exists() else ():
                 if family.name.startswith("__") or not family.is_dir():
@@ -147,13 +165,31 @@ class ManagedPluginPackageStore:
                     raise PluginPackageStorageError("Managed package directory must not be a symlink")
                 for version in sorted(family.iterdir()):
                     if version.is_dir():
-                        packages.append(
-                            self._read_package(
-                                family.name,
-                                version.name,
-                                enabled=(family.name, version.name) in enabled,
+                        pair = (family.name, version.name)
+                        seen.add(pair)
+                        try:
+                            packages.append(
+                                self._read_package(
+                                    family.name,
+                                    version.name,
+                                    enabled=pair in enabled,
+                                )
                             )
+                        except PluginPackageError as exc:
+                            packages.append(
+                                PackageVersion(
+                                    family.name, version.name, family.name, None, None, (),
+                                    enabled=pair in enabled, available=False, error=str(exc),
+                                )
+                            )
+            for package_id, version in sorted(enabled - seen):
+                if is_legacy_package_identity(package_id, version):
+                    packages.append(
+                        PackageVersion(
+                            package_id, version, package_id, None, None, (),
+                            enabled=True, available=False, error=_legacy_identity_error(package_id, version),
                         )
+                    )
             return packages
         except OSError as exc:
             raise PluginPackageStorageError(f"Cannot read installed packages: {exc}") from exc
@@ -170,10 +206,21 @@ class ManagedPluginPackageStore:
             current = self.registry.read()
             pair = (package_id, version)
             was_enabled = pair in current
+            if not enabled and is_legacy_package_identity(package_id, version):
+                path = managed_package_path(self.packages_dir, package_id, version, allow_legacy=True)
+                if not was_enabled and not path.is_dir():
+                    raise PluginPackageNotFoundError(f"Installed package not found: {package_id}@{version}")
+                current.discard(pair)
+                if was_enabled:
+                    self.registry.write(current)
+                return PackageVersion(
+                    package_id, version, package_id, None, None, (),
+                    enabled=False, available=False, error=_legacy_identity_error(package_id, version),
+                )
             package = self._read_package(package_id, version, enabled=was_enabled)
             if enabled:
-                if package.error is not None or not package.available:
-                    raise PluginPackageError(package.error or "Package is not compatible with this host")
+                if package.error is not None:
+                    raise PluginPackageError(package.error)
                 self.verify_integrity(package_id, version)
                 expected_location = self._path(package_id, version)
                 for existing in self.catalog.scan_all():
@@ -196,7 +243,7 @@ class ManagedPluginPackageStore:
         with self.registry.access():
             if (package_id, version) in self.registry.read():
                 raise PluginPackageConflictError("Disable this package version before uninstalling it")
-            source = self._path(package_id, version)
+            source = self._path(package_id, version, allow_legacy=True)
             removed = self.packages_dir / f"__remove-{uuid4()}"
             try:
                 source.rename(removed)

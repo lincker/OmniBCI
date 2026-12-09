@@ -16,7 +16,7 @@ def package_archive(tmp_path, version="1.0.0", *, properties=None, schema_versio
     publisher, name = package_id.split(".")
     manifest = {
         "manifest_version": 1,
-        "package": {"id": name, "publisher": publisher, "version": version, "api_version": "1", "domain": "actuation"},
+        "package": {"id": name, "publisher": publisher, "version": version, "api_version": "1"},
         "contributions": [{"id": "output", "kind": "effector",
                            "entrypoint": "driver:Driver", "display_name": "Test output",
                            "configuration": {"schema": "configuration.schema.json", "schema_version": schema_version}}],
@@ -139,7 +139,7 @@ class Driver(Effector):
     marker = {version!r}
     def setup(self): pass
     def teardown(self): pass
-    def execute(self, command): pass
+    def execute(self, action_id, confidence=None): pass
     def quiesce(self): pass
 """
         package = store.install_archive(package_archive(tmp_path, version, code=code)).package
@@ -178,13 +178,11 @@ def test_changed_installed_code_cannot_be_enabled(store, tmp_path):
 
 
 def test_case_insensitive_filesystems_cannot_bypass_enablement_removal_guard(store, tmp_path):
-    store.install_archive(package_archive(tmp_path, "1.0.0-RC"))
-    store.set_enabled("acme.device", "1.0.0-RC", True)
-    with pytest.raises(PluginPackageError, match="exact installed spelling"):
-        store.remove("Acme.Device", "1.0.0-RC")
-    with pytest.raises(PluginPackageError, match="exact installed spelling"):
-        store.remove("acme.device", "1.0.0-rc")
-    assert store.get_package("acme.device", "1.0.0-RC").enabled
+    store.install_archive(package_archive(tmp_path, "1.0.0"))
+    store.set_enabled("acme.device", "1.0.0", True)
+    with pytest.raises(PluginPackageError, match="Invalid exact package identity|exact installed spelling"):
+        store.remove("Acme.Device", "1.0.0")
+    assert store.get_package("acme.device", "1.0.0").enabled
 
 
 def test_failed_atomic_state_write_preserves_previous_enablement(store, tmp_path, monkeypatch):
@@ -330,7 +328,7 @@ def test_inventory_and_configuration_use_the_installation_target(tmp_path, platf
         contents = {name: reader.read(name) for name in reader.namelist()}
     manifest = tomlkit.loads(contents["manifest.toml"].decode())
     manifest["package"]["platforms"] = [platform_name]
-    manifest["package"]["host_version"] = "88.0.0"
+    manifest["package"]["engines"] = {"omnibci": "==88.0.0"}
     contents["manifest.toml"] = tomlkit.dumps(manifest).encode()
     with zipfile.ZipFile(archive, "w") as writer:
         for name, data in contents.items():
@@ -396,9 +394,11 @@ def test_user_plugins_dir_preserves_windows_legacy_install_and_handles_conflicts
     code = (
         "from omnibci.sdk import Effector\n"
         "class Driver(Effector):\n"
-        "    def __init__(self, *, parameters, resource_root): self.gain = parameters['gain']\n"
+        "    def __init__(self, *, parameters, resource_root):\n"
+        "        super().__init__(parameters=parameters, resource_root=resource_root)\n"
+        "        self.gain = parameters['gain']\n"
         "    def setup(self): pass\n"
-        "    def execute(self, command): pass\n"
+        "    def execute(self, action_id, confidence=None): pass\n"
         "    def quiesce(self): pass\n"
         "    def teardown(self): pass\n"
     )
@@ -441,3 +441,104 @@ def test_user_plugins_dir_preserves_windows_legacy_install_and_handles_conflicts
     with pytest.raises(PluginPackageStorageError, match="PLUGINS.user_dir"):
         user_plugins_dir()
     assert user_plugins_dir(host_settings={"PLUGINS.user_dir": str(canonical)}) == canonical
+
+
+def test_legacy_pre_v1_packages_and_enablements_are_isolated_and_cleanable(store, tmp_path):
+    valid = store.install_archive(package_archive(tmp_path, "1.0.0")).package
+    store.set_enabled(valid.package_id, valid.version, True)
+
+    legacy_dir = store.packages_dir / "legacy.reader" / "1.0.0+lab"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "manifest.toml").write_text("manifest_version = 1\n", encoding="utf-8")
+
+    # Add a legacy enabled entry (with no directory) alongside the valid enabled entry.
+    state = json.loads(store.registry.path.read_text(encoding="utf-8"))
+    state["enabled"].append({"package_id": "Acme.sensor", "version": "1.0.0"})
+    store.registry.path.write_text(json.dumps(state), encoding="utf-8")
+
+    # Built-ins and the valid installed package remain discoverable; legacy entries are skipped.
+    catalog = PluginCatalog(plugin_dir=store.plugin_dir)
+    effectors = catalog.list_contributions("effector")
+    assert any(item.identifier == "omnibci.logger" for item in effectors)
+    assert any(item.identifier == "acme.device" and item.version == "1.0.0" for item in effectors)
+    assert all(item.identifier not in {"Acme.sensor", "legacy.reader"} for item in effectors)
+
+    listed = {(item.package_id, item.version): item for item in store.list_packages()}
+    assert listed[("acme.device", "1.0.0")].available and listed[("acme.device", "1.0.0")].enabled
+    assert not listed[("legacy.reader", "1.0.0+lab")].available
+    assert not listed[("legacy.reader", "1.0.0+lab")].enabled
+    assert "pre-v1" in (listed[("legacy.reader", "1.0.0+lab")].error or "")
+    assert not listed[("Acme.sensor", "1.0.0")].available
+    assert listed[("Acme.sensor", "1.0.0")].enabled
+
+    # Legacy entries cannot be enabled, but can be explicitly disabled and removed without editing files.
+    with pytest.raises(PluginPackageError, match="pre-v1"):
+        store.set_enabled("legacy.reader", "1.0.0+lab", True)
+    disabled = store.set_enabled("Acme.sensor", "1.0.0", False)
+    assert not disabled.enabled and disabled.package_id == "Acme.sensor"
+    store.remove("legacy.reader", "1.0.0+lab")
+    assert not legacy_dir.exists()
+    assert [(item.package_id, item.version) for item in store.list_packages()] == [("acme.device", "1.0.0")]
+
+
+def test_clean_legacy_cli_inspects_and_archives_pre_v1_state_preserving_valid_records(tmp_path, capsys):
+    from pathlib import Path
+    from uuid import uuid4
+    from omnibci.application.configuration.models import PluginProfile
+    from omnibci.application.plugin_management.identity import PluginSelection
+    from omnibci.infrastructure.repositories.configuration_repository import TomlConfigurationRepository
+    from omnibci.plugin_cli import main as plugin_cli_main
+
+    plugin_dir = tmp_path / "plugins"
+    config_dir = tmp_path / "config"
+    store = ManagedPluginPackageStore(plugin_dir)
+    valid = store.install_archive(package_archive(tmp_path, "1.0.0")).package
+    store.set_enabled(valid.package_id, valid.version, True)
+
+    legacy_pkg = store.packages_dir / "legacy.reader" / "1.0.0+lab"
+    legacy_pkg.mkdir(parents=True)
+    (legacy_pkg / "manifest.toml").write_text("legacy = true\n", encoding="utf-8")
+    state = json.loads(store.registry.path.read_text(encoding="utf-8"))
+    state["enabled"].append({"package_id": "Acme.sensor", "version": "1.0.0"})
+    store.registry.path.write_text(json.dumps(state), encoding="utf-8")
+
+    repo = TomlConfigurationRepository(config_dir)
+    valid_profile = repo.save_profile(PluginProfile(
+        profile_id=str(uuid4()), name="Valid file", kind="acquisition",
+        selection=PluginSelection("omnibci.file_reader", "default", "0.1.0"),
+        parameters={}, configuration_version=1,
+    ))
+    legacy_profile_id = str(uuid4())
+    legacy_profile_dir = config_dir / "plugin-profiles" / legacy_profile_id
+    legacy_profile_dir.mkdir(parents=True)
+    legacy_toml = tomlkit.dumps({
+        "profile_id": legacy_profile_id, "kind": "acquisition", "name": "Old reader",
+        "selection": {"package_id": "OmniBCI.file_reader", "contribution_id": "default", "version": "1.0.0-rc.1"},
+        "parameters": {}, "configuration_version": 1, "revision": 1,
+    })
+    (legacy_profile_dir / "current.toml").write_text(legacy_toml, encoding="utf-8")
+
+    # Dry-run reports all legacy items without modifying files.
+    assert plugin_cli_main(["clean-legacy", "--plugin-dir", str(plugin_dir), "--config-dir", str(config_dir)]) == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert not dry["applied"]
+    assert dry["legacy_enabled"] == [{"package_id": "Acme.sensor", "version": "1.0.0"}]
+    assert [item["package_id"] for item in dry["legacy_packages"]] == ["legacy.reader"]
+    assert [item["profile_id"] for item in dry["legacy_profiles"]] == [legacy_profile_id]
+    assert legacy_profile_dir.exists() and legacy_pkg.exists()
+
+    # --apply disables legacy enablement and archives legacy package & profile verbatim.
+    assert plugin_cli_main(["clean-legacy", "--plugin-dir", str(plugin_dir), "--config-dir", str(config_dir), "--apply"]) == 0
+    applied = json.loads(capsys.readouterr().out)
+    assert applied["applied"]
+    assert not legacy_pkg.exists()
+    assert not legacy_profile_dir.exists()
+    archived_profile = Path(applied["config_backup_dir"]) / "plugin-profiles" / legacy_profile_id / "current.toml"
+    assert archived_profile.read_text(encoding="utf-8") == legacy_toml
+    archived_pkg = Path(applied["plugin_backup_dir"]) / "packages" / "legacy.reader" / "1.0.0+lab" / "manifest.toml"
+    assert archived_pkg.read_text(encoding="utf-8") == "legacy = true\n"
+
+    # Valid profile and valid enabled package remain intact and discoverable.
+    assert repo.list_profiles() == [valid_profile]
+    assert store.registry.read() == {("acme.device", "1.0.0")}
+    assert [(item.package_id, item.version) for item in store.list_packages()] == [("acme.device", "1.0.0")]

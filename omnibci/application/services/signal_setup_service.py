@@ -178,6 +178,7 @@ class SignalSetupService:
         definition = self.profiles.get_plugin_configuration("decoder", PluginSelection.from_dict(selection))
         if definition.channel_requirements is not None:
             definition.channel_requirements.validate_channels(plan.output_channels)
+            definition.channel_requirements.validate_sample_rate(plan.source.sample_rate)
 
     def preview_input(self, value, *, expected_source_revision=None, decoder_selection=None):
         """Preview a decoder draft using only Acquisition-owned source facts."""

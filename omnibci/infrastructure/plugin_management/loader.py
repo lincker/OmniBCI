@@ -2,7 +2,9 @@
 # -*- coding: utf-8 -*-
 # @Author   : lincker <haolin.d.wu@gmail.com>
 # @Date     : 2026-01-28 05:58
+from copy import copy
 import hashlib
+import logging
 import sys
 from threading import RLock
 from importlib import import_module
@@ -14,12 +16,66 @@ from types import ModuleType
 from typing import Type, TypeVar
 
 from omnibci.application.plugin_management.schema import validate_parameters
+from omnibci.infrastructure.config_paths import resolve_schema_paths
+from omnibci.infrastructure.plugin_management.compatibility import (
+    check_dependencies, check_engines, installed_host_version,
+)
 from omnibci.infrastructure.plugin_management.descriptors import PluginDescriptor
 from omnibci.infrastructure.plugin_management.inventory import artifact_inventory, content_digest
 from omnibci.infrastructure.plugin_management.manifest import resolve_entrypoint_path
 from omnibci.domain.signal_info import SignalInfo
 
 T = TypeVar("T")
+
+_HOST_LOGGERS = {
+    "acquisition": "omnibci.infrastructure.acquisition.plugin",
+    "filter": "omnibci.infrastructure.signal_processing.plugin",
+    "decoder": "omnibci.infrastructure.signal_processing.plugin",
+    "epoch_detector": "omnibci.infrastructure.signal_processing.plugin",
+    "paradigm": "omnibci.infrastructure.stimulation.plugin",
+    "trigger": "omnibci.infrastructure.stimulation.plugin",
+    "effector": "omnibci.infrastructure.actuation.plugin",
+}
+
+
+class _PluginLogBridge(logging.Handler):
+    """Rewrite synthetic _omnibci_plugin_<sha256> logger names to readable package_id@version labels."""
+
+    def __init__(self, prefix: str, target_prefix: str) -> None:
+        super().__init__(logging.NOTSET)
+        self.prefix = prefix
+        self.target_prefix = target_prefix
+
+    def emit(self, record: logging.LogRecord) -> None:
+        suffix = record.name[len(self.prefix):] if record.name.startswith(self.prefix) else ""
+        mapped_name = f"{self.target_prefix}{suffix}"
+        target = logging.getLogger(mapped_name)
+        if not target.isEnabledFor(record.levelno):
+            return
+        mapped = copy(record)
+        mapped.name = mapped_name
+        target.handle(mapped)
+
+
+def _install_plugin_logging(prefix: str, descriptor: PluginDescriptor) -> None:
+    host_prefix = _HOST_LOGGERS.get(descriptor.category, "omnibci.plugins")
+    target_prefix = f"{host_prefix}.{descriptor.identifier}@{descriptor.version}"
+    plugin_logger = logging.getLogger(prefix)
+    if not any(isinstance(handler, _PluginLogBridge) for handler in plugin_logger.handlers):
+        plugin_logger.setLevel(1)
+        plugin_logger.propagate = False
+        plugin_logger.addHandler(_PluginLogBridge(prefix, target_prefix))
+
+
+def _remove_plugin_logging(prefix: str) -> None:
+    plugin_logger = logging.getLogger(prefix)
+    for handler in tuple(plugin_logger.handlers):
+        if isinstance(handler, _PluginLogBridge):
+            plugin_logger.removeHandler(handler)
+            handler.close()
+    if not plugin_logger.handlers:
+        plugin_logger.propagate = True
+        plugin_logger.setLevel(logging.NOTSET)
 
 
 class PluginLoadError(RuntimeError):
@@ -131,6 +187,7 @@ class PluginLoader:
             if name == prefix or name.startswith(f"{prefix}."):
                 _ENTRYPOINT_PATHS.pop(name, None)
         _ARTIFACT_FILES.pop(prefix, None)
+        _remove_plugin_logging(prefix)
 
     @classmethod
     def _prepare_module(
@@ -181,6 +238,12 @@ class PluginLoader:
                     f"{descriptor.identifier}/{descriptor.contribution_id} is not supported "
                     f"on {sys.platform}"
                 )
+            if descriptor.package.verified_files is None:
+                try:
+                    check_engines(descriptor.package.engines, installed_host_version())
+                    check_dependencies(dict(descriptor.package.requires))
+                except ValueError as exc:
+                    raise PluginLoadError(f"{descriptor.identifier}: {exc}") from exc
 
             expected_location = descriptor.location
             location = expected_location.resolve()
@@ -201,6 +264,7 @@ class PluginLoader:
             modules_before = set(sys.modules)
             try:
                 _ARTIFACT_FILES[prefix] = location, files
+                _install_plugin_logging(prefix, descriptor)
                 module_name, target, package_dir = cls._prepare_module(
                     prefix,
                     location,
@@ -254,11 +318,12 @@ class PluginLoader:
                 raise ValueError("Processing requires prepared input_signal")
             if descriptor.channel_requirements is not None:
                 descriptor.channel_requirements.validate_channels(kwargs["input_signal"].channels)
-            arguments = {
-                "parameters": validate_parameters(
-                    dict(descriptor.configuration_schema) if descriptor.configuration_schema is not None else None,
-                    kwargs["parameters"],
-                ),
+                descriptor.channel_requirements.validate_sample_rate(kwargs["input_signal"].sample_rate)
+            schema = dict(descriptor.configuration_schema) if descriptor.configuration_schema is not None else None
+            validated = validate_parameters(schema, kwargs["parameters"])
+            resolved = resolve_schema_paths(schema, validated)
+            arguments: dict[str, object] = {
+                "parameters": resolved,
                 "resource_root": descriptor.location,
             }
             if processing:

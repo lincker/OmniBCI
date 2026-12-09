@@ -48,10 +48,9 @@ def test_spawned_worker_preserves_old_trial_then_acknowledges_new_pipeline(tmp_p
     (plugin / "manifest.toml").write_text('''manifest_version = 1
 [package]
 id = "trial_fixture"
-publisher = "Tests"
+publisher = "tests"
 version = "1.0.0"
 api_version = "1"
-domain = "processing"
 [[contributions]]
 id = "default"
 kind = "decoder"
@@ -74,13 +73,14 @@ class ValueDecoder(Decoder):
         pass
     def teardown(self):
         pass
-    def __init__(self, *, parameters, resource_root, input_signal):
+    def __init__(self, *, input_signal, parameters, resource_root):
+        super().__init__(input_signal=input_signal, parameters=parameters, resource_root=resource_root)
         self.target = parameters["target"]
         self.root = Path(parameters["marker_dir"])
         (self.root / f"constructed-{self.target}").write_text("ready")
     def should_decode(self, data):
         return False
-    def decode(self, data, *, latest_raw_segment):
+    def decode(self, data, is_final=False):
         return Prediction(self.target)
     def begin_epoch(self):
         (self.root / f"epoch-{self.target}").write_text("ready")
@@ -89,7 +89,7 @@ class ValueDecoder(Decoder):
     install_package_root(plugin)
     catalog = PluginCatalog()
     decoder = next(item for item in catalog.list_contributions("decoder")
-                   if item.package.identifier == "Tests.trial_fixture")
+                   if item.package.identifier == "tests.trial_fixture")
     detector = catalog.resolve_selection("epoch_detector", builtin_selection("epoch_detector", "DEFAULT_EPOCH_DETECTOR"))
     snapshot = {"CONFIG.module_revisions": {"acquisition": "a" * 64, "processing": "a" * 64, "stimulation": "a" * 64, "actuation": "a" * 64}, "CONFIG.engine_revision": "b" * 64, "CONFIG.generation": "run",
                 "ACQUISITION.sample_rate": 250, "ALGORITHM.baseline_duration": 0.0,
@@ -119,7 +119,7 @@ class ValueDecoder(Decoder):
         wait_for_startup_report(receiver, process, component="Signal Processing", timeout_s=10,
                                 expected_module_revisions={"processing": "a" * 64}, expected_engine_revision="b" * 64, expected_generation="run")
         assert not list((tmp_path / "profiles" / "execution-history").glob("*.json"))
-        source = SignalInfo(sample_rate=250, channels=(ChannelDescriptor(0, "O1", channel_id="channel-0"),))
+        source = SignalInfo(sample_rate=250, channels=(ChannelDescriptor("O1", index=0, channel_id="channel-0"),))
         plan = compile_processing_plan(source, ProcessingInput(), acquisition_revision="a" * 64)
         receipt = {"generation": "run", "acquisition_revision": "a" * 64, "processing_revision": "a" * 64, "engine_revision": "b" * 64, "connection_id": "connection",
                    "source_fingerprint": "f" * 64, "plan_fingerprint": plan.fingerprint, "input_id": "test-input"}
@@ -131,18 +131,19 @@ class ValueDecoder(Decoder):
         data.put(ProcessingInputStart("attach", SignalPreparationReceipt.from_value(receipt), 0))
         attached = _event(events, EventType.CommandResult, lambda event: event.data.command_id == "attach")
         assert attached.ok, attached.message
-        data.put(SignalChunk(1, 1, np.array([[1., 1., 1.], [7., 0., 0.]])))
+        from omnibci.domain.ports.acquisition import SourceChunk
+        data.put(SignalChunk(1, 1, SourceChunk(samples=np.array([[1., 1., 1.]]), events=np.array([7, 0, 0], dtype=np.int64))))
         _wait_file(markers / "epoch-1")
         commands.put((SignalProcessorCommand.stage_configuration, CommandRequest("update", {
             "settings_snapshot": replacement, "expected_revision": "a" * 64, "generation": "run", "engine_revision": "b" * 64, "boundary": "trial",
         })))
         _wait_file(markers / "constructed-2")
-        data.put(SignalChunk(2, 2, np.array([[1., 1., 1.], [0., 9., 0.]])))
+        data.put(SignalChunk(2, 2, SourceChunk(samples=np.array([[1., 1., 1.]]), events=np.array([0, 9, 0], dtype=np.int64))))
         old_trial = _event(events, EventType.TrialCompleted)
         assert old_trial.processing_revision == "a" * 64 and old_trial.classification.target_id == 1
         receipt = _event(events, EventType.CommandResult, lambda event: event.data.command_id == "update")
         assert receipt.ok and receipt.data["applied_revision"] == "c" * 64
-        data.put(SignalChunk(3, 3, np.array([[1., 1., 1.], [0., 11., 0.]])))
+        data.put(SignalChunk(3, 3, SourceChunk(samples=np.array([[1., 1., 1.]]), events=np.array([0, 11, 0], dtype=np.int64))))
         new_trial = _event(events, EventType.TrialCompleted)
         assert new_trial.processing_revision == "c" * 64 and new_trial.classification.target_id == 2
         assert old_trial.generation == new_trial.generation == "run"

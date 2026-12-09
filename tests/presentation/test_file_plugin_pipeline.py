@@ -57,7 +57,16 @@ def test_file_starter_decoder_and_logger_preserve_trial_and_execution_identity(t
             binding("processing.epoch_detector", "epoch_detector", "DEFAULT_EPOCH_DETECTOR", {})]},
         "actuation": {"expected_revision": None, "settings": {
             **MODULE_SETTING_DEFAULTS["actuation"], "ACTUATION.server_port": port,
-        }, "bindings": [binding("actuation.effector", "effector", "logger", {})]},
+        }, "bindings": [binding(
+            "actuation.effector", "effector", "logger", {},
+            target_mapping={
+                "schema_version": 1,
+                "bindings": [
+                    {"target_id": 1, "action_id": "move_up"},
+                    {"target_id": 2, "action_id": "move_down"},
+                ],
+            },
+        )]},
     }
     received, acknowledgements, trials = Event(), [], []
 

@@ -53,7 +53,7 @@ class TestFilterLoading:
         from omnibci.infrastructure.plugin_management.catalog import PluginCatalog
         from uuid import uuid4
         descriptor = PluginCatalog().resolve_selection("filter", builtin_selection("filter", "BASELINE_CORRECTION"))
-        selection = replace(descriptor.selection, package_id="missing") if missing else descriptor.selection
+        selection = replace(descriptor.selection, package_id="missing.filter") if missing else descriptor.selection
         return prepared_snapshot({"PLUGINS.bindings": [ProfileBinding(
             f"processing.filter.{uuid4()}", "filter", None, selection, {},
         ).to_dict() for _ in range(count)]})
@@ -91,7 +91,7 @@ class TestAlgorithmLoading:
                                            processing_input=ProcessingInput() if kind == "decoder" else None).to_dict())
         snapshot["PLUGINS.bindings"] = bindings
         snapshot = prepared_snapshot(snapshot)
-        source = SignalInfo(sample_rate=250, channels=(ChannelDescriptor(0, "O1", signal_type="eeg", unit="V", channel_id="channel-0"),))
+        source = SignalInfo(sample_rate=250, channels=(ChannelDescriptor("O1", signal_type="eeg", unit="V", index=0, channel_id="channel-0"),))
         plan = compile_processing_plan(source, ProcessingInput(), acquisition_revision=snapshot["CONFIG.module_revisions"]["processing"])
         with patch.object(
             PluginLoader, "load_entrypoint", wraps=PluginLoader.load_entrypoint
@@ -130,6 +130,9 @@ class TestProcessorWiring:
         reporter = MagicMock(spec=StartupReporter)
 
         class InvalidTargetDecoder(Decoder):
+            def __init__(self):
+                pass
+
             def setup(self):
                 pass
 
@@ -142,11 +145,11 @@ class TestProcessorWiring:
             def should_decode(self, window):
                 return False
 
-            def decode(self, window, *, latest_raw_segment):
+            def decode(self, window, is_final=False):
                 reporter.ready.assert_called_once_with()
                 return Prediction(1.9)
 
-        source = SignalInfo(sample_rate=250, channels=(ChannelDescriptor(0, "O1", channel_id="channel-0"),))
+        source = SignalInfo(sample_rate=250, channels=(ChannelDescriptor("O1", index=0, channel_id="channel-0"),))
         inputs = ProcessingInput()
         plan = compile_processing_plan(source, inputs, acquisition_revision="test-revision")
         receipt = {
@@ -178,7 +181,8 @@ class TestProcessorWiring:
                 if event.data.command_id == "prepare":
                     data_manager.put_data(ProcessingInputStart("attach", SignalPreparationReceipt.from_value(receipt), 0))
                 elif event.data.command_id == "attach":
-                    data_manager.put_data(SignalChunk(1, 1, np.array([[1., 2., 3.], [7., 0., 9.]])))
+                    from omnibci.domain.ports.acquisition import SourceChunk
+                    data_manager.put_data(SignalChunk(1, 1, SourceChunk(samples=np.array([[1., 2., 3.]]), events=np.array([7, 0, 9], dtype=np.int64))))
 
         worker.event_bus.put_event.side_effect = feed_after_preparation
         next_data = data_manager.get_data

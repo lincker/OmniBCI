@@ -6,11 +6,10 @@
 manifest_version = 1
 
 [package]
-domain = "stimulation"
-id = "classic40SSVEP"
+id = "classic40_ssvep"
 version = "0.1.0"
 api_version = "1"
-publisher = "OmniBCI"
+publisher = "omnibci"
 
 [[contributions]]
 id = "default"
@@ -18,6 +17,7 @@ kind = "paradigm"
 entrypoint = "ssvep:Classic40SSVEP_2"
 display_name = "Classic 40-target SSVEP"
 description = "40-class steady-state visual evoked potential paradigm (THUBCI)."
+trial_schema = "trial.schema.json"
 
 [contributions.controls.n_trials]
 label = "Trial count"
@@ -39,7 +39,3 @@ payload_key = "event_id"
 [contributions.configuration]
 schema = "default.schema.json"
 schema_version = 1
-
-[contributions.payload_schemas]
-trial = "trial.schema.json"
-result = "result.schema.json"

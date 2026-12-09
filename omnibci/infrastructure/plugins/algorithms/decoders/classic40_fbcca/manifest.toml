@@ -3,11 +3,10 @@
 manifest_version = 1
 
 [package]
-domain = "processing"
 id = "classic40_fbcca"
 version = "0.1.0"
 api_version = "1"
-publisher = "OmniBCI"
+publisher = "omnibci"
 
 [[contributions]]
 # API v1 requires prepared input metadata and enforces channel_requirements.

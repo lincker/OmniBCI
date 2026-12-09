@@ -43,17 +43,18 @@ def test_bundled_frames_keep_square_pixels_and_fit_below_feedback():
     with resources.as_file(resource) as path, FramePack(path) as pack:
         height, width, _ = pack.idle_frame.shape
 
-    horizontal_scale = _STIM_RECT.w * _WIN_W / 2 / width
-    vertical_scale = _STIM_RECT.h * _WIN_H / 2 / height
+    stim_x, stim_y, stim_w, stim_h = _STIM_RECT
+    horizontal_scale = stim_w * _WIN_W / 2 / width
+    vertical_scale = stim_h * _WIN_H / 2 / height
     assert horizontal_scale == pytest.approx(vertical_scale)
     assert horizontal_scale == pytest.approx(1)
-    assert (_STIM_RECT.x, _STIM_RECT.y) == pytest.approx((-1, -1))
-    assert _STIM_RECT.x + _STIM_RECT.w == pytest.approx(1)
+    assert (stim_x, stim_y) == pytest.approx((-1, -1))
+    assert stim_x + stim_w == pytest.approx(1)
 
-    feedback = FeedbackDisplay()._rect
-    assert _STIM_RECT.y + _STIM_RECT.h == pytest.approx(feedback.y)
-    assert feedback.y + feedback.h == pytest.approx(1)
-    assert feedback.h * _WIN_H / 2 == pytest.approx(90)
+    _, fb_y, _, fb_h = FeedbackDisplay()._rect
+    assert stim_y + stim_h == pytest.approx(fb_y)
+    assert fb_y + fb_h == pytest.approx(1)
+    assert fb_h * _WIN_H / 2 == pytest.approx(90)
 
 
 @pytest.mark.integration

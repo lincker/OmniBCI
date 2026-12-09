@@ -9,19 +9,16 @@ import threading
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from omnibci.sdk import RenderSurface, Rect, TextureHandle
-
-
 def _center_rect(
     cx_px: int, cy_px: int, w_px: int, h_px: int,
     win_w: int = 1920, win_h: int = 1080,
-) -> Rect:
-    """Pixel center position (y-up from screen center) → NDC Rect."""
+) -> tuple[float, float, float, float]:
+    """Pixel center position (y-up from screen center) → NDC rectangle tuple."""
     cx = (cx_px / win_w) * 2
     cy = (cy_px / win_h) * 2
     hw = w_px / win_w
     hh = h_px / win_h
-    return Rect(x=cx - hw, y=cy - hh, w=hw * 2, h=hh * 2)
+    return (cx - hw, cy - hh, hw * 2, hh * 2)
 
 
 class FeedbackDisplay:
@@ -51,7 +48,7 @@ class FeedbackDisplay:
         self._lock    = threading.Lock()
         self._content = ""
         self._dirty   = False
-        self._tex: TextureHandle | None = None
+        self._tex: object | None = None
 
         try:
             self._font = ImageFont.truetype('arial.ttf', size=font_size)
@@ -60,11 +57,11 @@ class FeedbackDisplay:
 
     # ── Lifecycle ──────────────────────────────────────────────────────────
 
-    def setup(self, renderer: RenderSurface) -> None:
+    def setup(self, renderer) -> None:
         """Upload initial (blank) texture. Call once from GL thread."""
         self._tex = renderer.upload_texture(self._render(""))
 
-    def teardown(self, renderer: RenderSurface) -> None:
+    def teardown(self, renderer) -> None:
         """Release GPU texture. Call from GL thread."""
         if self._tex is not None:
             renderer.release_texture(self._tex)
@@ -84,7 +81,7 @@ class FeedbackDisplay:
 
     # ── Rendering (GL thread only) ─────────────────────────────────────────
 
-    def draw(self, renderer: RenderSurface) -> None:
+    def draw(self, renderer) -> None:
         """Re-upload texture if content changed, then draw. GL thread only."""
         if self._dirty:
             with self._lock:

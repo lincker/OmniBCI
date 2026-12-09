@@ -44,7 +44,7 @@ def _require_trial_changes(schema, before, after, inherited=None):
         raise ValueError("Changed plugin parameters require a module restart")
 
 
-def build_pipeline_update(current: dict, candidate: dict, *, sample_rate: int | None,
+def build_pipeline_update(current: dict, candidate: dict, *, sample_rate: float | None,
                           baseline_duration: float, signal_plan=None, boundary="trial") -> ConfiguredPipeline:
     """Validate fixed context, then construct decoder and filters as one bundle.
 

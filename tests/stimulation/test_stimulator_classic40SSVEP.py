@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, call, patch
 import numpy as np
 import pytest
 
+from omnibci.domain.ports.renderer import TextureHandle
 from omnibci.infrastructure.plugins.paradigms.classic40SSVEP.ssvep import (
     Classic40SSVEP_2,
     _CUE_FRAMES,
@@ -22,7 +23,7 @@ from omnibci.infrastructure.plugins.paradigms.classic40SSVEP.ssvep import (
     _STIM_RECT,
     _State,
 )
-from omnibci.sdk import TextureHandle
+from omnibci.sdk import Prediction
 
 # ---------------------------------------------------------------------------
 # Constants matching the fake frame pack
@@ -98,18 +99,18 @@ class TestSetup:
             paradigm.setup()
 
     def test_uploads_expected_texture_count(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         assert renderer.upload_texture.call_count == _TOTAL_UPLOADS
 
     def test_uploads_frame_pack_in_order(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         frames = [_IDLE_FRAME, *_STIM_FRAMES, *_CUE_FRAME_DATA, *_RESULT_FRAME_DATA]
         assert renderer.upload_texture.call_count == len(frames) + 1
         for upload, frame in zip(renderer.upload_texture.call_args_list, frames):
             assert upload.args[0] is frame
 
     def test_closes_frame_pack_after_upload(self, paradigm, renderer, _mock_frame_pack, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         _mock_frame_pack.__exit__.assert_called_once_with(None, None, None)
 
     def test_closes_frame_pack_when_upload_fails(self, paradigm, renderer, _mock_frame_pack, trigger):
@@ -117,26 +118,26 @@ class TestSetup:
         renderer.upload_texture.side_effect = error
 
         with pytest.raises(RuntimeError, match="Texture upload failed"):
-            paradigm.setup(renderer=renderer, trigger=trigger)
+            paradigm.setup(renderer, trigger)
 
         _mock_frame_pack.__exit__.assert_called_once()
         assert _mock_frame_pack.__exit__.call_args.args[:2] == (RuntimeError, error)
 
     def test_initial_state_is_idle(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         assert paradigm._state == _State.IDLE
         assert paradigm._result_target_id == 0
 
     def test_stim_textures_populated(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         assert len(paradigm._stim_textures) == _N_STIM_FRAMES
 
     def test_cue_textures_populated(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         assert len(paradigm._cue_textures) == _N_CUE_FRAMES
 
     def test_result_textures_populated(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         assert len(paradigm._result_textures) == _N_RESULT_FRAMES
 
 
@@ -145,12 +146,12 @@ class TestTeardown:
         handles = [TextureHandle() for _ in range(3)]
         renderer.upload_texture.side_effect = [*handles, RuntimeError("upload failed")]
         with pytest.raises(RuntimeError, match="upload failed"):
-            paradigm.setup(renderer=renderer, trigger=trigger)
+            paradigm.setup(renderer, trigger)
         paradigm.teardown()
         assert {call.args[0] for call in renderer.release_texture.call_args_list} == set(handles)
 
     def test_one_release_failure_does_not_skip_other_textures(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         total = renderer.upload_texture.call_count
         renderer.release_texture.side_effect = [RuntimeError("release failed")] + [None] * (total - 1)
         with pytest.raises(ExceptionGroup, match="texture cleanup failed"):
@@ -158,20 +159,20 @@ class TestTeardown:
         assert renderer.release_texture.call_count == total
 
     def test_releases_all_uploaded_textures(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         n = renderer.upload_texture.call_count
         paradigm.teardown()
         assert renderer.release_texture.call_count == n
 
     def test_clears_texture_lists(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         paradigm.teardown()
         assert paradigm._stim_textures == []
         assert paradigm._cue_textures == []
         assert paradigm._result_textures == []
 
     def test_clears_renderer_reference(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         paradigm.teardown()
         assert paradigm._renderer is None
 
@@ -182,12 +183,12 @@ class TestTeardown:
 
 class TestTrialStimulusPresent:
     def test_valid_event_id_transitions_to_cue(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         paradigm.present_trial({"event_id": 1})          # 1-based: target 1 = 'A'
         assert paradigm._state == _State.CUE
 
     def test_zero_is_no_cue_goes_straight_to_stim(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         paradigm.present_trial({"event_id": 0})          # 0 = baseline / no-cue
         assert paradigm._state == _State.STIM
 
@@ -195,23 +196,23 @@ class TestTrialStimulusPresent:
         assert Classic40SSVEP_2.required_refresh_rate_hz == 60.0
 
     def test_cue_timeline_starts_at_first_frame(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         paradigm.present_trial({"event_id": 2})
         assert paradigm._phase_start_time is None
 
     def test_current_event_stored(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         paradigm.present_trial({"event_id": 7})
         assert paradigm._current_event == 7
 
     def test_invalid_event_id_preserves_idle(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         with pytest.raises(ValueError):
             paradigm.present_trial({"event_id": 99})
         assert paradigm._state == _State.IDLE
 
     def test_invalid_event_id_does_not_send_trigger(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         with pytest.raises(ValueError):
             paradigm.present_trial({"event_id": 99})
         trigger.send.assert_not_called()
@@ -230,7 +231,7 @@ class TestRenderFrameTransitions:
         self._t = t
 
     def test_cue_transitions_to_stim_after_countdown(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         paradigm.present_trial({"event_id": 1})
         self._tick(paradigm, _CUE_FRAMES - 1)
         assert paradigm._state == _State.CUE
@@ -251,7 +252,7 @@ class TestRenderFrameTransitions:
         )
 
     def test_stim_plays_all_frames(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         paradigm.present_trial({"event_id": 1})
         self._tick(paradigm, _CUE_FRAMES)          # CUE → STIM
         renderer.reset_mock()
@@ -259,20 +260,20 @@ class TestRenderFrameTransitions:
         assert [c.args[0] for c in renderer.draw_texture.call_args_list[::2]] == paradigm._stim_textures
 
     def test_stim_transitions_to_idle_when_frames_exhausted(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         paradigm.present_trial({"event_id": 1})
         self._tick(paradigm, _CUE_FRAMES + _N_STIM_FRAMES + 1)
         assert paradigm._state == _State.IDLE
 
     def test_stim_clears_trigger_on_finish(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         paradigm.present_trial({"event_id": 1})
         self._tick(paradigm, _CUE_FRAMES + _N_STIM_FRAMES + 1)
         trigger.clear.assert_called()
 
     def test_result_transitions_to_idle_after_countdown(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
-        paradigm.present_result({"target_id": 1})            # 1-based: target 1 = 'A'
+        paradigm.setup(renderer, trigger)
+        paradigm.present_result(Prediction(1))            # 1-based: target 1 = 'A'
         assert paradigm._state == _State.RESULT
         self._tick(paradigm, _RESULT_FRAMES - 1)
         assert paradigm._state == _State.RESULT
@@ -298,25 +299,25 @@ class TestRenderFrameTransitions:
 
 class TestTrialResultPresent:
     def test_transitions_to_result_state(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
-        paradigm.present_result({"target_id": 1})
+        paradigm.setup(renderer, trigger)
+        paradigm.present_result(Prediction(1))
         assert paradigm._state == _State.RESULT
 
     def test_result_timeline_starts_at_first_frame(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
-        paradigm.present_result({"target_id": 1})
+        paradigm.setup(renderer, trigger)
+        paradigm.present_result(Prediction(1))
         assert paradigm._phase_start_time is None
 
     def test_add_text_accumulates(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
-        paradigm.present_result({"target_id": 1})   # 'A'
-        paradigm.present_result({"target_id": 2})   # 'B'
+        paradigm.setup(renderer, trigger)
+        paradigm.present_result(Prediction(1))   # 'A'
+        paradigm.present_result(Prediction(2))   # 'B'
         assert paradigm._text_view._content == "AB"
 
     def test_del_removes_last_char(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
-        paradigm.present_result({"target_id": 1})   # 'A'
-        paradigm.present_result({"target_id": 40})  # 'Del'
+        paradigm.setup(renderer, trigger)
+        paradigm.present_result(Prediction(1))   # 'A'
+        paradigm.present_result(Prediction(40))  # 'Del'
         assert paradigm._text_view._content == ""
 
 
@@ -360,7 +361,7 @@ class TestParseFeedback:
 
 class TestRenderFrameDrawing:
     def test_idle_calls_clear_and_draw_texture(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         renderer.reset_mock()
         paradigm.render_frame(0.0)
         renderer.clear.assert_called_once()
@@ -368,10 +369,10 @@ class TestRenderFrameDrawing:
 
     @pytest.mark.parametrize("target_id", [1, 8, 9, 40])
     def test_cue_draws_target_frame_from_pack(self, paradigm, renderer, target_id, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         paradigm.present_trial({"event_id": target_id})
         renderer.reset_mock()
-        paradigm.render_frame()
+        paradigm.render_frame(0.0)
 
         assert renderer.draw_texture.call_args_list == [
             call(paradigm._cue_textures[target_id - 1], _STIM_RECT),
@@ -383,11 +384,11 @@ class TestRenderFrameDrawing:
     def test_result_highlights_recognized_target_instead_of_cue(
         self, paradigm, renderer, result_id, text, trigger
     ):
-        paradigm.setup(renderer=renderer, trigger=trigger)
-        paradigm.present_result({"target_id": 1})
+        paradigm.setup(renderer, trigger)
+        paradigm.present_result(Prediction(1))
         paradigm.present_trial({"event_id": 1})
         paradigm.render_frame(0.0)
-        paradigm.present_result({"target_id": result_id})
+        paradigm.present_result(Prediction(result_id))
         renderer.reset_mock()
         paradigm.render_frame(1 / 60)
 
@@ -401,10 +402,10 @@ class TestRenderFrameDrawing:
         renderer.draw_rect.assert_not_called()
 
     def test_new_trial_clears_result_and_moves_cue(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         paradigm.present_trial({"event_id": 1})
         paradigm.render_frame(0.0)
-        paradigm.present_result({"target_id": 40})
+        paradigm.present_result(Prediction(40))
         paradigm.render_frame(1 / 60)
         paradigm.present_trial({"event_id": 9})
         renderer.reset_mock()
@@ -418,11 +419,11 @@ class TestRenderFrameDrawing:
 
     @pytest.mark.parametrize("target_id", [0])
     def test_no_cue_mode_draws_stimulation_without_border(self, paradigm, renderer, target_id, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
-        paradigm.present_result({"target_id": 1})
+        paradigm.setup(renderer, trigger)
+        paradigm.present_result(Prediction(1))
         paradigm.present_trial({"event_id": target_id})
         renderer.reset_mock()
-        paradigm.render_frame()
+        paradigm.render_frame(0.0)
 
         assert paradigm._result_target_id == 0
         assert renderer.draw_texture.call_args_list[0] == call(
@@ -437,7 +438,7 @@ class TestRenderFrameDrawing:
 
 class TestTimelineAndMissedFrames:
     def test_short_gap_skips_expired_images_without_replay(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         paradigm.present_trial({"event_id": 0})
         paradigm.render_frame(10.0)
         renderer.reset_mock()
@@ -466,7 +467,7 @@ class TestTimelineAndMissedFrames:
             ),
         ):
             p240 = Classic40SSVEP_2(parameters={}, resource_root=tmp_path)
-            p240.setup(renderer=renderer, trigger=trigger)
+            p240.setup(renderer, trigger)
             p240.present_trial({"event_id": 0})
             for i in range(60):
                 p240.render_frame(i / 60)
@@ -479,7 +480,7 @@ class TestTimelineAndMissedFrames:
             trigger.clear.assert_called()
 
     def test_gap_across_cue_boundary_emits_single_delayed_marker(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         paradigm.present_trial({"event_id": 7})
         paradigm.render_frame(0.0)
         renderer.reset_mock()
@@ -489,7 +490,7 @@ class TestTimelineAndMissedFrames:
         trigger.send.assert_called_once_with(7)
 
     def test_gap_past_entire_stimulus_omits_expired_start_marker(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         paradigm.present_trial({"event_id": 7})
         paradigm.render_frame(0.0)
         paradigm.render_frame((_CUE_FRAMES + _N_STIM_FRAMES) / 60)
@@ -497,14 +498,14 @@ class TestTimelineAndMissedFrames:
         trigger.send.assert_not_called()
 
     def test_result_interval_ends_on_time_after_gap(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
-        paradigm.present_result({"target_id": 7})
+        paradigm.setup(renderer, trigger)
+        paradigm.present_result(Prediction(7))
         paradigm.render_frame(0.0)
         paradigm.render_frame(_RESULT_FRAMES / 60)
         assert not paradigm.is_presenting()
 
     def test_duplicate_or_regressed_timestamp_redraws_without_advancing(self, paradigm, renderer, trigger):
-        paradigm.setup(renderer=renderer, trigger=trigger)
+        paradigm.setup(renderer, trigger)
         paradigm.present_trial({"event_id": 0})
         paradigm.render_frame(1.0)
         renderer.reset_mock()
@@ -569,7 +570,7 @@ class TestTimelineAndMissedFrames:
                 self.presented.append(list(self.front))
 
         db = _DoubleBufferedRenderer()
-        paradigm.setup(renderer=db, trigger=trigger)
+        paradigm.setup(db, trigger)
 
         # Free-run duplicate slot + regressed timestamp: slot 0, slot 1, duplicate slot 1, regressed slot 0.
         paradigm.present_trial({"event_id": 0})
@@ -644,18 +645,24 @@ def test_invalid_trial_never_falls_back_to_free_run(payload_paradigm, payload):
     assert not payload_paradigm.trigger.mock_calls
 
 
-@pytest.mark.parametrize('payload', [None, 1, {}, {'target_id': 0}, {'target_id': True},
-                                     {'target_id': 41}, {'target_id': 1.0}, {'target_id': '1'}])
-def test_invalid_result_changes_neither_activity_nor_feedback(payload_paradigm, payload):
-    with pytest.raises(ValueError):
+@pytest.mark.parametrize('payload,exc_type', [
+    (Prediction(0), ValueError),
+    (Prediction(41), ValueError),
+    (None, TypeError),
+    (1, TypeError),
+    ({}, TypeError),
+    ({'target_id': 1}, TypeError),
+])
+def test_invalid_result_changes_neither_activity_nor_feedback(payload_paradigm, payload, exc_type):
+    with pytest.raises(exc_type):
         payload_paradigm.present_result(payload)
     assert not payload_paradigm.is_presenting()
     assert not payload_paradigm._text_view.mock_calls
 
 
 def test_result_object_preserves_character_and_delete_feedback(payload_paradigm):
-    assert payload_paradigm.present_result({'target_id': 1}) is None
+    assert payload_paradigm.present_result(Prediction(1)) is None
     assert payload_paradigm.is_presenting()
     payload_paradigm._text_view.add_text.assert_called_once()
-    assert payload_paradigm.present_result({'target_id': 40}) is None
+    assert payload_paradigm.present_result(Prediction(40)) is None
     payload_paradigm._text_view.remove_last.assert_called_once_with()

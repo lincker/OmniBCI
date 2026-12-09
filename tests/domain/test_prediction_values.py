@@ -29,13 +29,19 @@ def test_results_reject_negative_targets(result_factory, target):
         result_factory(target_id=target)
 
 
-@pytest.mark.parametrize("target", [0, 7, np.int32(7), np.int64(7), np.uint64(2**63)])
+@pytest.mark.parametrize("target", [0, 7, np.int32(7), np.int64(7), np.uint64(2**53 - 1)])
 def test_results_normalize_integer_targets_without_overflow(result_factory, target):
     result = result_factory(target_id=target)
 
     assert result.target_id == target
     assert type(result.target_id) is int
     assert result.confidence is None
+
+
+@pytest.mark.parametrize("target", [2**53, np.uint64(2**53), np.uint64(2**63)])
+def test_results_reject_targets_above_safe_integer_bound(result_factory, target):
+    with pytest.raises(ValueError, match="target_id"):
+        result_factory(target_id=target)
 
 
 @pytest.mark.parametrize("confidence", [True, np.bool_(False), "0.5", 0.5j, np.array(0.5)])
@@ -58,7 +64,7 @@ def test_results_normalize_real_confidence(result_factory, confidence):
     assert type(result.confidence) is float
 
 
-@pytest.mark.parametrize("event_id", [True, np.bool_(True), 0, -1, 1.5, np.nan, "1"])
+@pytest.mark.parametrize("event_id", [True, np.bool_(True), 0, -1, 2**53, 1.5, np.nan, "1"])
 def test_classification_requires_a_positive_integer_event(event_id):
     with pytest.raises(ValueError, match="event_id"):
         Classification(target_id=1, event_id=event_id)
