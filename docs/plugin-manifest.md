@@ -69,7 +69,7 @@ The manifest belongs at the package/ZIP root.
   - `trial_schema` is **required** (package-relative JSON Schema file path). Result feedback uses `Prediction` directly without a result schema.
   - Optional `controls` describe Web trial-batch controls referencing keys in `trial_schema`.
 - **Effector (`kind = "effector"`)**:
-  - `actions` is **required** and nonempty (`[{action_id, label, description?}]`, unique `action_id`). Runtime commands use `ActionCommand` directly without a command schema.
+  - `actions` is **required** and nonempty (`[{action_id, label, description?}]`, unique `action_id`). Runtime commands pass `(action_id, confidence)` directly to `Effector.execute(action_id, confidence)` without a command schema.
 
 Unknown fields and invalid role declarations invalidate the whole manifest. Schema paths stay inside the package, exclude symlinks, and are bounded to 1 MiB.
 

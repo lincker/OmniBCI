@@ -111,7 +111,7 @@ class Actuator:
             raise TypeError(f"Effector command must be an ActionCommand, got {type(command).__name__}")
         if command.action_id not in self._declared_actions:
             raise ValueError(f"Undeclared effector action: {command.action_id!r}")
-        if self.effector.execute(command) is not None:
+        if self.effector.execute(command.action_id, command.confidence) is not None:
             raise TypeError("Effector.execute must return None")
 
     def teardown(self) -> None:

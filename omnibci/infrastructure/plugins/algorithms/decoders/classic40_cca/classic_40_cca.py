@@ -8,13 +8,15 @@ Description:
 
 Copyright (c) 2025 by lincker, All Rights Reserved.
 '''
+from collections.abc import Mapping
 import math
+from pathlib import Path
 
 import numpy as np
 from numpy import typing as npt
 from sklearn.cross_decomposition import CCA as skCCA
 
-from omnibci.sdk import DecodeInfo, DecodeResult, Decoder, Prediction, ProcessingContext, SignalInfo
+from omnibci.sdk import Decoder, Prediction, SignalInfo
 
 
 class Classic40CCA(Decoder):
@@ -48,12 +50,14 @@ class Classic40CCA(Decoder):
                 template_set.append(cos_sin_set)
             return template_set
 
-    def __init__(self, context: ProcessingContext) -> None:
-        super().__init__(context)
-        parameters = context.parameters
-        input_signal = context.input_signal
-        if not isinstance(input_signal, SignalInfo):
-            raise ValueError("Classic40CCA requires input_signal.sample_rate")
+    def __init__(
+        self,
+        *,
+        input_signal: SignalInfo,
+        parameters: Mapping[str, object] = {},
+        resource_root: Path = Path("."),
+    ) -> None:
+        super().__init__(input_signal=input_signal, parameters=parameters, resource_root=resource_root)
         self.SAMPLE_RATE = input_signal.sample_rate
         window_duration = parameters.get('window_duration', 3.0)
         offset_time = parameters.get('offset_time', 0.14)
@@ -81,8 +85,8 @@ class Classic40CCA(Decoder):
     def decode(
         self,
         filtered_window: npt.NDArray,
-        info: DecodeInfo,
-    ) -> DecodeResult:
+        is_final: bool = False,
+    ) -> Prediction | None:
         calc_data = filtered_window[
             :,
             self.OFFSET_LENGTH:int(self.SAMPLE_COUNT + self.OFFSET_LENGTH),

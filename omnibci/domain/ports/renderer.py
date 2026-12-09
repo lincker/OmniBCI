@@ -15,7 +15,7 @@ Design constraints:
 from dataclasses import dataclass, field
 from math import isfinite
 from numbers import Real
-from typing import Protocol
+from typing import Protocol, TypeAlias
 
 import numpy as np
 
@@ -77,6 +77,28 @@ class Color:
             object.__setattr__(self, name, value)
 
 
+RectLike: TypeAlias = Rect | tuple[float, float, float, float]
+ColorLike: TypeAlias = Color | tuple[float, float, float] | tuple[float, float, float, float]
+
+
+def coerce_rect(value: RectLike) -> Rect:
+    """Validate a (x, y, w, h) tuple or existing Rect into a canonical Rect."""
+    if isinstance(value, Rect):
+        return value
+    if isinstance(value, tuple) and len(value) == 4:
+        return Rect(*value)
+    raise TypeError("rect must be a 4-tuple (x, y, w, h) or Rect")
+
+
+def coerce_color(value: ColorLike) -> Color:
+    """Validate an RGB/RGBA tuple or existing Color into a canonical Color."""
+    if isinstance(value, Color):
+        return value
+    if isinstance(value, tuple) and len(value) in (3, 4):
+        return Color(*value)
+    raise TypeError("color must be a 3- or 4-tuple (r, g, b[, a]) or Color")
+
+
 # ---------------------------------------------------------------------------
 # Renderer protocol
 # ---------------------------------------------------------------------------
@@ -112,18 +134,18 @@ class RenderSurface(Protocol):
 
     # -- Drawing -------------------------------------------------------------
 
-    def clear(self, color: Color = Color(0.0, 0.0, 0.0)) -> None:
+    def clear(self, color: ColorLike = (0.0, 0.0, 0.0, 1.0)) -> None:
         """Clear the framebuffer to *color*.
 
         Should be the first draw call of each frame.
         """
         ...
 
-    def draw_texture(self, handle: TextureHandle, rect: Rect) -> None:
+    def draw_texture(self, handle: TextureHandle, rect: RectLike) -> None:
         """Blit *handle* into the screen region defined by *rect*."""
         ...
 
-    def draw_rect(self, rect: Rect, color: Color) -> None:
+    def draw_rect(self, rect: RectLike, color: ColorLike) -> None:
         """Fill *rect* with a solid *color*.
 
         Primary use: SSVEP flickering targets, P300 highlight overlays.

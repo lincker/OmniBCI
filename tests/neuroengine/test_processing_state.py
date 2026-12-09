@@ -309,8 +309,8 @@ async def test_decode_decision_matrix_all_six_cells(outcome_kind, is_final):
     from queue import Queue
     from types import SimpleNamespace
     from omnibci.sdk import (
-        Abstention, ChannelDescriptor, DecodeInfo, Decoder, EpochBoundary,
-        EpochDetector, PluginContext, Prediction, ProcessingContext, SignalInfo, SourceChunk,
+        Abstention, ChannelDescriptor, Decoder, EpochBoundary,
+        EpochDetector, Prediction, SignalInfo, SourceChunk,
     )
     from omnibci.domain.signal import SignalChunk
     from omnibci.infrastructure.ipc.data_manager import DataManager
@@ -331,24 +331,23 @@ async def test_decode_decision_matrix_all_six_cells(outcome_kind, is_final):
         def should_decode(self, raw_window):
             return (not is_final) and raw_window.shape[1] >= 4
 
-        def decode(self, filtered_window, info: DecodeInfo):
-            seen_infos.append(info)
+        def decode(self, filtered_window, is_final_flag: bool = False):
+            seen_infos.append(is_final_flag)
             if outcome_kind == "prediction":
                 return Prediction(target_id=7, confidence=0.8)
             if outcome_kind == "abstention":
                 return Abstention(detail="ambiguous")
             return None
 
-    ctx = PluginContext(parameters={}, resource_root=Path("."))
-    pctx = ProcessingContext(
+    pkwargs = dict(
         parameters={}, resource_root=Path("."),
-        input_signal=SignalInfo(100, (ChannelDescriptor(0, "C1", channel_id="c1"), ChannelDescriptor(1, "C2", channel_id="c2"))),
+        input_signal=SignalInfo(100, (ChannelDescriptor("C1", index=0, channel_id="c1"), ChannelDescriptor("C2", index=1, channel_id="c2"))),
     )
     events = []
     data = DataManager(Queue())
     processor = make_processor(
-        detector=MatrixDetector(ctx),
-        decoder=MatrixDecoder(pctx),
+        detector=MatrixDetector(**pkwargs),
+        decoder=MatrixDecoder(**pkwargs),
         command_queue=Queue(),
         data_manager=data,
         event_bus=SimpleNamespace(put_event=events.append),
@@ -372,7 +371,7 @@ async def test_decode_decision_matrix_all_six_cells(outcome_kind, is_final):
     await processor._current_state.run()
     await processor._current_state.run()
 
-    assert seen_infos == [DecodeInfo(is_final=is_final)]
+    assert seen_infos == [is_final]
     trials = [e.data for e in events if e.type is EventType.TrialCompleted]
     epochs = [e.data for e in events if e.type is EventType.EpochProcessed]
 
@@ -409,8 +408,8 @@ async def test_fortran_strided_nan_float32_large_event_and_whole_window_filter_e
     from queue import Queue
     from types import SimpleNamespace
     from omnibci.sdk import (
-        ChannelDescriptor, DecodeInfo, Decoder, EpochBoundary, EpochDetector,
-        Filter, FilterInfo, PluginContext, Prediction, ProcessingContext, SignalInfo, SourceChunk,
+        ChannelDescriptor, Decoder, EpochBoundary, EpochDetector,
+        Filter, Prediction, SignalInfo, SourceChunk,
     )
     from omnibci.domain.signal import SignalChunk
     from omnibci.infrastructure.ipc.data_manager import DataManager
@@ -432,33 +431,32 @@ async def test_fortran_strided_nan_float32_large_event_and_whole_window_filter_e
             )
 
     class ReferenceOffsetFilter(Filter):
-        def apply(self, data, info: FilterInfo):
-            assert isinstance(info, FilterInfo)
-            assert info.pre_trigger_data.ndim == 2
-            offset = info.pre_trigger_data.mean(axis=1, keepdims=True) if info.pre_trigger_data.shape[1] else 0.0
+        def apply(self, data, pre_trigger_data):
+            assert isinstance(pre_trigger_data, np.ndarray)
+            assert pre_trigger_data.ndim == 2
+            offset = pre_trigger_data.mean(axis=1, keepdims=True) if pre_trigger_data.shape[1] else 0.0
             return data - offset
 
     class InspectDecoder(Decoder):
         def should_decode(self, raw_window):
             return raw_window.shape[1] >= 2
 
-        def decode(self, filtered_window, info: DecodeInfo):
+        def decode(self, filtered_window, is_final: bool = False):
             filtered_windows.append(filtered_window.copy())
             if filtered_window.shape[1] < 3:
                 return None
             return Prediction(target_id=16_777_217)
 
-    ctx = PluginContext(parameters={}, resource_root=Path("."))
-    pctx = ProcessingContext(
+    pkwargs = dict(
         parameters={}, resource_root=Path("."),
-        input_signal=SignalInfo(10, (ChannelDescriptor(0, "C1", channel_id="c1"), ChannelDescriptor(1, "C2", channel_id="c2"))),
+        input_signal=SignalInfo(10, (ChannelDescriptor("C1", index=0, channel_id="c1"), ChannelDescriptor("C2", index=1, channel_id="c2"))),
     )
-    flt = ReferenceOffsetFilter(pctx)
+    flt = ReferenceOffsetFilter(**pkwargs)
     events = []
     data = DataManager(Queue())
     processor = make_processor(
-        detector=InspectDetector(ctx),
-        decoder=InspectDecoder(pctx),
+        detector=InspectDetector(**pkwargs),
+        decoder=InspectDecoder(**pkwargs),
         command_queue=Queue(),
         data_manager=data,
         event_bus=SimpleNamespace(put_event=events.append),
@@ -503,7 +501,7 @@ async def test_fortran_strided_nan_float32_large_event_and_whole_window_filter_e
 
     # Whole-window filter equivalence: filtering [1, 2, 3] from scratch matches the second call.
     full_window = np.concatenate((strided1, strided2, np.array([[3.0], [7.0]], dtype=np.float32)), axis=1)
-    from_scratch = flt.apply(full_window, FilterInfo(pre_trigger_data=pre.samples))
+    from_scratch = flt.apply(full_window, pre.samples)
     np.testing.assert_allclose(filtered_windows[1], from_scratch, equal_nan=True)
 
     trials = [e.data for e in events if e.type is EventType.TrialCompleted]

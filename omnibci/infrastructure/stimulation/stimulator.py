@@ -13,7 +13,7 @@ from omnibci.application.configuration.definitions import MODULE_SETTING_DEFAULT
 from omnibci.application.plugin_management.schema import validate_parameters
 from omnibci.domain.ports.acquisition import TriggerEmitter
 from omnibci.domain.ports.algorithm import Prediction
-from omnibci.domain.ports.paradigm import Paradigm, ParadigmCapabilities
+from omnibci.domain.ports.paradigm import Paradigm
 from omnibci.infrastructure.stimulation.render_loop import (
     RenderLoop,
     validate_display_refresh_rate,
@@ -130,8 +130,7 @@ class Stimulator:
         self._trigger_ready = True
         self._require_none(self.trigger.clear(), "TriggerEmitter.clear")
         self._paradigm_started = True
-        capabilities = ParadigmCapabilities(renderer=self._renderer, trigger=self.trigger)
-        self._require_none(self.paradigm.setup(capabilities), "Paradigm.setup")
+        self._require_none(self.paradigm.setup(self._renderer, self.trigger), "Paradigm.setup")
         self._loop = RenderLoop(self._renderer, self.paradigm)
         if self._stop_requested:
             self._loop.request_stop()

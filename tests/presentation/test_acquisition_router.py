@@ -250,7 +250,7 @@ class TestAcquisitionStatus:
         ).to_dict()
         saved_binding = deepcopy(binding)
         acquisition_service.set_metadata_binding(lambda: binding)
-        descriptor = source_descriptor(SourceObservation(native_text="native", signal_info=SignalInfo(sample_rate=250, channels=(ChannelDescriptor(0, "C3", unit="uV", channel_id="channel-0"),)), native_event="final-row", provenance="device-reported"), source_id="test", connection_id="previous")
+        descriptor = source_descriptor(SourceObservation(native_text="native", signal_info=SignalInfo(sample_rate=250, channels=(ChannelDescriptor("C3", unit="uV", index=0, channel_id="channel-0"),)), native_event="final-row", provenance="device-reported"), source_id="test", connection_id="previous")
         metadata_result = CommandResult("read", "GetSourceMetadata", True, data={
             "source_id": "test", "connection_id": "previous",
             "metadata": "Amplifier metadata from previous connection",
@@ -290,7 +290,7 @@ class TestAcquisitionStatus:
         request.assert_called_once()
 
         # Only metadata read from the new connection may restore its dimensions.
-        replacement = source_descriptor(SourceObservation(native_text="native", signal_info=SignalInfo(sample_rate=500, channels=(ChannelDescriptor(0, "C3", unit="uV", channel_id="channel-0"),)), native_event="final-row", provenance="device-reported"), source_id="test", connection_id="reconnected")
+        replacement = source_descriptor(SourceObservation(native_text="native", signal_info=SignalInfo(sample_rate=500, channels=(ChannelDescriptor("C3", unit="uV", index=0, channel_id="channel-0"),)), native_event="final-row", provenance="device-reported"), source_id="test", connection_id="reconnected")
         request.return_value = CommandResult("read-new", "GetSourceMetadata", True, data={
             "source_id": "test", "connection_id": "reconnected",
             "metadata": "Amplifier metadata from new connection",
@@ -311,7 +311,7 @@ class TestAcquisitionStatus:
 class TestAcquisitionMetadata:
     def test_normalized_descriptor_is_exposed_separately_from_source_text(self, api_client, acquisition_service):
         from omnibci.domain.signal_info import SignalInfo, ChannelDescriptor
-        descriptor = source_descriptor(SourceObservation(native_text="native", signal_info=SignalInfo(sample_rate=500, channels=(ChannelDescriptor(0, "CH1", channel_id="channel-0"),)), native_event="final-row", provenance="protocol-defined"), source_id="test", connection_id="current")
+        descriptor = source_descriptor(SourceObservation(native_text="native", signal_info=SignalInfo(sample_rate=500, channels=(ChannelDescriptor("CH1", index=0, channel_id="channel-0"),)), native_event="final-row", provenance="protocol-defined"), source_id="test", connection_id="current")
         raw = '  Vendor reference: <unknown /> & value\r\n{"vendor_field": null}\n'
         acquisition_service.get_metadata = MagicMock(return_value={
             "source_id": "test", "connection_id": "current", "metadata": raw,
@@ -366,6 +366,46 @@ class TestAcquisitionMetadata:
         response = api_client.get("/api/v1/acquisition/metadata")
         assert response.status_code == 409
         assert response.json()["detail"]["command"] == "GetSourceMetadata"
+
+    @pytest.mark.parametrize("null_field", ["index", "channel_id"])
+    def test_malformed_worker_channel_identity_is_rejected_before_response_serialization(self, api_client, null_field):
+        from omnibci.application.events import CommandResult
+        from omnibci.application.services.acquisition_service import AcquisitionAppService
+        from omnibci.domain.signal_info import ChannelDescriptor, SignalInfo
+        from omnibci.presentation.dependencies import get_acquisition_service
+
+        valid = source_descriptor(
+            SourceObservation(
+                native_text="native",
+                signal_info=SignalInfo(250, (ChannelDescriptor("Oz"),)),
+                native_event="events",
+                provenance="file-reported",
+            ),
+            source_id="src",
+            connection_id="conn-1",
+        )
+        tampered = deepcopy(valid)
+        tampered["channels"][0][null_field] = None
+        executor = MagicMock()
+        executor.request.return_value = CommandResult(
+            "cmd-1", "GetSourceMetadata", True,
+            data={
+                "source_id": "src",
+                "connection_id": "conn-1",
+                "metadata": "",
+                "descriptor": tampered,
+                "descriptor_error": None,
+            },
+        )
+        real_service = AcquisitionAppService(MagicMock(), executor)
+        api_client.app.dependency_overrides[get_acquisition_service] = lambda: real_service
+        try:
+            response = api_client.get("/api/v1/acquisition/metadata")
+            assert response.status_code == 503
+            assert response.json()["code"] == "ENGINE_NOT_READY"
+            assert real_service.cached_descriptor is None
+        finally:
+            api_client.app.dependency_overrides.pop(get_acquisition_service, None)
 
 
 from types import SimpleNamespace

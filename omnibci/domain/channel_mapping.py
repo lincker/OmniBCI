@@ -5,6 +5,7 @@ from omnibci.domain.signal_info import (
     SignalInfo,
     ChannelDescriptor,
     fingerprint,
+    has_stable_channel_id,
     integer,
     name,
     record,
@@ -165,7 +166,8 @@ def compile_processing_plan(
         raise ValueError("Channel mapping requires an acquisition descriptor and processing input")
     by_id = {channel.channel_id: channel for channel in descriptor.channels}
     requested = processing_input.outputs or tuple(
-        ChannelBinding(channel.name, channel.channel_id) for channel in descriptor.channels
+        ChannelBinding(channel.name, source_channel_index=channel.index)
+        for channel in descriptor.channels
     )
     channels = []
     indices = []
@@ -178,6 +180,10 @@ def compile_processing_plan(
             if binding.source_channel_id not in by_id:
                 raise ValueError(f"Missing acquisition channel: {binding.source_channel_id}")
             channel = by_id[binding.source_channel_id]
+            if not has_stable_channel_id(channel, descriptor.channels):
+                raise ValueError(
+                    f"Channel {channel.name} has no stable channel_id; bind by source_channel_index"
+                )
         if channel.signal_type in {"trigger", "stim", "ground"}:
             raise ValueError(f"{channel.signal_type} channel cannot be mapped: {channel.channel_id}")
         if binding.signal_type is not None and channel.signal_type not in {"unknown", binding.signal_type}:

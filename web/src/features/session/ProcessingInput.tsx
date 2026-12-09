@@ -80,15 +80,26 @@ export function ProcessingInput({ value, busy, configurationRevision, decoderSel
   const source = config?.acquisition_descriptor;
   const binding = config?.source_binding;
   const channels = source?.channels ?? [];
+  const hasStableId = (channel: ChannelDescriptor) =>
+    channel.channel_id !== `channel-${channel.index}` ||
+    (channel.name_provenance !== "generated" &&
+      channels.filter((item) => item.name === channel.name).length === 1);
+  const bindingFor = (channel: ChannelDescriptor): ChannelBinding =>
+    hasStableId(channel)
+      ? { name: channel.name, source_channel_id: channel.channel_id }
+      : { name: channel.name, source_channel_index: channel.index };
   const allChannels = !!value && !value.outputs.length;
-  const rows: ChannelBinding[] = allChannels ? channels.map((channel) => ({ name: channel.name, source_channel_id: channel.channel_id })) : value?.outputs ?? [];
-  const manual = manualEditing || rows.some((row) => row.source_channel_index != null);
+  const rows: ChannelBinding[] = allChannels ? channels.map(bindingFor) : value?.outputs ?? [];
+  const manual = manualEditing || (!allChannels && rows.some((row) => row.source_channel_index != null));
   const disabled = busy || previewing || refreshing;
   const errors = processingInputErrors(value, t);
   const channelLabel = (channel: ChannelDescriptor) => channels.filter((item) => item.name === channel.name).length > 1
     ? t("processing.channelRow", { name: channel.name, row: channel.index + 1 }) : channel.name;
   const defaultNames = channelRequirements?.default_names ?? [];
-  const defaultsAvailable = !!source && defaultNames.every((name) => channels.filter((channel) => channel.name === name).length === 1);
+  const defaultsAvailable = !!source && defaultNames.every((name) => {
+    const matches = channels.filter((channel) => channel.name === name);
+    return matches.length === 1 && hasStableId(matches[0]);
+  });
   const edit = (next: Input) => { request.current += 1; setPreview(null); setPreviewing(false); setError(""); onChange(next); };
   const setRows = (outputs: ChannelBinding[]) => { if (outputs.length) edit({ schema_version: 2, outputs }); };
   const channelFor = (row: ChannelBinding) => channels.find((channel) => row.source_channel_index != null
@@ -123,7 +134,8 @@ export function ProcessingInput({ value, busy, configurationRevision, decoderSel
   const duplicateSource = new Set(resolved.map((channel) => channel.channel_id)).size !== resolved.length;
   const sourceProblem = duplicateSource || rows.some((row) => {
     const channel = channelFor(row);
-    return !channel || ["trigger", "stim", "ground"].includes(channel.signal_type)
+    return !channel || (row.source_channel_id != null && !hasStableId(channel))
+      || ["trigger", "stim", "ground"].includes(channel.signal_type)
       || (row.signal_type && reportedType(channel) && row.signal_type !== channel.signal_type);
   });
   const previewInput = async () => {
@@ -208,8 +220,13 @@ export function ProcessingInput({ value, busy, configurationRevision, decoderSel
                 value={sourceIndex != null && sourceIndex >= 0 ? sourceIndex + 1 : ""}
                 onChange={(event) => updateRow(index, { source_channel_index: event.target.value === "" ? -1 : Number(event.target.value) - 1 })} />
               <small>{channel ? channel.name : row.source_channel_id ? t("processing.savedSourceId", { id: row.source_channel_id }) : t("processing.sourceRowHint")}</small>
-            </> : <select aria-label={t("processing.inputSourceLabel", { row: index + 1 })} disabled={disabled} value={row.source_channel_id ?? ""}
-              onChange={(event) => updateRow(index, { source_channel_id: event.target.value, signal_type: undefined })}>
+            </> : <select aria-label={t("processing.inputSourceLabel", { row: index + 1 })} disabled={disabled} value={row.source_channel_id ?? (channel ? channel.channel_id : "")}
+              onChange={(event) => {
+                const picked = channels.find((item) => item.channel_id === event.target.value);
+                updateRow(index, picked && !hasStableId(picked)
+                  ? { source_channel_index: picked.index, signal_type: undefined }
+                  : { source_channel_id: event.target.value, signal_type: undefined });
+              }}>
               {!channel && <option value={row.source_channel_id ?? ""}>{row.source_channel_id}{t("processing.unavailable")}</option>}
               {channels.map((item) => <option key={item.channel_id} value={item.channel_id}
                 disabled={rows.some((current, target) => target !== index && channelFor(current)?.channel_id === item.channel_id)}>{channelLabel(item)}</option>)}
@@ -217,6 +234,8 @@ export function ProcessingInput({ value, busy, configurationRevision, decoderSel
               {!channel && source && <p className="channel-error">{row.source_channel_index != null
                 ? t(row.source_channel_index === source.trigger_row_index ? "processing.eventRow" : "processing.missingRow", { row: row.source_channel_index + 1 })
                 : t("processing.missingSource", { source: row.source_channel_id ?? "" })}</p>}
+              {channel && row.source_channel_id != null && !hasStableId(channel)
+                && <p className="channel-error">{t("processing.missingSource", { source: row.source_channel_id })}</p>}
               {channel && ["trigger", "stim", "ground"].includes(channel.signal_type)
                 && <p className="channel-error">{t("processing.nonSignalRow")}</p>}</td>
             <td><input aria-label={t("processing.inputNameLabel", { row: index + 1 })} disabled={disabled} value={row.name}
@@ -241,7 +260,7 @@ export function ProcessingInput({ value, busy, configurationRevision, decoderSel
       </table></div>
       {!manual && <label className="mapping-add"><span>{t("processing.addSource")}</span><select aria-label={t("processing.addSource")} disabled={disabled || !source || rows.length >= channels.length}
         value="" onChange={(event) => { const channel = channels.find((item) => item.channel_id === event.target.value);
-          if (channel) setRows([...rows, { name: channel.name, source_channel_id: channel.channel_id }]); }}>
+          if (channel) setRows([...rows, bindingFor(channel)]); }}>
         <option value="" disabled>{t("processing.selectSource")}</option>
         {channels.map((channel) => <option key={channel.channel_id} value={channel.channel_id}
           disabled={rows.some((row) => channelFor(row)?.channel_id === channel.channel_id)}>{channelLabel(channel)}</option>)}

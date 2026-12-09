@@ -12,7 +12,8 @@ from omnibci.infrastructure.plugin_management.catalog import (
     PluginCatalog, PluginRoot, vendor_plugins_dir,
 )
 from omnibci.infrastructure.plugin_management.manifest import PluginManifestError
-from omnibci.sdk import ActionCommand, Effector, Prediction
+from omnibci.domain.ports.effector import ActionCommand
+from omnibci.sdk import Effector, Prediction
 
 
 SCHEMA = {

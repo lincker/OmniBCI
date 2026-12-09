@@ -348,7 +348,7 @@ def test_failed_quiescence_cannot_claim_physical_completion():
         def __init__(self): pass
         def setup(self): pass
         def teardown(self): pass
-        def execute(self, command): pass
+        def execute(self, action_id, confidence=None): pass
         def quiesce(self): raise RuntimeError("cannot confirm output quiescence")
 
     async def scenario():
@@ -367,10 +367,9 @@ def test_failed_quiescence_cannot_claim_physical_completion():
 
 
 def test_logger_explicitly_confirms_quiescence():
-    from omnibci.sdk import PluginContext
     async def scenario():
         actuator = Actuator(settings_snapshot={})
-        actuator.effector = LogEffector(PluginContext(parameters={}, resource_root=Path(__file__).parent))
+        actuator.effector = LogEffector(parameters={}, resource_root=Path(__file__).parent)
         instance = _settle_app(actuator)
         await instance._settle_actuation(Event(EventType.SettleActuation, CommandRequest("settle")))
         assert _results(instance)[0].ok

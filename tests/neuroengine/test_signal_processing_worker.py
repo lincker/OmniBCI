@@ -91,7 +91,7 @@ class TestAlgorithmLoading:
                                            processing_input=ProcessingInput() if kind == "decoder" else None).to_dict())
         snapshot["PLUGINS.bindings"] = bindings
         snapshot = prepared_snapshot(snapshot)
-        source = SignalInfo(sample_rate=250, channels=(ChannelDescriptor(0, "O1", signal_type="eeg", unit="V", channel_id="channel-0"),))
+        source = SignalInfo(sample_rate=250, channels=(ChannelDescriptor("O1", signal_type="eeg", unit="V", index=0, channel_id="channel-0"),))
         plan = compile_processing_plan(source, ProcessingInput(), acquisition_revision=snapshot["CONFIG.module_revisions"]["processing"])
         with patch.object(
             PluginLoader, "load_entrypoint", wraps=PluginLoader.load_entrypoint
@@ -145,11 +145,11 @@ class TestProcessorWiring:
             def should_decode(self, window):
                 return False
 
-            def decode(self, window, info):
+            def decode(self, window, is_final=False):
                 reporter.ready.assert_called_once_with()
                 return Prediction(1.9)
 
-        source = SignalInfo(sample_rate=250, channels=(ChannelDescriptor(0, "O1", channel_id="channel-0"),))
+        source = SignalInfo(sample_rate=250, channels=(ChannelDescriptor("O1", index=0, channel_id="channel-0"),))
         inputs = ProcessingInput()
         plan = compile_processing_plan(source, inputs, acquisition_revision="test-revision")
         receipt = {
@@ -192,9 +192,8 @@ class TestProcessorWiring:
                 commands.put((SignalProcessorCommand.should_stop, None))
             return item
         data_manager.get_data = stop_after_sample
-        from omnibci.sdk import ProcessingContext
         monkeypatch.setattr(signal_configuration, "load_signal_pipeline", lambda snapshot, plan: (
-            InvalidTargetDecoder(), DefaultEpochDetector(ProcessingContext(parameters={}, input_signal=prepared_signal(250), resource_root=Path(__file__).parent)), [],
+            InvalidTargetDecoder(), DefaultEpochDetector(parameters={}, input_signal=prepared_signal(250), resource_root=Path(__file__).parent), [],
         ))
 
         with pytest.raises(TypeError) as raised:

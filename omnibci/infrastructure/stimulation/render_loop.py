@@ -10,7 +10,7 @@ import logging
 import math
 import time
 
-from omnibci.domain.ports.paradigm import FrameInfo, Paradigm
+from omnibci.domain.ports.paradigm import Paradigm
 from omnibci.domain.ports.renderer import Renderer
 
 logger = logging.getLogger(__name__)
@@ -148,7 +148,7 @@ class RenderLoop:
                     window_start = t
                     window_frames = 1
                 self._renderer.poll_events()
-                result = self._paradigm.render_frame(FrameInfo(elapsed_seconds=t))
+                result = self._paradigm.render_frame(t)
                 if result is not None:
                     if inspect.iscoroutine(result):
                         result.close()

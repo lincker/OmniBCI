@@ -1,7 +1,7 @@
 {
   "fixture_version": "1.0",
   "archive": "compat-kit-1.0.0.zip",
-  "sha256": "3710cea5230dd0e5c5391d2c56b002d12d3a81bd9e6f60a6b9cc332ad3dae406",
+  "sha256": "60cfe4968245fb130804c797ca55271712f12ab27872183c76c8c761e670b2cb",
   "package_id": "example.compat_kit",
   "version": "1.0.0",
   "api_version": "1",

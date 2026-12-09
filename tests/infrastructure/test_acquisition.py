@@ -89,11 +89,12 @@ class _FakeDataSource:
             return chunk
         return _sc(np.zeros((2, 3)))
 
+    def native_metadata(self):
+        return "Fake source"
+
     async def observe(self):
-        from omnibci.domain.ports.acquisition import SourceObservation
         self.calls.append("observe")
-        return SourceObservation(native_text="Fake source", signal_info=None, native_event="final-row",
-                                 provenance="protocol-defined", layout_error="No test layout")
+        raise NotImplementedError("No test layout")
 
 
 class _FakeQueue:
@@ -569,10 +570,9 @@ async def test_eof_boundary_separates_reads_without_waiting_for_processing(recon
     from omnibci.infrastructure.plugins.acquisition.file.reader import FileReader
     from tests.infrastructure.test_stream_drain import _Decoder, _processor
 
-    from omnibci.sdk import PluginContext
     samples = np.array([[10, 11, 12, 13]], dtype=np.float64)
     markers = np.array([1, 0, 0, 0], dtype=np.int64)
-    source = FileReader(PluginContext(parameters={"data_file_path": "test.cnt", "file_reader_chunk_size": 2}, resource_root=Path(__file__).parent))
+    source = FileReader(parameters={"data_file_path": "test.cnt", "file_reader_chunk_size": 2}, resource_root=Path(__file__).parent)
 
     async def read_chunk(*, start, end):
         return SourceChunk(samples=samples[:, start:end], events=markers[start:end]) if start < samples.shape[1] else None

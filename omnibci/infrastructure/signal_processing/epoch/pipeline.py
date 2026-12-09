@@ -6,7 +6,7 @@ from typing import List, Optional, Sequence
 
 import numpy as np
 
-from omnibci.domain.ports.algorithm import DecodeInfo, DecodeResult, Decoder, Filter, FilterInfo
+from omnibci.domain.ports.algorithm import Abstention, Decoder, Filter, Prediction
 from omnibci.infrastructure.signal_processing.arrays import matrix, readonly
 
 
@@ -27,9 +27,10 @@ class ProcessingPipeline:
         *,
         pre_trigger_data: Optional[np.ndarray] = None,
         is_final: bool = False,
-    ) -> DecodeResult:
-        """Transform a whole window with FilterInfo and decode with DecodeInfo."""
-        decode_info = DecodeInfo(is_final=is_final)
+    ) -> Prediction | Abstention | None:
+        """Transform a whole window through ordered filters and decode."""
+        if type(is_final) is not bool:
+            raise TypeError("is_final must be a boolean")
         data = matrix(epoch_data, "Epoch window")
         reference = (
             matrix(pre_trigger_data, "pre_trigger_data", channels=data.shape[0])
@@ -39,12 +40,11 @@ class ProcessingPipeline:
         if data.shape[1] == 0:
             return None
         shape = data.shape
-        filter_info = FilterInfo(pre_trigger_data=reference)
         for index, stage in enumerate(self.filters):
             label = f"Filter {index} ({type(stage).__module__}.{type(stage).__qualname__})"
             try:
-                data = matrix(stage.apply(data, filter_info), label, shape=shape)
+                data = matrix(stage.apply(data, reference), label, shape=shape)
             except Exception as exc:
                 exc.add_note(label)
                 raise
-        return self.decoder.decode(data, decode_info)
+        return self.decoder.decode(data, is_final)

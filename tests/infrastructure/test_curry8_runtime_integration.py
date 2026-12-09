@@ -100,9 +100,9 @@ async def test_simulated_curry_decodes_selected_eeg_without_lifecycle_commands(m
                   "channel_labels": [f"Saved row {index}" for index in range(len(labels))]}
     catalog = PluginCatalog()
     inputs = ProcessingInput(outputs=(
-        ChannelBinding("O2", "channel-3", "eeg"),
-        ChannelBinding("O1", "channel-1", "eeg"),
-        ChannelBinding("Oz", "channel-2", "eeg"),
+        ChannelBinding("O2", "O2", "eeg"),
+        ChannelBinding("O1", "O1", "eeg"),
+        ChannelBinding("Oz", "Oz", "eeg"),
     ))
     snapshot = {
         "CONFIG.module_revisions": {"acquisition": "curry-revision", "processing": "curry-revision", "stimulation": "curry-revision", "actuation": "curry-revision"}, "CONFIG.engine_revision": "engine",

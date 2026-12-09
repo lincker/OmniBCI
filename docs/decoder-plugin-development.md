@@ -34,10 +34,10 @@ Declare `kind = "decoder"`, a package-relative `module:Class` entrypoint and opt
 
 Names match the final mapped inputs exactly. An Acquisition channel is insufficient if the actual Processing mapping excludes it. A nonempty default selection must satisfy the minimum count and required names. Additional model assumptions about exact order, units or sample rate belong in constructor validation against `input_signal`.
 
-Configuration owns `processing_input`: source selection, order, renamed outputs and declarations for unknown signal types. Do not duplicate those preferences in `parameters.input_channels`. An empty output list explicitly uses all source signal channels. Individual rows use exactly one `source_channel_id` or zero-based `source_channel_index`, excluding the event row. For example:
+Configuration owns `processing_input`: source selection, order, renamed outputs and declarations for unknown signal types. Do not duplicate those preferences in `parameters.input_channels`. An empty output list explicitly uses all source signal channels. Individual rows use `source_channel_id` for identified electrodes (unique non-generated source channel names automatically use their own name as `channel_id`) or zero-based `source_channel_index` for unnamed/generated rows (such as `CH1..CH9` on Scan 4.5), excluding the event row. For example:
 
 ```json
-{"name": "Oz", "source_channel_id": "channel-2", "signal_type": "eeg"}
+{"name": "Oz", "source_channel_id": "Oz", "signal_type": "eeg"}
 ```
 
 Verify that the chosen source really corresponds to the intended electrode. Mapping selects/orders/renames rows; it does not change samples or turn a different electrode into Oz. A declared type can fill an unknown type but cannot override a known conflict. Preview and runtime preparation reject missing rows, duplicate source selection and incompatible layouts. Offline Profiles remain unverified until a source descriptor is available.
@@ -49,35 +49,32 @@ Import the canonical definitions from `omnibci.sdk`:
 ```python
 from omnibci.sdk import (
     Abstention,
-    DecodeInfo,
-    DecodeResult,
     Decoder,
     Prediction,
-    ProcessingContext,
     SignalInfo,
 )
 ```
 
 | Method | Required behavior |
 | --- | --- |
-| `__init__(self, context: ProcessingContext)` | Initialize local state and check mapped input assumptions via `context.parameters`, `context.resource_root` and `context.input_signal`. Default constructor accepts and ignores `context`. |
+| `__init__(self, *, input_signal: SignalInfo, parameters=..., resource_root=...)` | Initialize local state and check mapped input assumptions. Calling `super().__init__(input_signal=input_signal, parameters=parameters, resource_root=resource_root)` stores `self.input_signal`, `self.parameters`, and `self.resource_root`. Stateless decoders can omit `__init__`. |
 | `setup(self)` | Optional hook (default no-op). Load reusable model resources once per binding. |
 | `begin_epoch(self)` | Optional hook (default no-op). Reset working state for every epoch, including repeated event IDs. |
 | `should_decode(self, raw_window)` | Optional hook (default `True`). Return a boolean readiness result on the accumulated window before filters. |
-| `decode(self, filtered_window, info: DecodeInfo) -> DecodeResult` | Return `Prediction`, `Abstention` or `None`; calling it may update working state. |
+| `decode(self, filtered_window, is_final: bool = False) -> Prediction \| Abstention \| None` | Return `Prediction`, `Abstention` or `None`; calling it may update working state. |
 | `teardown(self)` | Optional hook (default no-op). Release resources, including after partially failed setup. |
 
-All methods are serialized by the host and invoked with positional arguments. Stateless models can inherit the default no-op lifecycle hooks. There is no per-epoch cloning hook. Keep reusable model resources through epoch resets and acquire them during `setup()`, not on every `decode()` call.
+All lifecycle and decode methods are serialized by the host and invoked with positional arguments. Stateless models can inherit the default constructor and no-op lifecycle hooks. There is no per-epoch cloning hook. Keep reusable model resources through epoch resets and acquire them during `setup()`, not on every `decode()` call.
 
-`context.parameters` is an independent schema-validated copy with defaults (with any `"format": "path"` strings resolved on the executing node). `context.resource_root` identifies the immutable package directory being executed. `context.input_signal` is the prepared mapped `SignalInfo`; use its ordered `channels` to locate matrix rows and `sample_rate` (positive `float`). The constructor receives no original Acquisition descriptor, revisions or server services.
+`self.parameters` is an independent schema-validated `dict` copy with defaults (with any `"format": "path"` strings resolved on the executing node). `self.resource_root` identifies the immutable package directory being executed. `self.input_signal` is the prepared mapped `SignalInfo`; use its ordered `channels` to locate matrix rows and `sample_rate` (positive `float`). The constructor receives no original Acquisition descriptor, revisions or server services.
 
-`raw_window` and `filtered_window` are borrowed read-only NumPy arrays with shape **signal channels × samples**, without pre-trigger samples or an event row. `filtered_window` is post-trigger data accumulated so far after the optional ordered Filter chain; it can end before a closing marker. `should_decode()` sees the raw accumulated window before those filters. `info.is_final` is `True` when a closing boundary forced the decode call.
+`raw_window` and `filtered_window` are borrowed read-only NumPy arrays with shape **signal channels × samples**, without pre-trigger samples or an event row. `filtered_window` is post-trigger data accumulated so far after the optional ordered Filter chain; it can end before a closing marker. `should_decode()` sees the raw accumulated window before those filters. `is_final` is `True` when a closing boundary forced the decode call.
 
-Do not modify borrowed arrays in place. `Prediction` ends collection of the current epoch and publishes a decoded trial. `Abstention(detail=...)` ends either an ordinary or a final call immediately as `no_result` (`reason = "decoder_abstained"`, carrying `detail` up to 256 characters) without emitting feedback or actuation. Returning `None` keeps collection open during an ordinary call (`info.is_final=False`), whereas returning `None` on a closing-boundary final call (`info.is_final=True`) closes the epoch once as `no_result` with the boundary cause (`end_marker` or `next_start`) and no further decode call arrives for that epoch. Targets are safe integers in `0 .. 2**53 - 1`, not booleans or fractional values. Confidence is `None` or finite in `[0, 1]`. The host retains event labels, forced status and trial/configuration identity; the decoder never receives a ground-truth event label.
+Do not modify borrowed arrays in place. `Prediction` ends collection of the current epoch and publishes a decoded trial. `Abstention(detail=...)` ends either an ordinary or a final call immediately as `no_result` (`reason = "decoder_abstained"`, carrying `detail` up to 256 characters) without emitting feedback or actuation. Returning `None` keeps collection open during an ordinary call (`is_final=False`), whereas returning `None` on a closing-boundary final call (`is_final=True`) closes the epoch once as `no_result` with the boundary cause (`end_marker` or `next_start`) and no further decode call arrives for that epoch. Targets are safe integers in `0 .. 2**53 - 1`, not booleans or fractional values. Confidence is `None` or finite in `[0, 1]`. The host retains event labels, forced status and trial/configuration identity; the decoder never receives a ground-truth event label.
 
-A closing boundary sets `info.is_final=True` and bypasses readiness. Handle short and non-finite windows explicitly. Stream drain keeps the readiness gate and checks for pending data to avoid repeating a decode without new samples. The starter returns `None` for short or non-finite windows, otherwise target 1 or 2 from the sign of the mapped Oz mean.
+A closing boundary sets `is_final=True` and bypasses readiness. Handle short and non-finite windows explicitly. Stream drain keeps the readiness gate and checks for pending data to avoid repeating a decode without new samples. The starter returns `None` for short or non-finite windows, otherwise target 1 or 2 from the sign of the mapped Oz mean.
 
-Pre-trigger buffering is independent of baseline correction. A Filter receives the original reference via `Filter.apply(data, info: FilterInfo)` (`info.pre_trigger_data`); Decoder input excludes it. Ordered Filters preserve shape, channel order, sample rate and units.
+Pre-trigger buffering is independent of baseline correction. A Filter receives the original reference via `Filter.apply(data, pre_trigger_data)`; Decoder input excludes it. Ordered Filters preserve shape, channel order, sample rate and units.
 
 ## Parameter schema and dependencies
 

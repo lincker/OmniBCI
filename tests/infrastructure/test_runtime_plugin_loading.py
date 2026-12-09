@@ -121,11 +121,9 @@ def test_stimulation_without_selected_trigger_starts_and_clears_without_hardware
     asyncio.run(stimulator.start_async())
     create_renderer.assert_called_once_with("moderngl")
     loop.run_async.assert_awaited_once()
-    from omnibci.sdk import ParadigmCapabilities
-    capabilities = paradigm.setup.call_args.args[0]
-    assert isinstance(capabilities, ParadigmCapabilities)
-    assert capabilities.renderer is renderer
-    assert isinstance(capabilities.trigger, TriggerEmitter)
+    setup_renderer, setup_trigger = paradigm.setup.call_args.args
+    assert setup_renderer is renderer
+    assert isinstance(setup_trigger, TriggerEmitter)
     renderer.shutdown.assert_called_once()
     assert stimulator.trigger is None
 

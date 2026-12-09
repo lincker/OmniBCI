@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 
 from omnibci.domain.ports.algorithm import Prediction
-from omnibci.domain.ports.effector import ActionCommand, Effector
-from omnibci.domain.ports.paradigm import FrameInfo, Paradigm, ParadigmCapabilities
-from omnibci.domain.ports.renderer import Color, Rect
+from omnibci.domain.ports.effector import Effector
+from omnibci.domain.ports.paradigm import Paradigm
+from omnibci.domain.ports.renderer import Color, Rect, coerce_color, coerce_rect
 
 
 @pytest.mark.parametrize("field", ["r", "g", "b", "a"])
@@ -41,8 +41,10 @@ def test_rect_requires_positive_size(field, value):
 def test_valid_values_keep_precision_defaults_and_coordinates_outside_viewport():
     color = Color(0, np.float64(0.25), 1)
     assert (color.r, color.g, color.b, color.a) == (0.0, 0.25, 1.0, 1.0)
+    assert coerce_color((0, 0.25, 1)) == color
     rect = Rect(-2, 3, np.float64(0.125), 4)
     assert (rect.x, rect.y, rect.w, rect.h) == (-2.0, 3.0, 0.125, 4.0)
+    assert coerce_rect((-2, 3, 0.125, 4)) == rect
     with pytest.raises((AttributeError, FrozenInstanceError)):
         color.r = 0.2
     with pytest.raises((AttributeError, FrozenInstanceError)):
@@ -50,10 +52,7 @@ def test_valid_values_keep_precision_defaults_and_coordinates_outside_viewport()
 
 
 class _PresentationOnlyParadigm(Paradigm):
-    def __init__(self):
-        pass
-
-    def setup(self, capabilities: ParadigmCapabilities):
+    def setup(self, renderer, trigger):
         pass
 
     def teardown(self):
@@ -72,7 +71,7 @@ def test_incomplete_paradigm_cannot_be_constructed(missing):
     if missing == "render_frame":
         methods["is_presenting"] = lambda self: False
     elif missing == "is_presenting":
-        methods["render_frame"] = lambda self, frame: None
+        methods["render_frame"] = lambda self, elapsed_seconds: None
     implementation = type("IncompleteParadigm", (_PresentationOnlyParadigm,), methods)
 
     with pytest.raises(TypeError, match="abstract"):
@@ -81,40 +80,34 @@ def test_incomplete_paradigm_cannot_be_constructed(missing):
 
 def test_paradigm_with_both_required_methods_can_be_constructed():
     class CompleteParadigm(_PresentationOnlyParadigm):
-        def render_frame(self, frame: FrameInfo):
-            self.frame = frame
+        def render_frame(self, elapsed_seconds: float):
+            self.elapsed_seconds = elapsed_seconds
 
         def is_presenting(self):
             return False
 
     paradigm = CompleteParadigm()
-    frame = FrameInfo(elapsed_seconds=0.25)
-    paradigm.render_frame(frame)
-    assert paradigm.frame == frame
+    paradigm.render_frame(0.25)
+    assert paradigm.elapsed_seconds == 0.25
     assert paradigm.is_presenting() is False
 
 
 def test_complete_effector_can_be_constructed_and_executed():
-    from pathlib import Path
-    from omnibci.sdk import PluginContext
-
     class Device(Effector):
-        def setup(self): pass
-        def execute(self, command: ActionCommand): self.command = command
+        def execute(self, action_id: str, confidence: float | None = None):
+            self.executed = (action_id, confidence)
         def quiesce(self): pass
-        def teardown(self): pass
 
-    device = Device(PluginContext(parameters={}, resource_root=Path(".")))
-    command = ActionCommand(action_id="move_up", confidence=0.8)
-    device.execute(command)
-    assert device.command == command
+    device = Device()
+    device.execute("move_up", 0.8)
+    assert device.executed == ("move_up", 0.8)
 
 
 @pytest.mark.parametrize("missing", ["execute", "quiesce"])
 def test_incomplete_effector_is_rejected_before_device_setup(missing):
     methods = {
         "setup": lambda self: (_ for _ in ()).throw(AssertionError("must not acquire a device")),
-        "execute": lambda self, command: None,
+        "execute": lambda self, action_id, confidence=None: None,
         "quiesce": lambda self: None,
         "teardown": lambda self: None,
     }

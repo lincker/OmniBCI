@@ -44,15 +44,15 @@ export function DecoderDeveloperGuide() {
     </section>
 
     <section aria-labelledby="decoder-code-title"><h2 id="decoder-code-title">{t("guide.sdkTitle")}</h2>
-      <p>{t("guide.importFrom")}<code>omnibci.sdk</code>{t("guide.constructorReceives")}<code>context: ProcessingContext</code>{t("guide.constructorContext")}<code>context.parameters</code>, <code>context.resource_root</code>{t("guide.and")}<code>context.input_signal</code>{t("guide.constructorEnd")}</p>
+      <p>{t("guide.importFrom")}<code>omnibci.sdk</code>{t("guide.constructorReceives")}<code>input_signal: SignalInfo</code>, <code>parameters</code>{t("guide.and")}<code>resource_root</code>{t("guide.constructorContext")}<code>self.input_signal</code>, <code>self.parameters</code>{t("guide.and")}<code>self.resource_root</code>{t("guide.constructorEnd")}</p>
       <ul>
         <li><code>setup()</code>{t("guide.modelSetup")}<code>teardown()</code>{t("guide.modelTeardown")}</li>
         <li><code>should_decode(window)</code>{t("guide.readinessCheck")}</li>
-        <li><code>decode(window, info)</code>{t("guide.returns")}<code>Prediction(target_id=…)</code>, <code>Abstention(detail=…)</code>{t("guide.or")}<code>None</code>{t("guide.predictionOutcome")}</li>
-        <li>{t("guide.arrayShape")}<code>context.input_signal.channels</code>{t("guide.mappedRows")}</li>
-        <li><code>window</code>{t("guide.orderedFilters")}<code>info: DecodeInfo</code>{t("guide.decodeInfoSummary")}<code>info.is_final</code>{t("guide.decodeInfoEnd")}</li>
+        <li><code>decode(window, is_final=False)</code>{t("guide.returns")}<code>Prediction(target_id=…)</code>, <code>Abstention(detail=…)</code>{t("guide.or")}<code>None</code>{t("guide.predictionOutcome")}</li>
+        <li>{t("guide.arrayShape")}<code>self.input_signal.channels</code>{t("guide.mappedRows")}</li>
+        <li><code>window</code>{t("guide.orderedFilters")}<code>is_final: bool</code>{t("guide.decodeInfoSummary")}<code>is_final=True</code>{t("guide.decodeInfoEnd")}</li>
         <li>{t("guide.boundaryAndDrain")}</li>
-        <li>{t("guide.use")}<code>context.resource_root</code>{t("guide.packagedAssets")}<code>begin_epoch()</code>{t("guide.epochState")}</li>
+        <li>{t("guide.use")}<code>self.resource_root</code>{t("guide.packagedAssets")}<code>begin_epoch()</code>{t("guide.epochState")}</li>
       </ul>
       <details><summary>{t("guide.decoderSummary")}</summary><pre><code>{decoder}</code></pre></details>
       <details><summary>{t("guide.schemaSummary")}</summary><pre><code>{schema}</code></pre></details>

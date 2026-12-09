@@ -114,8 +114,8 @@ async def test_epoch_page_exposes_ordinary_and_forced_abstentions_without_500(ap
     from omnibci.infrastructure.ipc.data_manager import DataManager
     from omnibci.infrastructure.signal_processing.signal_processor import SignalProcessor
     from omnibci.sdk import (
-        Abstention, ChannelDescriptor, DecodeInfo, Decoder, EpochBoundary,
-        EpochDetector, PluginContext, Prediction, ProcessingContext, SignalInfo, SourceChunk,
+        Abstention, ChannelDescriptor, Decoder, EpochBoundary,
+        EpochDetector, Prediction, SignalInfo, SourceChunk,
     )
     from omnibci.domain.signal import SignalChunk
     from omnibci.shared.events import EventType
@@ -147,8 +147,8 @@ async def test_epoch_page_exposes_ordinary_and_forced_abstentions_without_500(ap
     ])
 
     class ScriptedDecoder(Decoder):
-        def __init__(self, ctx):
-            super().__init__(ctx)
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
             self._epoch = 0
 
         def begin_epoch(self):
@@ -158,17 +158,16 @@ async def test_epoch_page_exposes_ordinary_and_forced_abstentions_without_500(ap
             # Epoch 2 waits for forced closing boundary; epochs 1 and 3 decide immediately.
             return self._epoch != 2
 
-        def decode(self, filtered_window, info: DecodeInfo):
+        def decode(self, filtered_window, is_final: bool = False):
             return next(responses)
 
-    ctx = PluginContext(parameters={}, resource_root=Path("."))
-    pctx = ProcessingContext(
+    pkwargs = dict(
         parameters={}, resource_root=Path("."),
-        input_signal=SignalInfo(100.0, (ChannelDescriptor(0, "C1", channel_id="c1"),)),
+        input_signal=SignalInfo(100.0, (ChannelDescriptor("C1", index=0, channel_id="c1"),)),
     )
     data = DataManager(Queue())
     processor = SignalProcessor(
-        ScriptedDetector(ctx), ScriptedDecoder(pctx), Queue(), data,
+        ScriptedDetector(**pkwargs), ScriptedDecoder(**pkwargs), Queue(), data,
         type("Bus", (), {"put_event": staticmethod(publish)})(),
         sample_rate=100.0, generation=current_generation,
     )

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import ctypes
 from numbers import Integral
+from pathlib import Path
 import sys
 import time
 
-from omnibci.sdk import PluginContext, TriggerEmitter
+from omnibci.sdk import TriggerEmitter
 
 
 class Curry8Trigger(TriggerEmitter):
@@ -18,8 +20,14 @@ class Curry8Trigger(TriggerEmitter):
     """
 
 
-    def __init__(self, context: PluginContext) -> None:
-        self.address = int(context.parameters.get("parallel_port_address", "0x3100"), 16)
+    def __init__(
+        self,
+        *,
+        parameters: Mapping[str, object] = {},
+        resource_root: Path = Path("."),
+    ) -> None:
+        super().__init__(parameters=parameters, resource_root=resource_root)
+        self.address = int(str(parameters.get("parallel_port_address", "0x3100")), 16)
         self._driver = None
         self._ready = False
 

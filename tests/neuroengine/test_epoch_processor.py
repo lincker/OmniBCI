@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from omnibci.domain.ports.acquisition import SourceChunk
-from omnibci.domain.ports.algorithm import Abstention, DecodeInfo, Decoder, Filter, FilterInfo, Prediction
+from omnibci.domain.ports.algorithm import Abstention, Decoder, Filter, Prediction
 from omnibci.domain.signal import SignalChunk
 from omnibci.domain.classification import Classification
 from omnibci.infrastructure.signal_processing.epoch.epoch_processor import EpochProcessor
@@ -50,8 +50,8 @@ class FakeDecoder(Decoder):
         self.readiness_windows.append(window.copy())
         return self._ready
 
-    def decode(self, window, info):
-        self.calls.append((window, info))
+    def decode(self, window, is_final=False):
+        self.calls.append((window, is_final))
         return Prediction(target_id=self._target) if self._complete else None
 
 
@@ -120,7 +120,7 @@ class TestEpochBuffering:
             window, info = decoder.calls[-1]
             np.testing.assert_array_equal(window, expected)
             assert window.dtype == expected.dtype
-            assert info == DecodeInfo(is_final=False)
+            assert info is False
             for (retained, _), ready_window, snapshot in zip(
                 decoder.calls, decoder.readiness_windows, snapshots,
             ):
@@ -303,14 +303,14 @@ class TestDecoding:
         decoder._ready = True
         mgr.process_chunk(_chunk(samples=4))
         assert decoder.calls[0][0].shape == (3, 9)
-        assert decoder.calls[0][1] == DecodeInfo(is_final=False)
+        assert decoder.calls[0][1] is False
 
         mgr.force_decode_at_boundary()
-        assert decoder.calls[1][1] == DecodeInfo(is_final=True)
+        assert decoder.calls[1][1] is True
 
     def test_abstention_completes_epoch_without_classification(self, monkeypatch):
         decoder = FakeDecoder()
-        monkeypatch.setattr(decoder, "decode", lambda window, info: Abstention(detail="low snr"))
+        monkeypatch.setattr(decoder, "decode", lambda window, is_final=False: Abstention(detail="low snr"))
         mgr = _manager(decoder=decoder)
         mgr.initialize_epoch(_chunk(), start_idx=0, event_id=4)
         complete, outcome = mgr.process_chunk(_chunk())
@@ -322,7 +322,7 @@ class TestDecoding:
             def __init__(self):
                 pass
 
-            def apply(self, data, info):
+            def apply(self, data, pre_trigger_data):
                 return data + 10
 
         decoder = FakeDecoder()
@@ -354,14 +354,12 @@ class TestDecoding:
 # ---------------------------------------------------------------------------
 
 def test_decoder_provides_default_lifecycle_hooks_and_requires_decode():
-    from omnibci.sdk import ProcessingContext
-
     class MinimalDecoder(Decoder):
-        def decode(self, window, info):
+        def decode(self, window, is_final=False):
             return None
 
-    context = ProcessingContext(parameters={}, input_signal=prepared_signal(250), resource_root=Path(__file__).parent)
-    decoder = MinimalDecoder(context)
+    kwargs = dict(parameters={}, input_signal=prepared_signal(250), resource_root=Path(__file__).parent)
+    decoder = MinimalDecoder(**kwargs)
     assert decoder.setup() is None
     assert decoder.begin_epoch() is None
     assert decoder.should_decode(np.zeros((1, 1))) is True
@@ -371,7 +369,7 @@ def test_decoder_provides_default_lifecycle_hooks_and_requires_decode():
         pass
 
     with pytest.raises(TypeError, match="decode"):
-        MissingDecode(context)
+        MissingDecode(**kwargs)
 
 
 @pytest.mark.parametrize("algorithm", ["cca", "fbcca"])
@@ -379,11 +377,10 @@ def test_classic40_prediction_matches_numpy_append_reference(algorithm):
     from omnibci.infrastructure.plugins.algorithms.decoders.classic40_cca.classic_40_cca import Classic40CCA
     from omnibci.infrastructure.plugins.algorithms.decoders.classic40_fbcca.classic_40_fbcca import Classic40FBCCA
 
-    from omnibci.sdk import ProcessingContext
     decoder_class = Classic40CCA if algorithm == "cca" else Classic40FBCCA
-    context = ProcessingContext(parameters={}, input_signal=prepared_signal(250), resource_root=Path(__file__).parent)
-    decoder = decoder_class(context)
-    reference_decoder = decoder_class(context)
+    kwargs = dict(parameters={}, input_signal=prepared_signal(250), resource_root=Path(__file__).parent)
+    decoder = decoder_class(**kwargs)
+    reference_decoder = decoder_class(**kwargs)
     decoder.setup()
     reference_decoder.setup()
     reference_decoder.begin_epoch()
@@ -401,7 +398,7 @@ def test_classic40_prediction_matches_numpy_append_reference(algorithm):
         mgr.append_chunk(chunk)
         reference = np.append(reference, chunk.data, axis=1)
 
-    expected = reference_decoder.decode(reference, DecodeInfo(is_final=True))
+    expected = reference_decoder.decode(reference, True)
     complete, classification = mgr.force_decode_at_boundary()
 
     np.testing.assert_array_equal(mgr._epoch_data, reference)
@@ -434,7 +431,7 @@ class _ConstDecoder(Decoder):
     def should_decode(self, window):
         return window.shape[1] > 0
 
-    def decode(self, window, info):
+    def decode(self, window, is_final=False):
         return Prediction(target_id=window.shape[1])
 
     def begin_epoch(self):
@@ -454,7 +451,7 @@ class _CaptureDecoder(Decoder):
     def should_decode(self, window):
         return window.shape[1] > 0
 
-    def decode(self, window, info):
+    def decode(self, window, is_final=False):
         self.seen = np.asarray(window).copy()
         return Prediction(target_id=0)
 
@@ -535,20 +532,19 @@ class TestSignalProcessorPreTriggerSamples:
 class TestBaselineCorrectionFilter:
     def _filter(self):
         from omnibci.infrastructure.plugins.algorithms.filters.baseline_correction import BaselineCorrection
-        from omnibci.sdk import ProcessingContext
-        return BaselineCorrection(ProcessingContext(resource_root=Path(__file__).parent, parameters={}, input_signal=prepared_signal(250)))
+        return BaselineCorrection(resource_root=Path(__file__).parent, parameters={}, input_signal=prepared_signal(250))
 
     def test_subtracts_per_channel_baseline_mean(self):
         flt = self._filter()
         baseline = np.array([[1.0, 3.0], [10.0, 20.0]])
         window = np.array([[5.0, 7.0], [30.0, 40.0]])
-        out = flt.apply(window, FilterInfo(pre_trigger_data=baseline))
+        out = flt.apply(window, baseline)
         np.testing.assert_array_equal(out, np.array([[3.0, 5.0], [15.0, 25.0]]))
 
     def test_noop_when_baseline_empty(self):
         flt = self._filter()
         window = np.ones((2, 4))
-        out = flt.apply(window, FilterInfo(pre_trigger_data=np.zeros((2, 0))))
+        out = flt.apply(window, np.zeros((2, 0)))
         np.testing.assert_array_equal(out, window)
 
 
@@ -566,5 +562,4 @@ class TestBaselineCorrectionInPipeline:
     @staticmethod
     def _make_filter():
         from omnibci.infrastructure.plugins.algorithms.filters.baseline_correction import BaselineCorrection
-        from omnibci.sdk import ProcessingContext
-        return BaselineCorrection(ProcessingContext(resource_root=Path(__file__).parent, parameters={}, input_signal=prepared_signal(250)))
+        return BaselineCorrection(resource_root=Path(__file__).parent, parameters={}, input_signal=prepared_signal(250))

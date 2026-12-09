@@ -77,14 +77,14 @@ def connected_descriptor(signal_client, signal_type="unknown"):
     service.engine.is_engine_ready = True
     service.engine.applied_snapshot = {"PLUGINS.bindings": [{"slot": "acquisition.source", "kind": "acquisition", "selection": {"package_id": "test.source", "contribution_id": "default", "version": "1"}, "parameters": {}}]}
     descriptor = source_descriptor(SourceObservation(native_text="native", signal_info=SignalInfo(sample_rate=500, channels=(
-        ChannelDescriptor(0, "CH1", signal_type=signal_type, unit="uV", channel_id="channel-0"),
-        ChannelDescriptor(1, "CH1", unit="uV", channel_id="channel-1"),
+        ChannelDescriptor("CH1", signal_type=signal_type, unit="uV", index=0, channel_id="port-0"),
+        ChannelDescriptor("CH1", signal_type="unknown", unit="uV", index=1, channel_id="port-1"),
     )), native_event="final-row", provenance="protocol-defined"), source_id="test.source/default@1", connection_id="current-connection")
     service.acquisition.cached_descriptor_for = lambda binding: deepcopy(descriptor)
     return descriptor
 
 
-@pytest.mark.parametrize("source", [{"source_channel_id": "channel-1"}, {"source_channel_index": 1}])
+@pytest.mark.parametrize("source", [{"source_channel_id": "port-1"}, {"source_channel_index": 1}])
 def test_preview_uses_channel_identity_and_preserves_acquisition_properties(signal_client, source):
     descriptor = connected_descriptor(signal_client)
     before = signal_client.get("/config/signal").json()["data"]
@@ -96,7 +96,7 @@ def test_preview_uses_channel_identity_and_preserves_acquisition_properties(sign
     assert response.status_code == 200
     plan = response.json()["data"]["plan"]
     assert plan["source_indices"] == [1]
-    assert plan["output_channels"] == [{"channel_id": "channel-1", "index": 0, "name": "Oz",
+    assert plan["output_channels"] == [{"channel_id": "port-1", "index": 0, "name": "Oz",
                                         "signal_type": "eeg", "unit": "uV"}]
     assert plan["processing_input"] == channel_input
     assert plan["source"] == deepcopy(descriptor)
@@ -107,7 +107,7 @@ def test_preview_uses_channel_identity_and_preserves_acquisition_properties(sign
 def test_declared_type_cannot_override_known_acquisition_type(signal_client):
     connected_descriptor(signal_client, signal_type="eog")
     response = signal_client.post("/config/signal/preview", json={"processing_input": {"outputs": [
-        {"name": "Oz", "source_channel_id": "channel-0", "signal_type": "eeg"}]}})
+        {"name": "Oz", "source_channel_id": "port-0", "signal_type": "eeg"}]}})
     assert response.status_code == 422
     assert "conflicts" in response.json()["message"]
 

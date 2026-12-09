@@ -40,7 +40,7 @@ from omnibci.infrastructure.repositories.configuration_repository import TomlCon
 from omnibci.infrastructure.signal_processing.signal_processor import SignalProcessor
 from omnibci.infrastructure.stimulation.application import _prediction_from_feedback
 from omnibci.infrastructure.stimulation.stimulator import Stimulator
-from omnibci.sdk import Color, Rect, TextureHandle
+from omnibci.domain.ports.renderer import ColorLike, RectLike, TextureHandle, coerce_color, coerce_rect
 from omnibci.shared.events import Event, EventType
 
 FIXTURE_DIR = Path(__file__).resolve().parents[1] / "fixture" / "plugin_sdk_v1"
@@ -131,13 +131,17 @@ class _TestRenderSurface:
     def release_texture(self, handle: TextureHandle) -> None:
         self.released += 1
 
-    def clear(self, color: Color = Color(0.0, 0.0, 0.0)) -> None:
+    def clear(self, color: ColorLike = (0.0, 0.0, 0.0, 1.0)) -> None:
+        coerce_color(color)
         self.clears += 1
 
-    def draw_texture(self, handle: TextureHandle, rect: Rect) -> None:
+    def draw_texture(self, handle: TextureHandle, rect: RectLike) -> None:
+        coerce_rect(rect)
         self.draws += 1
 
-    def draw_rect(self, rect: Rect, color: Color) -> None:
+    def draw_rect(self, rect: RectLike, color: ColorLike) -> None:
+        coerce_rect(rect)
+        coerce_color(color)
         self.draws += 1
 
 
@@ -517,7 +521,7 @@ label = "Go"
         f"Path({str(sentinel)!r}).write_text('imported', encoding='utf-8')\n"
         f"from omnibci.sdk import Effector\n"
         f"class FutureEffector(Effector):\n"
-        f"    def execute(self, cmd): pass\n"
+        f"    def execute(self, action_id, confidence=None): pass\n"
         f"    def quiesce(self): pass\n",
         encoding="utf-8",
     )

@@ -7,15 +7,12 @@ without any device attached: each command is simply logged.
 """
 import logging
 
-from omnibci.sdk import ActionCommand, Effector, PluginContext
+from omnibci.sdk import Effector
 
 logger = logging.getLogger(__name__)
 
 
 class LogEffector(Effector):
-
-    def __init__(self, context: PluginContext) -> None:
-        pass
 
     def setup(self) -> None:
         logger.info("[LogEffector] setup — ready (no hardware)")
@@ -27,8 +24,8 @@ class LogEffector(Effector):
         """Logging is synchronous and has no continuing physical output."""
         return None
 
-    def execute(self, command: ActionCommand) -> None:
-        if not isinstance(command, ActionCommand):
-            raise TypeError("command must be an ActionCommand")
+    def execute(self, action_id: str, confidence: float | None = None) -> None:
+        if not isinstance(action_id, str) or not action_id:
+            raise TypeError("action_id must be a non-empty string")
         logger.info("[LogEffector] execute: action=%s confidence=%s",
-                    command.action_id, command.confidence)
+                    action_id, confidence)

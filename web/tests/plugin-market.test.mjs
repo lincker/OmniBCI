@@ -45,11 +45,11 @@ test("offline Decoder guide downloads the executable starter and complete author
   assert.match(html, /required_names/);
   assert.match(html, /min_sample_rate/);
   assert.match(html, /API v1 constructor/);
-  assert.match(html, /context: ProcessingContext/);
-  assert.match(html, /context\.input_signal\.channels/);
-  assert.match(html, /decode\(window, info\)/);
+  assert.match(html, /input_signal: SignalInfo/);
+  assert.match(html, /self\.input_signal\.channels/);
+  assert.match(html, /decode\(window, is_final=False\)/);
   assert.match(html, /Abstention\(detail=…\)/);
-  assert.match(html, /info\.is_final/);
+  assert.match(html, /is_final=True/);
   assert.match(html, /end_marker or next_start/);
   assert.match(html, /optional hooks/);
   assert.match(html, /==1\.0\.0/);
@@ -60,7 +60,7 @@ test("offline Decoder guide downloads the executable starter and complete author
   assert.match(html, /omnibci-plugin package/);
   assert.match(html, /Session → Signal Processing → Decoder/);
   assert.match(html, /package\.engines\.omnibci/);
-  assert.doesNotMatch(html, /API 2|signal_input_contract|for_new_epoch|latest_samples|latest_raw_segment|not version ranges/);
+  assert.doesNotMatch(html, /API 2|ProcessingContext|DecodeInfo|signal_input_contract|for_new_epoch|latest_samples|latest_raw_segment|not version ranges/);
   assert.doesNotMatch(html, /href="https?:/);
 });
 

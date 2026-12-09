@@ -111,7 +111,7 @@ flowchart TB
 | Layer / Package | Directory / File | Responsibility |
 | --- | --- | --- |
 | **Domain** | [omnibci/domain/](../omnibci/domain/) | Pure domain value objects (`SignalChunk`, `SignalInfo`, `ChannelDescriptor`, `ChannelBinding`, `ProcessingInput`, `ResolvedSignalPlan`, `Classification`, `Rect`, `Color`, `TextureHandle`) and core plugin/renderer ports (`SignalSource`, `TriggerEmitter`, `EpochDetector`, `Filter`, `Decoder`, `Paradigm`, `RenderSurface`, `Effector`). Zero infrastructure or framework dependencies. |
-| **Public Plugin SDK** | [omnibci/sdk/__init__.py](../omnibci/sdk/__init__.py) | Re-exports the exact **29 canonical symbols** (with PEP 561 `py.typed`) comprising Plugin API v1 for third-party plugin authors. |
+| **Public Plugin SDK** | [omnibci/sdk/__init__.py](../omnibci/sdk/__init__.py) | Re-exports the canonical Plugin API v1 public surface ([plugin-api-v1.md](plugin-api-v1.md#2-public-export-inventory), with PEP 561 `py.typed`) for third-party plugin authors. |
 | **Shared Kernel** | [omnibci/shared/](../omnibci/shared/) | Cross-process `EventType` integer enum and lightweight slotted `Event` envelope with zero internal package dependencies. |
 | **Application** | [omnibci/application/](../omnibci/application/) | Use-case services (`services/`), command/query DTOs (`commands/`, `queries/`), command payload/receipt contracts (`command_contracts.py`), runtime admission (`runtime_admission.py`), configuration models & validation (`configuration/`), plugin catalog/package/market services (`plugin_management/`), and outbound ports (`ports/`). |
 | **Infrastructure** | [omnibci/infrastructure/](../omnibci/infrastructure/) | Concrete implementations: `acquisition/`, `signal_processing/`, `neuroengine/`, `ipc/`, `stimulation/`, `actuation/`, `plugin_management/`, `repositories/` (TOML storage), built-in `plugins/`, OS `process_lifecycle.py` & `process_tree.py`, and `server_logging.py`. |
@@ -211,7 +211,7 @@ sequenceDiagram
     alt Start Marker Detected
         Proc->>EP: initialize_epoch(chunk, start_idx, event_id, pre_trigger)
     end
-    EP->>EP: append samples -> Filters -> Decoder.decode(window, DecodeInfo)
+    EP->>EP: append samples -> Filters -> Decoder.decode(window, is_final)
     alt Prediction Produced (or End/Barrier Forced)
         Proc->>Bus: TrialCompleted(TrialOutcome) + EpochProcessed
         Bus-->>Out: ResultsService + WS Broadcaster + Stimulation/Actuation Bridge
@@ -349,12 +349,12 @@ At lifespan startup, `AppContainer.start()` / `start_async()` claims the process
 
 | Subsystem | Contribution Kind | Base Contract in `omnibci.sdk` | Execution Process |
 | --- | --- | --- | --- |
-| **Acquisition** | `acquisition` | `SignalSource` (+ `PluginContext`, `SignalInfo`, `ChannelDescriptor`, `SourceChunk`, `SourceObservation`, `SourceCheckpoint`) | `AcquisitionWorker` |
-| **Processing** | `epoch_detector`<br>`filter`<br>`decoder` | `EpochDetector` (`ProcessingContext`, `EpochBoundary`)<br>`Filter` (`FilterInfo`)<br>`Decoder` (`DecodeInfo`, `Prediction`, `Abstention`, `DecodeResult`) | `SignalProcessingWorker` |
-| **Stimulation** | `paradigm`<br>`trigger` | `Paradigm` (`PluginContext`, `ParadigmCapabilities`, `FrameInfo`, `RenderSurface`, `Rect`, `Color`, `TextureHandle`, `TriggerOutput`)<br>`TriggerEmitter` | `Stimulation` process / external node |
-| **Actuation** | `effector` | `Effector` (`PluginContext`, `ActionCommand`) | `Actuation` process / external node |
+| **Acquisition** | `acquisition` | `SignalSource` (+ `SignalInfo`, `ChannelDescriptor`, `SourceChunk`) | `AcquisitionWorker` |
+| **Processing** | `epoch_detector`<br>`filter`<br>`decoder` | `EpochDetector` (`EpochBoundary`)<br>`Filter`<br>`Decoder` (`Prediction`, `Abstention`) | `SignalProcessingWorker` |
+| **Stimulation** | `paradigm`<br>`trigger` | `Paradigm`<br>`TriggerEmitter` | `Stimulation` process / external node |
+| **Actuation** | `effector` | `Effector` | `Actuation` process / external node |
 
-Constructors follow one strict signature rule across API v1: the loader builds a keyword-only context dataclass—`ProcessingContext(parameters=params, resource_root=root, input_signal=signal)` for the three Processing kinds or `PluginContext(parameters=params, resource_root=root)` for all other kinds (with schema defaults and `"format": "path"` resolution applied on the executing node)—and passes that context as a single positional argument (`cls(context)`). Every role ABC provides a concrete default `__init__(self, context)` and positional callbacks so third-party plugins stay forward-compatible across `1.x` hosts; see [plugin-api-v1.md](plugin-api-v1.md#3-construction-and-allowed-inputs).
+`omnibci.sdk` exposes 13 public names (the 7 role ABCs plus the 6 core value types `SignalInfo`, `ChannelDescriptor`, `SourceChunk`, `EpochBoundary`, `Prediction`, and `Abstention`, with zero single-field wrapper classes). Constructors follow one keyword-argument rule across API v1: the loader passes `input_signal=signal, parameters=params, resource_root=root` for the three Processing kinds or `parameters=params, resource_root=root` for all other kinds (with schema defaults and `"format": "path"` resolution applied on the executing node), and every role ABC provides a concrete `__init__` storing those detached attributes on `self`; see [plugin-api-v1.md](plugin-api-v1.md#3-construction-and-allowed-inputs).
 
 ### 8.2 Four-Stage Plugin Pipeline
 

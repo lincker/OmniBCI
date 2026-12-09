@@ -24,8 +24,8 @@ class _FakeEffector(Effector):
     def teardown(self):
         self.calls.append("teardown")
 
-    def execute(self, command):
-        self.calls.append(("execute", command))
+    def execute(self, action_id, confidence=None):
+        self.calls.append(("execute", action_id, confidence))
 
     def quiesce(self):
         self.calls.append("quiesce")
@@ -43,7 +43,7 @@ class _ExplodingEffector(Effector):
     def teardown(self):
         pass
 
-    def execute(self, command):
+    def execute(self, action_id, confidence=None):
         raise RuntimeError("device jam")
 
     def quiesce(self):
@@ -77,7 +77,7 @@ class TestExecute:
         a = _actuator_with(eff)
         cmd = ActionCommand(action_id="move_left", confidence=0.9)
         a.execute(cmd)
-        assert ("execute", cmd) in eff.calls
+        assert ("execute", "move_left", 0.9) in eff.calls
 
     def test_execute_before_setup_raises(self):
         with pytest.raises(RuntimeError):
@@ -125,14 +125,15 @@ class TestLifecycle:
                 from omnibci.sdk import Effector
 
                 class UserDevice(Effector):
-                    def __init__(self, context):
+                    def __init__(self, *, parameters, resource_root):
+                        super().__init__(parameters=parameters, resource_root=resource_root)
                         self.calls = []
 
                     def setup(self):
                         self.calls.append("setup")
 
-                    def execute(self, command):
-                        self.calls.append(("execute", command))
+                    def execute(self, action_id, confidence=None):
+                        self.calls.append(("execute", action_id, confidence))
 
                     def quiesce(self):
                         self.calls.append("quiesce")
@@ -165,7 +166,7 @@ class TestLifecycle:
         actuator.teardown()
 
         assert loaded is not None
-        assert loaded.calls == ["setup", ("execute", ActionCommand(action_id="grip", confidence=0.9)), "teardown"]
+        assert loaded.calls == ["setup", ("execute", "grip", 0.9), "teardown"]
         assert actuator.effector is None
 
     def test_setup_without_configured_effector_raises(self, monkeypatch):
@@ -257,7 +258,7 @@ def test_actuator_executes_declared_actions_with_optional_confidence(command):
     eff = _FakeEffector()
     a = _actuator_with(eff)
     a.execute(command)
-    assert eff.calls == [("execute", command)]
+    assert eff.calls == [("execute", command.action_id, command.confidence)]
 
 
 @pytest.mark.parametrize("bad_payload", [

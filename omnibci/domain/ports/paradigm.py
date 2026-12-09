@@ -8,33 +8,14 @@ dispatch/queue layer.
 """
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
 
-from omnibci.domain.ports.acquisition import TriggerOutput
+from omnibci.domain.ports.acquisition import _init_plugin_fields
 from omnibci.domain.ports.algorithm import Prediction
-from omnibci.domain.ports.context import PluginContext
-from omnibci.domain.ports.renderer import RenderSurface, _finite
 
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class ParadigmCapabilities:
-    """Host capabilities lent to a Paradigm during setup() on the render thread."""
-
-    renderer: RenderSurface
-    trigger: TriggerOutput
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class FrameInfo:
-    """Per-frame timing metadata passed to Paradigm.render_frame()."""
-
-    elapsed_seconds: float
-
-    def __post_init__(self) -> None:
-        value = _finite(self.elapsed_seconds, "elapsed_seconds")
-        if value < 0:
-            raise ValueError("elapsed_seconds must be non-negative")
-        object.__setattr__(self, "elapsed_seconds", value)
+_EMPTY_PARAMETERS: Mapping[str, object] = MappingProxyType({})
 
 
 class Paradigm(ABC):
@@ -43,12 +24,20 @@ class Paradigm(ABC):
     # once at startup, exits on mismatch, then runs the paradigm at its
     # declared rate while logging the reported and measured refresh rates.
     required_refresh_rate_hz: float | None = None
+    parameters: dict[str, object]
+    resource_root: Path
 
-    def __init__(self, context: PluginContext) -> None:
-        """Accept host-provided PluginContext; stateless paradigms may omit overriding this."""
+    def __init__(
+        self,
+        *,
+        parameters: Mapping[str, object] = _EMPTY_PARAMETERS,
+        resource_root: Path = Path("."),
+    ) -> None:
+        """Store validated parameters and package directory; stateless paradigms may omit overriding this."""
+        _init_plugin_fields(self, parameters, resource_root)
 
     @abstractmethod
-    def setup(self, capabilities: ParadigmCapabilities) -> None:
+    def setup(self, renderer: Any, trigger: Any) -> None:
         """Borrow drawing/output capabilities and prepare stimulus resources."""
 
     def teardown(self) -> None:
@@ -62,10 +51,10 @@ class Paradigm(ABC):
         """Present feedback for a published prediction; open-loop paradigms inherit this no-op."""
 
     @abstractmethod
-    def render_frame(self, frame: FrameInfo) -> None:
+    def render_frame(self, elapsed_seconds: float) -> None:
         """Draw on the renderer owner thread; the host submits the frame.
 
-        ``frame.elapsed_seconds`` uses a monotonic clock since this rendering session began.
+        ``elapsed_seconds`` uses a monotonic clock since this rendering session began.
         """
 
     @abstractmethod

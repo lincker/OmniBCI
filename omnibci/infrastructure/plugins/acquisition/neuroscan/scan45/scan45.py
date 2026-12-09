@@ -3,8 +3,10 @@
 # @Author   : lincker <haolin.d.wu@gmail.com>
 # @Date     : 2025-05-27 15:53
 import asyncio
+from collections.abc import Mapping
 import logging
 from math import isfinite
+from pathlib import Path
 import sys
 import time
 from enum import IntEnum
@@ -13,11 +15,9 @@ import numpy as np
 
 from omnibci.sdk import (
     ChannelDescriptor,
-    PluginContext,
     SignalInfo,
     SignalSource,
     SourceChunk,
-    SourceObservation,
     TriggerEmitter,
 )
 
@@ -115,9 +115,15 @@ scan45_message_manager = Scan45Message()
 class Scan45DataReader(SignalSource):
     trigger_mode = 'level'
     resume_mode = 'live-current'
-    def __init__(self, context: PluginContext) -> None:
-        super().__init__(context)
-        parameters = context.parameters
+    provenance = 'user-declared'
+
+    def __init__(
+        self,
+        *,
+        parameters: Mapping[str, object] = {},
+        resource_root: Path = Path('.'),
+    ) -> None:
+        super().__init__(parameters=parameters, resource_root=resource_root)
         self._is_connected = False
         self._is_streaming = False
         self.data_provider_ip = parameters.get("DATA_PROVIDER_IP", "127.0.0.1")
@@ -160,39 +166,35 @@ class Scan45DataReader(SignalSource):
             writer.close()
             await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
 
-    async def observe(self) -> SourceObservation:
+    def native_metadata(self) -> str:
+        return "Device metadata retrieval is not implemented for Scan45."
+
+    async def observe(self) -> SignalInfo:
         """Keep configured layout distinct from an unsupported device query."""
         if not self._is_connected or self._is_streaming:
             raise RuntimeError("Observe Scan45 only while connected and stopped")
-        text = "Device metadata retrieval is not implemented for Scan45."
-        try:
-            signal_count = self.channel_count - 1
-            if type(signal_count) is not int or signal_count < 1:
-                raise ValueError("Source metadata requires a positive integer signal channel count")
-            sample_rate = self._sample_rate
-            if (
-                isinstance(sample_rate, bool)
-                or not isinstance(sample_rate, (int, float))
-                or not isfinite(sample_rate)
-                or sample_rate <= 0
-                or int(sample_rate) != sample_rate
-            ):
-                raise ValueError("Source metadata requires a positive integer sample rate")
-            channels = tuple(
-                ChannelDescriptor(
-                    index=idx,
-                    name=f"CH{idx + 1}",
-                    channel_id=f"channel-{idx}",
-                    name_provenance="generated",
-                )
-                for idx in range(signal_count)
+        signal_count = self.channel_count - 1
+        if type(signal_count) is not int or signal_count < 1:
+            raise ValueError("Source metadata requires a positive integer signal channel count")
+        sample_rate = self._sample_rate
+        if (
+            isinstance(sample_rate, bool)
+            or not isinstance(sample_rate, (int, float))
+            or not isfinite(sample_rate)
+            or sample_rate <= 0
+            or int(sample_rate) != sample_rate
+        ):
+            raise ValueError("Source metadata requires a positive integer sample rate")
+        channels = tuple(
+            ChannelDescriptor(
+                name=f"CH{idx + 1}",
+                signal_type="unknown",
+                unit=None,
+                name_provenance="generated",
             )
-            info = SignalInfo(sample_rate=int(sample_rate), channels=channels)
-        except ValueError as exc:
-            return SourceObservation(native_text=text, signal_info=None, native_event="final-row",
-                                     provenance="user-declared", layout_error=str(exc)[:4096])
-        return SourceObservation(native_text=text, signal_info=info,
-                                 native_event="final-row", provenance="user-declared")
+            for idx in range(signal_count)
+        )
+        return SignalInfo(sample_rate=int(sample_rate), channels=channels)
 
     async def start_stream(self) -> None:
         if not self._is_connected:
@@ -264,8 +266,14 @@ class Scan45DataReader(SignalSource):
 
 class Scan45Trigger(TriggerEmitter):
 
-    def __init__(self, context: PluginContext) -> None:
-        self.parallel_port_address = context.parameters.get('parallel_port_address', '0x3100')
+    def __init__(
+        self,
+        *,
+        parameters: Mapping[str, object] = {},
+        resource_root: Path = Path('.'),
+    ) -> None:
+        super().__init__(parameters=parameters, resource_root=resource_root)
+        self.parallel_port_address = parameters.get('parallel_port_address', '0x3100')
         self.address = int(self.parallel_port_address, 16)
         self.port = None
 

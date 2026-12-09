@@ -33,8 +33,8 @@ from omnibci.application.configuration.accepted import accepted_runtime_settings
 @pytest.mark.asyncio
 async def test_cnt_processing_attaches_independently_and_rejects_stale_connection(tmp_path):
     processing_input = ProcessingInput.from_dict({
-        "schema_version": 2, "outputs": [{"source_channel_id": "channel-8", "name": "O2"},
-                                           {"source_channel_id": "channel-0", "name": "Pz"}],
+        "schema_version": 2, "outputs": [{"source_channel_id": "O2", "name": "O2"},
+                                           {"source_channel_id": "Pz", "name": "Pz"}],
     })
     host = {"NEUROENGINE.startup_timeout_s": 15.0,
             "NEUROENGINE.command_timeout_s": 30.0, "STIMULATION.auto_spawn": True,
@@ -60,7 +60,7 @@ async def test_cnt_processing_attaches_independently_and_rejects_stale_connectio
         selections.append({"slot": slot, "profile_id": profile.profile_id})
     decoder_a = profiles.repository.get_profile(selections[1]["profile_id"])
     decoder_b = profiles.create("decoder", decoder_a.selection, "Reordered channels", {},
-                                processing_input=ProcessingInput(outputs=(ChannelBinding("Pz", "channel-0"), ChannelBinding("O2", "channel-8"))))
+                                processing_input=ProcessingInput(outputs=(ChannelBinding("Pz", "Pz"), ChannelBinding("O2", "O2"))))
     missing_decoder = profiles.create("decoder", decoder_a.selection, "Missing channel", {},
                                       processing_input=ProcessingInput(outputs=(ChannelBinding("NotPresent", "not-present"),)))
     profiles.repository.save_engine(profiles.propose_engine(section_settings(host, "engine")), expected_revision=None)
@@ -128,7 +128,7 @@ async def test_cnt_processing_attaches_independently_and_rejects_stale_connectio
         assert metadata["descriptor"]["output_row_count"] == 10
         assert metadata["descriptor"]["signal_channel_count"] == 9
         assert metadata["descriptor"]["provenance"] == "file-reported"
-        assert metadata["descriptor"]["channels"][8]["channel_id"] == "channel-8"
+        assert metadata["descriptor"]["channels"][8]["channel_id"] == "O2"
         assert metadata["comparison"]["status"] == "unconfirmed"
         assert profiles.repository.list_profiles("acquisition") == []
         await asyncio.to_thread(container.acquisition_service.handle_start_stream, StartStreamCommand())

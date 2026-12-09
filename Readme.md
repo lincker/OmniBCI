@@ -76,7 +76,7 @@ point inward:
 | Presentation | `omnibci/presentation` | FastAPI routes, request/response schemas, authentication middleware, `--desktop` sidecar control, and WebSocket endpoints |
 | Application | `omnibci/application` | Use-case orchestration, commands, queries, runtime admission, configuration models, plugin package services, and outbound ports |
 | Domain | `omnibci/domain` | Signal layout, channel mapping, classification results, and core plugin/renderer ports |
-| Public SDK | `omnibci/sdk` | Canonical 18-symbol Plugin API v1 facade over domain contracts |
+| Public SDK | `omnibci/sdk` | Canonical 13-symbol Plugin API v1 facade over domain contracts |
 | Infrastructure | `omnibci/infrastructure` | Acquisition, signal processing, `NeuroEngine`, `IpcRuntime`, process management, plugin loader/store, TOML persistence, and built-in plugins |
 | Shared kernel | `omnibci/shared` | Cross-process event contracts with zero internal package dependencies |
 | Composition root | `omnibci/bootstrap.py` | Wires concrete infrastructure implementations into application services |
@@ -321,7 +321,7 @@ lifecycles and recovery rules.
 | Document | Topic |
 | --- | --- |
 | [System architecture](docs/architecture.md) | End-to-end backend, IPC, configuration, plugin, Web, and Desktop architecture |
-| [Plugin API v1](docs/plugin-api-v1.md) | Canonical 18-name `omnibci.sdk` contracts, role lifecycles, and display-timing boundaries |
+| [Plugin API v1](docs/plugin-api-v1.md) | Canonical 13-name `omnibci.sdk` contracts, role lifecycles, and display-timing boundaries |
 | [Plugin manifest](docs/plugin-manifest.md) | `manifest.toml` format v1, parameter/payload schemas, and host/library compatibility |
 | [Develop a plugin](docs/plugin-development.md) | Authoring workflow with `omnibci-plugin validate`, `package`, and `develop` |
 | [Write a Decoder plugin](docs/decoder-plugin-development.md) | Decoder authoring guide and channel-mapping contract |

@@ -8,7 +8,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from omnibci.domain.ports.paradigm import FrameInfo
 from omnibci.infrastructure.stimulation import render_loop as render_loop_module
 from omnibci.infrastructure.stimulation.render_loop import RenderLoop
 
@@ -33,10 +32,8 @@ def test_each_frame_polls_draws_submits_in_order():
 def test_elapsed_time_is_nonnegative_monotonic_float():
     loop, _, paradigm = _make_loop(2)
     asyncio.run(loop.run_async())
-    frames = [call.args[0] for call in paradigm.render_frame.call_args_list]
-    assert len(frames) == 2
-    assert all(isinstance(frame, FrameInfo) for frame in frames)
-    times = [frame.elapsed_seconds for frame in frames]
+    times = [call.args[0] for call in paradigm.render_frame.call_args_list]
+    assert len(times) == 2
     assert all(isinstance(t, float) and t >= 0 for t in times)
     assert times == sorted(times)
 

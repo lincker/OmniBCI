@@ -32,17 +32,22 @@ from omnibci.shared.events import EventType
 async def test_scan45_ch1_to_ch9_numeric_mapping_publishes_trial_without_session_commands(monkeypatch):
     sample_rate = 500
     generation, revision = "scan45-generation", "scan45-revision"
-    from omnibci.sdk import PluginContext
-    reader = Scan45DataReader(PluginContext(parameters={'channel_count': 10, 'sample_rate': sample_rate}, resource_root=Path(__file__).parent))
+    from omnibci.domain.ports.acquisition import SourceObservation
+    reader = Scan45DataReader(parameters={'channel_count': 10, 'sample_rate': sample_rate}, resource_root=Path(__file__).parent)
     reader._is_connected = True
-    observation = await reader.observe()
-    source = observation.signal_info
+    source = await reader.observe()
+    observation = SourceObservation(
+        native_text=reader.native_metadata(),
+        signal_info=source,
+        native_event=reader.trigger_mode,
+        provenance=reader.provenance,
+    )
     assert [channel.name for channel in source.channels] == [f"CH{index}" for index in range(1, 10)]
     assert source.signal_channel_count == 9
     assert not hasattr(source, "output_row_count") and not hasattr(source, "trigger_row_index")
     inputs = ProcessingInput(outputs=tuple(
-        ChannelBinding(str(index + 1), channel.channel_id, "eeg")
-        for index, channel in enumerate(source.channels)
+        ChannelBinding(str(index + 1), signal_type="eeg", source_channel_index=index)
+        for index in range(source.signal_channel_count)
     ))
     plan = compile_processing_plan(source, inputs, acquisition_revision=revision)
     assert [channel.name for channel in plan.output_channels] == [str(index) for index in range(1, 10)]

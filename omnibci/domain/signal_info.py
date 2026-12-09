@@ -1,6 +1,7 @@
 """Immutable information about normalized signals, including their channels."""
+from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 from math import isfinite
@@ -60,19 +61,21 @@ def sequence(value: object, field: str) -> tuple:
 
 @dataclass(frozen=True, slots=True)
 class ChannelDescriptor:
-    index: int
     name: str
-    channel_id: str = field(kw_only=True)
-    signal_type: str = "unknown"
-    unit: str | None = None
-    name_provenance: str | None = None
+    signal_type: str = "eeg"
+    unit: str | None = "uV"
+    index: int | None = field(default=None, kw_only=True)
+    channel_id: str | None = field(default=None, kw_only=True)
+    name_provenance: str | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
-        integer(self.index, "channel index")
+        if self.index is not None:
+            integer(self.index, "channel index")
         name(self.name, "channel name")
         name(self.signal_type, "signal_type")
         object.__setattr__(self, "signal_type", self.signal_type.strip().lower())
-        name(self.channel_id, "channel_id")
+        if self.channel_id is not None:
+            name(self.channel_id, "channel_id")
         if self.unit is not None:
             name(self.unit, "unit")
             if self.unit in ("\u00b5V", "\u03bcV"):
@@ -81,12 +84,14 @@ class ChannelDescriptor:
             raise ValueError("name_provenance must be generated or absent")
 
     def to_dict(self) -> dict:
+        if self.index is None or self.channel_id is None:
+            raise ValueError("ChannelDescriptor must belong to a SignalInfo before serialization")
         result = {"channel_id": self.channel_id, "index": self.index,
                   "name": self.name, "signal_type": self.signal_type}
-        for field in ("unit", "name_provenance"):
-            value = getattr(self, field)
+        for field_name in ("unit", "name_provenance"):
+            value = getattr(self, field_name)
             if value is not None:
-                result[field] = value
+                result[field_name] = value
         return result
 
     @classmethod
@@ -94,6 +99,10 @@ class ChannelDescriptor:
         data = record(value, "channel", set(cls.__dataclass_fields__))
         if not {"index", "name", "channel_id"} <= data.keys():
             raise ValueError("channel requires index, name, and channel_id")
+        integer(data["index"], "channel index")
+        name(data["channel_id"], "channel_id")
+        data.setdefault("signal_type", "unknown")
+        data.setdefault("unit", None)
         return cls(**data)
 
 
@@ -104,9 +113,28 @@ class SignalInfo:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "sample_rate", positive_finite_float(self.sample_rate, "sample_rate"))
-        channels = sequence(self.channels, "channels")
-        if not channels or any(not isinstance(c, ChannelDescriptor) for c in channels):
+        raw_channels = sequence(self.channels, "channels")
+        if not raw_channels or any(not isinstance(c, ChannelDescriptor) for c in raw_channels):
             raise ValueError("channels must contain at least one ChannelDescriptor")
+        name_counts = Counter(c.name for c in raw_channels)
+        channels = tuple(
+            replace(
+                c,
+                index=idx if c.index is None else c.index,
+                channel_id=(
+                    c.channel_id
+                    if c.channel_id is not None
+                    else (
+                        c.name
+                        if c.name_provenance != "generated" and name_counts[c.name] == 1
+                        else f"channel-{idx}"
+                    )
+                ),
+            )
+            if c.index is None or c.channel_id is None
+            else c
+            for idx, c in enumerate(raw_channels)
+        )
         if [c.index for c in channels] != list(range(len(channels))):
             raise ValueError("Acquisition channel indices must be ordered and contiguous from zero")
         if len({c.channel_id for c in channels}) != len(channels):
@@ -128,3 +156,16 @@ class SignalInfo:
             raise ValueError("signal info requires sample_rate and channels")
         return cls(sample_rate=data["sample_rate"], channels=tuple(
             ChannelDescriptor.from_dict(c) for c in sequence(data["channels"], "channels")))
+
+
+def has_stable_channel_id(
+    channel: ChannelDescriptor,
+    channels: tuple[ChannelDescriptor, ...],
+) -> bool:
+    """Return True when channel_id identifies an electrode rather than a row placeholder."""
+    if channel.channel_id != f"channel-{channel.index}":
+        return True
+    return (
+        channel.name_provenance != "generated"
+        and sum(item.name == channel.name for item in channels) == 1
+    )

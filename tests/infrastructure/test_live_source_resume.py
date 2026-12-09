@@ -37,9 +37,8 @@ def stream_writer():
     return writer
 
 
-def _ctx(parameters=None):
-    from omnibci.sdk import PluginContext
-    return PluginContext(parameters={} if parameters is None else parameters, resource_root=Path(__file__).parent)
+def _kwargs(parameters=None):
+    return {"parameters": {} if parameters is None else parameters, "resource_root": Path(__file__).parent}
 
 
 @pytest.mark.parametrize("partial_body_size", [0, 7])
@@ -47,7 +46,7 @@ def _ctx(parameters=None):
 def test_resume_completes_interrupted_body_before_reading_next_header(protocol, partial_body_size, restart_stream):
     async def scenario():
         source_type, method, make_header = protocol
-        source = source_type(_ctx())
+        source = source_type(**_kwargs())
         source.reader = asyncio.StreamReader()
         read = getattr(source, method)
         first_body, next_body = bytes(40), bytes([17]) * 20
@@ -76,7 +75,7 @@ def test_resume_completes_interrupted_body_before_reading_next_header(protocol, 
 def test_new_connection_clears_pending_packet(protocol, monkeypatch):
     async def scenario():
         source_type, method, make_header = protocol
-        source = source_type(_ctx())
+        source = source_type(**_kwargs())
         source.reader = asyncio.StreamReader()
         read = getattr(source, method)
         source.reader.feed_data(make_header(40).to_bytes())
@@ -108,7 +107,7 @@ def test_builtin_sources_declare_one_resume_mode(source_type_name, mode):
 
     source_type = {"FileReader": FileReader, "Scan45DataReader": Scan45DataReader, "Curry8DataReader": Curry8DataReader}[source_type_name]
     parameters = {"data_file_path": "sample.cnt"} if source_type is FileReader else {}
-    assert source_type(_ctx(parameters)).resume_mode == mode
+    assert source_type(**_kwargs(parameters)).resume_mode == mode
 
 
 @pytest.mark.parametrize("mode,checkpoint,ok", [
@@ -121,11 +120,10 @@ def test_checkpoint_receipt_validates_the_declared_mode(mode, checkpoint, ok):
     from queue import Queue
     from types import SimpleNamespace
     from omnibci.application.events import CommandRequest
-    from omnibci.domain.ports.acquisition import SourceCheckpoint
     from omnibci.infrastructure.acquisition.acquisition import AcquisitionCommand, AcquisitionRuntime
     from omnibci.infrastructure.ipc.data_manager import DataManager
 
-    cp_val = SourceCheckpoint(resource_id="file", resource_revision="rev", state={}) if checkpoint == "valid" else checkpoint
+    cp_val = {"resource_id": "file", "resource_revision": "rev", "state": {}} if checkpoint == "valid" else checkpoint
     source = SimpleNamespace(trigger_mode="events", resume_mode=mode, checkpoint=lambda: cp_val)
     events = []
     acquisition = AcquisitionRuntime(
@@ -150,7 +148,7 @@ async def test_scan45_restart_requests_live_delivery_without_resetting_sample_st
     from unittest.mock import MagicMock
     from omnibci.infrastructure.plugins.acquisition.neuroscan.scan45.scan45 import scan45_message_manager
 
-    source = Scan45DataReader(_ctx())
+    source = Scan45DataReader(**_kwargs())
     source.writer = SimpleNamespace(write=MagicMock(), drain=AsyncMock())
     source._is_connected = True
     await source.start_stream()
@@ -167,7 +165,7 @@ async def test_scan45_restart_requests_live_delivery_without_resetting_sample_st
 async def test_curry8_restart_only_requests_live_delivery():
     from omnibci.infrastructure.plugins.acquisition.neuroscan.curry8.curry8 import ClientRequest
 
-    source = Curry8DataReader(_ctx())
+    source = Curry8DataReader(**_kwargs())
     source._is_connected = True
     source._metadata = object()
     source.writer = object()
@@ -183,7 +181,7 @@ async def test_curry8_restart_only_requests_live_delivery():
 def test_disconnect_closes_writer_and_discards_pending_header(protocol):
     async def scenario():
         source_type, method, make_header = protocol
-        source = source_type(_ctx())
+        source = source_type(**_kwargs())
         source.reader = asyncio.StreamReader()
         source.writer = writer = stream_writer()
         source._is_connected = True
@@ -202,7 +200,7 @@ def test_disconnect_closes_writer_and_discards_pending_header(protocol):
 def test_replaced_connection_does_not_reuse_interrupted_header(protocol):
     async def scenario():
         source_type, method, make_header = protocol
-        source = source_type(_ctx())
+        source = source_type(**_kwargs())
         source.reader = asyncio.StreamReader()
         read = getattr(source, method)
         source.reader.feed_data(make_header(40).to_bytes())
@@ -229,7 +227,7 @@ def test_builtin_sources_declare_one_resume_mode(source_type_name, mode):
 
     source_type = {"FileReader": FileReader, "Scan45DataReader": Scan45DataReader, "Curry8DataReader": Curry8DataReader}[source_type_name]
     parameters = {"data_file_path": "sample.cnt"} if source_type is FileReader else {}
-    assert source_type(_ctx(parameters)).resume_mode == mode
+    assert source_type(**_kwargs(parameters)).resume_mode == mode
 
 
 @pytest.mark.parametrize("mode,checkpoint,ok", [
@@ -242,11 +240,10 @@ def test_checkpoint_receipt_validates_the_declared_mode(mode, checkpoint, ok):
     from queue import Queue
     from types import SimpleNamespace
     from omnibci.application.events import CommandRequest
-    from omnibci.domain.ports.acquisition import SourceCheckpoint
     from omnibci.infrastructure.acquisition.acquisition import AcquisitionCommand, AcquisitionRuntime
     from omnibci.infrastructure.ipc.data_manager import DataManager
 
-    cp_val = SourceCheckpoint(resource_id="file", resource_revision="rev", state={}) if checkpoint == "valid" else checkpoint
+    cp_val = {"resource_id": "file", "resource_revision": "rev", "state": {}} if checkpoint == "valid" else checkpoint
     source = SimpleNamespace(trigger_mode="events", resume_mode=mode, checkpoint=lambda: cp_val)
     events = []
     acquisition = AcquisitionRuntime(
@@ -271,7 +268,7 @@ async def test_scan45_restart_requests_live_delivery_without_resetting_sample_st
     from unittest.mock import MagicMock
     from omnibci.infrastructure.plugins.acquisition.neuroscan.scan45.scan45 import scan45_message_manager
 
-    source = Scan45DataReader(_ctx())
+    source = Scan45DataReader(**_kwargs())
     source.writer = SimpleNamespace(write=MagicMock(), drain=AsyncMock())
     source._is_connected = True
     await source.start_stream()
@@ -288,7 +285,7 @@ async def test_scan45_restart_requests_live_delivery_without_resetting_sample_st
 async def test_curry8_restart_only_requests_live_delivery():
     from omnibci.infrastructure.plugins.acquisition.neuroscan.curry8.curry8 import ClientRequest
 
-    source = Curry8DataReader(_ctx())
+    source = Curry8DataReader(**_kwargs())
     source._is_connected = True
     source._metadata = object()
     source.writer = object()

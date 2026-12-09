@@ -168,14 +168,14 @@ async def _run_fake_server_scenario(*, compressed: bool = False):
 
     server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
-    from omnibci.sdk import PluginContext
-    driver = Curry8DataReader(PluginContext(parameters={'DATA_PROVIDER_IP': '127.0.0.1', 'DATA_PROVIDER_PORT': port, 'timeout': 1.0}, resource_root=Path(__file__).parent))
+    driver = Curry8DataReader(parameters={'DATA_PROVIDER_IP': '127.0.0.1', 'DATA_PROVIDER_PORT': port, 'timeout': 1.0}, resource_root=Path(__file__).parent)
 
     try:
         assert await driver.connect() is None
-        metadata = await driver.observe()
-        assert isinstance(metadata.native_text, str)
-        assert json.loads(metadata.native_text) == {
+        descriptor = await driver.observe()
+        native_text = driver.native_metadata()
+        assert isinstance(native_text, str)
+        assert json.loads(native_text) == {
             "protocol_version": 803,
             "channel_count": 4,
             "sample_rate": 1000,
@@ -184,11 +184,10 @@ async def _run_fake_server_scenario(*, compressed: bool = False):
             "allow_recording_control": False,
             "channel_labels": ["Fz", "Cz", "Pz", "Trigger"],
         }
-        descriptor = metadata.signal_info
         assert descriptor.signal_channel_count == 3
         assert not hasattr(descriptor, "output_row_count")
         assert not hasattr(descriptor, "trigger_row_index")
-        assert metadata.native_event == "final-row"
+        assert driver.trigger_mode == "level"
         assert [channel.name for channel in descriptor.channels] == ["Fz", "Cz", "Pz"]
         assert await driver.start_stream() is None
 
@@ -232,25 +231,23 @@ def test_header_uses_the_20_byte_network_order_layout():
 
 
 def test_curry_host_port_timeout_are_explicit_parameters():
-    from omnibci.sdk import PluginContext
-    reader = Curry8DataReader(PluginContext(
+    reader = Curry8DataReader(
         parameters={"DATA_PROVIDER_IP": "192.0.2.4", "DATA_PROVIDER_PORT": 5678, "timeout": 0.25},
         resource_root=Path(__file__).parent,
-    ))
-    default_reader = Curry8DataReader(PluginContext(parameters={}, resource_root=Path(__file__).parent))
+    )
+    default_reader = Curry8DataReader(parameters={}, resource_root=Path(__file__).parent)
 
     assert (reader.data_provider_ip, reader.data_provider_port, reader.timeout) == ("192.0.2.4", 5678, 0.25)
     assert reader.reader is None and reader.writer is None
     assert (default_reader.data_provider_ip, default_reader.data_provider_port) == ("127.0.0.1", 4455)
-    with pytest.raises(TypeError, match="context"):
-        Curry8DataReader()
+    with pytest.raises(TypeError):
+        Curry8DataReader({})
 
 
 @pytest.mark.parametrize("timeout", [0, -1, True, None, "5", float("nan"), float("inf")])
 def test_curry_rejects_invalid_network_timeout_before_connecting(timeout):
-    from omnibci.sdk import PluginContext
     with pytest.raises(ValueError, match="timeout must be positive"):
-        Curry8DataReader(PluginContext(parameters={"timeout": timeout}, resource_root=Path(__file__).parent))
+        Curry8DataReader(parameters={"timeout": timeout}, resource_root=Path(__file__).parent)
 
 
 @pytest.mark.asyncio
@@ -263,8 +260,7 @@ def test_curry_rejects_invalid_network_timeout_before_connecting(timeout):
 async def test_single_data_packet_extracts_low_byte_triggers_without_waiting_for_next_block(
     protocol_version, data_size, dtype, raw_events,
 ):
-    from omnibci.sdk import PluginContext
-    driver = Curry8DataReader(PluginContext(parameters={'DATA_PROVIDER_IP': '127.0.0.1', 'DATA_PROVIDER_PORT': 4455}, resource_root=Path(__file__).parent))
+    driver = Curry8DataReader(parameters={'DATA_PROVIDER_IP': '127.0.0.1', 'DATA_PROVIDER_PORT': 4455}, resource_root=Path(__file__).parent)
     driver._is_connected = driver._is_streaming = True
     driver._metadata = Curry8Metadata(
         protocol_version=protocol_version,
@@ -297,8 +293,7 @@ async def test_single_data_packet_extracts_low_byte_triggers_without_waiting_for
 
 @pytest.mark.asyncio
 async def test_metadata_requeries_the_stopped_device_and_keeps_event_rows_separate():
-    from omnibci.sdk import PluginContext
-    driver = Curry8DataReader(PluginContext(parameters={}, resource_root=Path(__file__).parent))
+    driver = Curry8DataReader(parameters={}, resource_root=Path(__file__).parent)
     driver._is_connected = True
     driver._protocol_version = 803
     driver._request_info = AsyncMock(side_effect=[
@@ -308,23 +303,23 @@ async def test_metadata_requeries_the_stopped_device_and_keeps_event_rows_separa
         _channel_info(("C3", "C4", "Trigger")),
     ])
 
-    first = await driver.observe()
-    first_descriptor = first.signal_info
-    refreshed = await driver.observe()
-    refreshed_descriptor = refreshed.signal_info
+    first_descriptor = await driver.observe()
+    first_text = driver.native_metadata()
+    refreshed_descriptor = await driver.observe()
+    refreshed_text = driver.native_metadata()
 
-    assert json.loads(first.native_text)["channel_count"] == 4
+    assert json.loads(first_text)["channel_count"] == 4
     assert first_descriptor.signal_channel_count == 3
-    assert json.loads(refreshed.native_text)["sample_rate"] == refreshed_descriptor.sample_rate == 500.0
-    assert json.loads(refreshed.native_text)["channel_count"] == 3
+    assert json.loads(refreshed_text)["sample_rate"] == refreshed_descriptor.sample_rate == 500.0
+    assert json.loads(refreshed_text)["channel_count"] == 3
     assert refreshed_descriptor.signal_channel_count == 2
-    assert json.loads(refreshed.native_text)["channel_labels"] == ["C3", "C4", "Trigger"]
+    assert json.loads(refreshed_text)["channel_labels"] == ["C3", "C4", "Trigger"]
     assert [channel.name for channel in refreshed_descriptor.channels] == ["C3", "C4"]
     assert not hasattr(refreshed_descriptor, "trigger_row_index")
-    assert refreshed.native_event == "final-row"
-    assert "signal_channel_count" not in refreshed.native_text
-    assert "native_event" not in refreshed.native_text
-    assert "provenance" not in refreshed.native_text
+    assert driver.trigger_mode == "level"
+    assert "signal_channel_count" not in refreshed_text
+    assert "native_event" not in refreshed_text
+    assert "provenance" not in refreshed_text
     assert driver._request_info.await_args_list == [
         call(ClientRequest.BASIC_INFO, InfoType.BASIC_INFO),
         call(ClientRequest.CHANNEL_INFO, InfoType.CHANNEL_INFO),
@@ -338,8 +333,7 @@ async def test_metadata_requeries_the_stopped_device_and_keeps_event_rows_separa
 
 @pytest.mark.asyncio
 async def test_failed_observation_clears_previous_device_metadata():
-    from omnibci.sdk import PluginContext
-    driver = Curry8DataReader(PluginContext(parameters={}, resource_root=Path(__file__).parent))
+    driver = Curry8DataReader(parameters={}, resource_root=Path(__file__).parent)
     driver._is_connected = True
     driver._protocol_version = 803
     driver._request_info = AsyncMock(side_effect=[
@@ -347,8 +341,7 @@ async def test_failed_observation_clears_previous_device_metadata():
         _channel_info(("C3", "C4", "Trigger")),
         Curry8ProtocolError("Invalid device reply"),
     ])
-    observation = await driver.observe()
-    descriptor = observation.signal_info
+    descriptor = await driver.observe()
     assert descriptor.signal_channel_count == 2
     assert driver._request_info.await_count == 2
 
@@ -360,8 +353,7 @@ async def test_failed_observation_clears_previous_device_metadata():
 
 @pytest.mark.asyncio
 async def test_metadata_without_a_streaming_cache_never_reads_the_stream_socket():
-    from omnibci.sdk import PluginContext
-    driver = Curry8DataReader(PluginContext(parameters={}, resource_root=Path(__file__).parent))
+    driver = Curry8DataReader(parameters={}, resource_root=Path(__file__).parent)
     driver._is_connected = driver._is_streaming = True
     driver._request_info = AsyncMock()
 
@@ -373,8 +365,7 @@ async def test_metadata_without_a_streaming_cache_never_reads_the_stream_socket(
 
 @pytest.mark.asyncio
 async def test_stopped_metadata_skips_queued_stream_packets():
-    from omnibci.sdk import PluginContext
-    driver = Curry8DataReader(PluginContext(parameters={}, resource_root=Path(__file__).parent))
+    driver = Curry8DataReader(parameters={}, resource_root=Path(__file__).parent)
     driver._is_connected = driver._is_streaming = True
     driver._protocol_version = 803
     driver.reader = asyncio.StreamReader()
@@ -389,18 +380,18 @@ async def test_stopped_metadata_skips_queued_stream_packets():
     ]))
 
     await driver.stop_stream()
-    metadata = await driver.observe()
+    await driver.observe()
+    native_text = driver.native_metadata()
 
-    assert json.loads(metadata.native_text)["channel_count"] == 3
-    assert json.loads(metadata.native_text)["sample_rate"] == 1000
-    assert json.loads(metadata.native_text)["channel_labels"] == ["Fz", "Cz", "Trigger"]
+    assert json.loads(native_text)["channel_count"] == 3
+    assert json.loads(native_text)["sample_rate"] == 1000
+    assert json.loads(native_text)["channel_labels"] == ["Fz", "Cz", "Trigger"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("code,message", [(99, "Unexpected packet"), (DataCode.EEG, "Timed out")])
 async def test_stopped_metadata_rejects_unexpected_or_missing_reply(code, message):
-    from omnibci.sdk import PluginContext
-    driver = Curry8DataReader(PluginContext(parameters={'timeout': 0.01}, resource_root=Path(__file__).parent))
+    driver = Curry8DataReader(parameters={'timeout': 0.01}, resource_root=Path(__file__).parent)
     driver._is_connected = True
     driver.reader = asyncio.StreamReader()
     driver.writer = MagicMock(drain=AsyncMock())
@@ -448,8 +439,7 @@ def test_compressed_stream_is_rejected_with_configuration_guidance():
 def _connected_driver(*, streaming=True):
     from unittest.mock import Mock
 
-    from omnibci.sdk import PluginContext
-    driver = Curry8DataReader(PluginContext(parameters={}, resource_root=Path(__file__).parent))
+    driver = Curry8DataReader(parameters={}, resource_root=Path(__file__).parent)
     driver.reader = asyncio.StreamReader()
     driver.writer = Mock(spec=asyncio.StreamWriter)
     driver.writer.drain = AsyncMock()

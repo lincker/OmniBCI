@@ -25,6 +25,9 @@ class Source:
         self.calls.append("connect")
         self.is_connected = True
 
+    def native_metadata(self):
+        return "native"
+
     async def disconnect(self):
         self.calls.append("disconnect")
         self.is_connected = False
@@ -334,9 +337,7 @@ class _CheckpointSource:
         self.is_streaming = True
 
     def checkpoint(self):
-        from omnibci.domain.ports.acquisition import SourceCheckpoint
-
-        return SourceCheckpoint(resource_id="source", resource_revision="rev", state={"cursor": self.cursor})
+        return {"resource_id": "source", "resource_revision": "rev", "state": {"cursor": self.cursor}}
 
 
 @pytest.mark.parametrize("failure", ["malformed_chunk", "read"])
@@ -437,6 +438,9 @@ class ContractSource:
     async def stop_stream(self):
         self.calls.append("stop")
 
+    def native_metadata(self):
+        return "native"
+
     async def disconnect(self):
         self.calls.append("disconnect")
 
@@ -511,9 +515,9 @@ async def test_invalid_source_chunk_is_rejected_before_delivery(kind):
     source = ContractSource()
 
     async def observe():
-        return port.SourceObservation(native_text="native", signal_info=SignalInfo(
-            sample_rate=250, channels=(ChannelDescriptor(channel_id="c3", index=0, name="C3"),)),
-            native_event="final-row", provenance="device-reported")
+        return SignalInfo(
+            sample_rate=250, channels=(ChannelDescriptor(channel_id="c3", index=0, name="C3"),),
+        )
 
     reads = 0
 
@@ -605,8 +609,7 @@ async def test_observation_refresh_invalidates_only_an_obsolete_processing_attac
     info = SignalInfo(sample_rate=250, channels=(ChannelDescriptor(channel_id="c3", index=0, name="C3"),))
 
     async def observe():
-        return port.SourceObservation(native_text="native", signal_info=info,
-                                      native_event="final-row", provenance="device-reported")
+        return info
 
     source.observe = observe
     owner = _contract_runtime(source)
@@ -620,11 +623,11 @@ async def test_observation_refresh_invalidates_only_an_obsolete_processing_attac
     )
 
     async def failed_observation():
-        raise ValueError("observation failed")
+        raise RuntimeError("observation failed")
 
     if change == "failed":
         source.observe = failed_observation
-        with pytest.raises(ValueError, match="observation failed"):
+        with pytest.raises(RuntimeError, match="observation failed"):
             await owner._on_get_metadata(CommandRequest("refresh", {"refresh": True}))
     else:
         if change == "layout":
@@ -686,16 +689,13 @@ async def test_start_waits_for_eof_teardown_and_rechecks_its_result(stop_fails):
 
 @pytest.mark.asyncio
 async def test_observation_after_clean_eof_needs_no_extra_stop_command():
-    from omnibci.domain.ports import acquisition as port
-
     source = ContractSource()
 
     async def read():
         return None
 
     async def observe():
-        return port.SourceObservation(native_text="native", signal_info=None, native_event="final-row",
-                                      provenance="protocol-defined", layout_error="No layout")
+        raise NotImplementedError("No layout")
 
     source.read_chunk, source.observe = read, observe
     owner = _contract_runtime(source)

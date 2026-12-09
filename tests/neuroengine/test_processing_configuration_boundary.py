@@ -396,7 +396,7 @@ def selected_snapshot(revision="old"):
 
 
 def _build(before, after, boundary="module"):
-    channels = tuple(ChannelDescriptor(index, name, signal_type="eeg", unit="V", channel_id=f"channel-{index}")
+    channels = tuple(ChannelDescriptor(name, signal_type="eeg", unit="V", index=index, channel_id=f"channel-{index}")
                      for index, name in enumerate(("O1", "O2")))
     source = SignalInfo(sample_rate=before["ACQUISITION.sample_rate"], channels=channels)
     plan = compile_processing_plan(source, ProcessingInput.from_dict(
@@ -442,8 +442,8 @@ def test_trial_update_uses_prepared_source_rate_instead_of_legacy_flat_mirror(pr
     after["CONFIG.module_revisions"]["processing"] = "new"
     after["PLUGINS.bindings"][1]["parameters"]["window_duration"] = 1.5
     source = SignalInfo(sample_rate=500, channels=(
-        ChannelDescriptor(0, "O1", signal_type="eeg", unit="V", channel_id="channel-0"),
-        ChannelDescriptor(1, "O2", signal_type="eeg", unit="V", channel_id="channel-1"),
+        ChannelDescriptor("O1", signal_type="eeg", unit="V", index=0, channel_id="channel-0"),
+        ChannelDescriptor("O2", signal_type="eeg", unit="V", index=1, channel_id="channel-1"),
     ))
     plan = compile_processing_plan(source, ProcessingInput(), acquisition_revision="source-revision")
 

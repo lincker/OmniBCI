@@ -26,8 +26,8 @@ def marker_boundaries(chunk: SourceChunk):
 
 def prepared_signal(sample_rate):
     return SignalInfo(sample_rate=sample_rate, channels=(
-        ChannelDescriptor(0, "C3", channel_id="c3", signal_type="eeg"),
-        ChannelDescriptor(1, "C4", channel_id="c4", signal_type="eeg"),
+        ChannelDescriptor("C3", index=0, channel_id="c3", signal_type="eeg"),
+        ChannelDescriptor("C4", index=1, channel_id="c4", signal_type="eeg"),
     ))
 
 

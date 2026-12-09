@@ -23,16 +23,12 @@ Contract notes:
 
 from numpy import typing as npt
 
-from omnibci.sdk import Filter, FilterInfo, ProcessingContext
+from omnibci.sdk import Filter
 
 
 class BaselineCorrection(Filter):
 
-    def __init__(self, context: ProcessingContext) -> None:
-        super().__init__(context)
-
-    def apply(self, data: npt.NDArray, info: FilterInfo) -> npt.NDArray:
-        pre_trigger_data = info.pre_trigger_data
+    def apply(self, data: npt.NDArray, pre_trigger_data: npt.NDArray) -> npt.NDArray:
         if pre_trigger_data.shape[1] == 0:
             return data
         # Use all supplied reference samples to estimate the per-channel baseline.

@@ -1,5 +1,6 @@
 """Acquisition runtime and worker command contracts."""
 import asyncio
+from collections.abc import Mapping
 from dataclasses import asdict
 import errno
 import inspect
@@ -25,6 +26,7 @@ from omnibci.application.events import (
 from omnibci.application.source_metadata import source_descriptor, source_fingerprint
 from omnibci.domain.ports.acquisition import SignalSource, SourceCheckpoint, SourceChunk, SourceObservation
 from omnibci.domain.signal import SignalChunk
+from omnibci.domain.signal_info import SignalInfo
 from omnibci.application.acquisition_preview import PreviewSelection
 from omnibci.infrastructure.acquisition.preprocessing import ChunkPreprocessor, TriggerEdgePreprocessor
 from omnibci.infrastructure.acquisition.preview_capture import PreviewCapture
@@ -116,11 +118,15 @@ class AcquisitionRuntime:
     ) -> None:
         self.data_source = data_source
         trigger_mode, resume_mode = data_source.trigger_mode, data_source.resume_mode
+        provenance = getattr(data_source, "provenance", "user-declared")
         if trigger_mode not in ("events", "level"):
             raise ValueError("Invalid source trigger_mode")
         if resume_mode not in ("restart-only", "live-current", "checkpoint"):
             raise ValueError("Invalid source resume_mode")
+        if provenance not in ("device-reported", "file-reported", "protocol-defined", "user-declared"):
+            raise ValueError("Invalid acquisition provenance")
         self._resume_mode = resume_mode
+        self._provenance = provenance
         self._preprocessors: tuple[ChunkPreprocessor, ...] = (
             (TriggerEdgePreprocessor(),) if trigger_mode == "level" else ()
         )
@@ -397,19 +403,31 @@ class AcquisitionRuntime:
             if not self._connected or self._streaming or self.fetch_task is not None:
                 raise ValueError("Connect, stop and join acquisition before accessing a source checkpoint")
             if command is AcquisitionCommand.get_checkpoint:
-                checkpoint = self.data_source.checkpoint()
+                raw_checkpoint = self.data_source.checkpoint()
                 if self._resume_mode == "checkpoint":
-                    if not isinstance(checkpoint, SourceCheckpoint):
-                        raise ValueError("Checkpoint source must return a SourceCheckpoint")
-                    checkpoint = SourceCheckpoint(**asdict(checkpoint))
-                elif checkpoint is not None:
+                    if isinstance(raw_checkpoint, Mapping) and set(raw_checkpoint) == {
+                        "resource_id", "resource_revision", "state",
+                    }:
+                        checkpoint = SourceCheckpoint(
+                            resource_id=raw_checkpoint["resource_id"],
+                            resource_revision=raw_checkpoint["resource_revision"],
+                            state=raw_checkpoint["state"],
+                        )
+                    else:
+                        raise ValueError(
+                            "Checkpoint source must return {'resource_id', 'resource_revision', 'state'}"
+                        )
+                elif raw_checkpoint is not None:
                     raise ValueError("Non-checkpoint source must return None")
+                else:
+                    checkpoint = None
                 data = {"resume_mode": self._resume_mode,
                         "checkpoint": asdict(checkpoint) if checkpoint is not None else None}
             else:
                 if self._resume_mode != "checkpoint":
                     raise ValueError("The source does not support replay checkpoints")
-                self.data_source.restore_checkpoint(SourceCheckpoint(**payload["checkpoint"]))
+                validated = SourceCheckpoint(**payload["checkpoint"])
+                self.data_source.restore_checkpoint(asdict(validated))
                 data = {"restored": True}
             data.update(generation=self.generation, acquisition_revision=self.acquisition_revision,
                         engine_revision=self.engine_revision)
@@ -562,13 +580,34 @@ class AcquisitionRuntime:
         if self._observation is None or refresh:
             self._clear_metadata()
             try:
+                signal_info = None
+                layout_error = None
                 try:
-                    observation = await asyncio.wait_for(self.data_source.observe(), timeout=3.0)
+                    observed = await asyncio.wait_for(self.data_source.observe(), timeout=3.0)
                 except TimeoutError as exc:
                     raise AcquisitionCommandRejected("SOURCE_METADATA_TIMEOUT", "Source metadata request timed out") from exc
-                if not isinstance(observation, SourceObservation):
-                    raise ValueError("Source observation must be a SourceObservation")
-                self._observation = observation
+                except (ValueError, NotImplementedError) as exc:
+                    layout_error = str(exc).strip()[:4096] or "Invalid source layout"
+                else:
+                    if not isinstance(observed, SignalInfo):
+                        raise ValueError("Source observe() must return a SignalInfo")
+                    signal_info = observed
+                try:
+                    native_text = self.data_source.native_metadata()
+                except Exception:
+                    logger.warning(
+                        "Failed to read optional diagnostic text from source %s",
+                        self.source_id,
+                        exc_info=True,
+                    )
+                    native_text = ""
+                self._observation = SourceObservation(
+                    native_text=native_text,
+                    signal_info=signal_info,
+                    native_event=self.data_source.trigger_mode,
+                    provenance=self._provenance,
+                    layout_error=layout_error,
+                )
             finally:
                 if self._processing_receipt is not None:
                     descriptor = self._metadata_response()["descriptor"] if self._observation is not None else None

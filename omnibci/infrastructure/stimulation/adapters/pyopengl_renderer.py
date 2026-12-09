@@ -37,7 +37,7 @@ from OpenGL.GL import (
 from OpenGL.GL.shaders import compileShader, compileProgram
 
 from omnibci.domain.ports.renderer import (
-    Color, Rect, TextureHandle,
+    Color, ColorLike, Rect, RectLike, TextureHandle, coerce_color, coerce_rect,
 )
 from omnibci.infrastructure.stimulation.ui.window import (
     UIWindow, window_refresh_rate_hz, window_viewport_size,
@@ -236,17 +236,19 @@ class PyOpenGLRenderer:
 
     # -- Drawing -------------------------------------------------------------
 
-    def clear(self, color: Color = Color(0.0, 0.0, 0.0)) -> None:
+    def clear(self, color: ColorLike = (0.0, 0.0, 0.0, 1.0)) -> None:
         self._ensure_open()
-        glClearColor(color.r, color.g, color.b, color.a)
+        resolved = coerce_color(color)
+        glClearColor(resolved.r, resolved.g, resolved.b, resolved.a)
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
 
-    def draw_texture(self, handle: TextureHandle, rect: Rect) -> None:
+    def draw_texture(self, handle: TextureHandle, rect: RectLike) -> None:
         self._check_handle(handle)
         if handle not in self._textures:
             raise ValueError("Texture handle has been released")
+        resolved_rect = coerce_rect(rect)
         tex = self._textures[handle]
-        vao, vbo = self._build_textured_quad(rect)
+        vao, vbo = self._build_textured_quad(resolved_rect)
         glUseProgram(self._prog_texture)
         glBindTexture(GL_TEXTURE_2D, tex)
         glBindVertexArray(vao)
@@ -256,13 +258,15 @@ class PyOpenGLRenderer:
         glDeleteVertexArrays(1, [vao])
         glDeleteBuffers(1, [vbo])
 
-    def draw_rect(self, rect: Rect, color: Color) -> None:
+    def draw_rect(self, rect: RectLike, color: ColorLike) -> None:
         self._ensure_open()
-        vao, vbo = self._build_colored_quad(rect)
+        resolved_rect = coerce_rect(rect)
+        resolved_color = coerce_color(color)
+        vao, vbo = self._build_colored_quad(resolved_rect)
         glUseProgram(self._prog_color)
         glUniform4f(
             glGetUniformLocation(self._prog_color, "uColor"),
-            color.r, color.g, color.b, color.a,
+            resolved_color.r, resolved_color.g, resolved_color.b, resolved_color.a,
         )
         glBindVertexArray(vao)
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, self._ebo)

@@ -2,27 +2,31 @@
 # -*- coding: utf-8 -*-
 # @Author   : lincker <haolin.d.wu@gmail.com>
 # @Date     : 2025-11-12 10:47
+from collections.abc import Mapping
 import math
+from pathlib import Path
 
 import numpy as np
 from numpy import typing as npt
 from scipy.signal import cheby1, filtfilt
 
-from omnibci.sdk import DecodeInfo, DecodeResult, Decoder, Prediction, ProcessingContext, SignalInfo
+from omnibci.sdk import Decoder, Prediction, SignalInfo
 
 
 class Classic40FBCCA(Decoder):
-    def __init__(self, context: ProcessingContext) -> None:
-        super().__init__(context)
-        parameters = context.parameters
-        input_signal = context.input_signal
+    def __init__(
+        self,
+        *,
+        input_signal: SignalInfo,
+        parameters: Mapping[str, object] = {},
+        resource_root: Path = Path("."),
+    ) -> None:
+        super().__init__(input_signal=input_signal, parameters=parameters, resource_root=resource_root)
         self.FREQUENCY_SET = [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
                               8.2, 9.2, 10.2, 11.2, 12.2, 13.2, 14.2, 15.2,
                               8.4, 9.4, 10.4, 11.4, 12.4, 13.4, 14.4, 15.4,
                               8.6, 9.6, 10.6, 11.6, 12.6, 13.6, 14.6, 15.6,
                               8.8, 9.8, 10.8, 11.8, 12.8, 13.8, 14.8, 15.8]
-        if not isinstance(input_signal, SignalInfo):
-            raise ValueError("Classic40FBCCA requires input_signal.sample_rate")
         self.SAMPLE_RATE = input_signal.sample_rate
         window_duration = parameters.get('window_duration', 3.0)
         offset_time = parameters.get('offset_time', 0.14)
@@ -114,8 +118,8 @@ class Classic40FBCCA(Decoder):
     def decode(
         self,
         filtered_window: npt.NDArray,
-        info: DecodeInfo,
-    ) -> DecodeResult:
+        is_final: bool = False,
+    ) -> Prediction | None:
         calc_data = filtered_window[
             :,
             self.OFFSET_LENGTH:int(self.SAMPLE_COUNT + self.OFFSET_LENGTH),

@@ -13,18 +13,17 @@ import pytest
 
 
 @pytest.mark.parametrize(("name", "module"), [
-    ("SignalSource", "acquisition"), ("TriggerEmitter", "acquisition"),
+    ("SignalSource", "acquisition"),
+    ("TriggerEmitter", "acquisition"),
     ("SourceChunk", "acquisition"),
-    ("SourceObservation", "acquisition"), ("SourceCheckpoint", "acquisition"),
-    ("PluginContext", "context"), ("ProcessingContext", "context"),
-    ("Filter", "algorithm"), ("FilterInfo", "algorithm"), ("EpochBoundary", "algorithm"),
-    ("Decoder", "algorithm"), ("DecodeInfo", "algorithm"), ("Prediction", "algorithm"),
-    ("Abstention", "algorithm"), ("DecodeResult", "algorithm"),
+    ("Filter", "algorithm"),
+    ("EpochBoundary", "algorithm"),
+    ("Decoder", "algorithm"),
+    ("Prediction", "algorithm"),
+    ("Abstention", "algorithm"),
     ("EpochDetector", "algorithm"),
-    ("Paradigm", "paradigm"), ("ParadigmCapabilities", "paradigm"), ("FrameInfo", "paradigm"),
-    ("Effector", "effector"), ("ActionCommand", "effector"),
-    ("RenderSurface", "renderer"), ("TriggerOutput", "acquisition"),
-    ("TextureHandle", "renderer"), ("Rect", "renderer"), ("Color", "renderer"),
+    ("Paradigm", "paradigm"),
+    ("Effector", "effector"),
 ])
 def test_sdk_reexports_existing_contract_types(name, module):
     from omnibci import sdk
@@ -33,21 +32,17 @@ def test_sdk_reexports_existing_contract_types(name, module):
     assert getattr(sdk, name) is getattr(domain_module, name)
 
 
-def test_sdk_exports_api_version_and_exact_twenty_nine_v1_names():
+def test_sdk_exports_exact_thirteen_v1_names():
     from omnibci import sdk
 
-    assert sdk.API_VERSION == "1"
-    assert len(sdk.__all__) == 29
-    assert set(sdk.__all__) == {
-        "API_VERSION",
+    expected = {
         "SignalSource", "EpochDetector", "Filter", "Decoder", "Paradigm", "TriggerEmitter", "Effector",
-        "PluginContext", "ProcessingContext",
-        "FilterInfo", "DecodeInfo", "FrameInfo", "ParadigmCapabilities",
-        "RenderSurface", "TriggerOutput",
-        "SignalInfo", "ChannelDescriptor", "SourceChunk", "SourceObservation", "SourceCheckpoint",
-        "EpochBoundary", "Prediction", "Abstention", "DecodeResult", "ActionCommand",
-        "Color", "Rect", "TextureHandle",
+        "SignalInfo", "ChannelDescriptor", "SourceChunk",
+        "EpochBoundary", "Prediction", "Abstention",
     }
+    assert len(sdk.__all__) == 13
+    assert set(sdk.__all__) == expected
+    assert {name for name in dir(sdk) if not name.startswith("_")} == expected
 
 
 @pytest.mark.parametrize("name", ["SignalInfo", "ChannelDescriptor"])
@@ -83,40 +78,36 @@ def test_sdk_import_does_not_load_host_runtime_or_optional_dependencies():
 
 def test_signal_metadata_preserves_identity_and_immutability_through_pickle():
     from omnibci.sdk import ChannelDescriptor, SignalInfo
-    channels = [ChannelDescriptor(0, "Oz", channel_id="channel-0"),
-                ChannelDescriptor(1, "O1", channel_id="channel-1")]
+    channels = [ChannelDescriptor("Oz"), ChannelDescriptor("O1")]
     signal = SignalInfo(sample_rate=250, channels=channels)
-    channels.append(ChannelDescriptor(2, "O2", channel_id="channel-2"))
+    channels.append(ChannelDescriptor("O2"))
     assert tuple(channel.name for channel in signal.channels) == ("Oz", "O1")
+    assert tuple(channel.channel_id for channel in signal.channels) == ("Oz", "O1")
+    assert tuple(channel.signal_type for channel in signal.channels) == ("eeg", "eeg")
+    assert tuple(channel.unit for channel in signal.channels) == ("uV", "uV")
     assert pickle.loads(pickle.dumps(signal)) == signal
     with pytest.raises(FrozenInstanceError):
         signal.sample_rate = 1000
 
 
-def _run_sdk_filter(context, output):
+def _run_sdk_filter(parameters, resource_root, signal, output):
     import numpy as np
-    from omnibci.sdk import Abstention, ActionCommand, DecodeInfo, Filter, FilterInfo, FrameInfo, SourceChunk
+    from omnibci.sdk import Abstention, EpochBoundary, Filter, Prediction, SourceChunk
 
     class GainFilter(Filter):
-        def __init__(self, ctx):
-            self.gain = ctx.parameters["gain"]
-            self.input_signal = ctx.input_signal
+        def apply(self, data, pre_trigger_data):
+            return data * self.parameters["gain"]
 
-        def apply(self, data, info):
-            return data * self.gain
-
-    plugin = GainFilter(context)
+    plugin = GainFilter(input_signal=signal, parameters=parameters, resource_root=resource_root)
     plugin.setup()
-    data = plugin.apply(np.ones((2, 2)), FilterInfo(pre_trigger_data=np.zeros((2, 0))))
+    data = plugin.apply(np.ones((2, 2)), np.zeros((2, 0)))
     plugin.teardown()
-    chunk = SourceChunk(samples=np.ones((2, 3), dtype=np.float32), events=np.array([0, 1, 0], dtype=np.int64))
+    chunk = SourceChunk(np.ones((2, 3), dtype=np.float32), np.array([0, 1, 0], dtype=np.int64))
     records = (
         chunk,
-        FilterInfo(pre_trigger_data=np.zeros((2, 0), dtype=np.float32)),
-        DecodeInfo(is_final=True),
-        Abstention(detail="low snr"),
-        FrameInfo(elapsed_seconds=0.5),
-        ActionCommand(action_id="move_up", confidence=0.8),
+        EpochBoundary(1, "start", 7),
+        Prediction(2, 0.8),
+        Abstention("low snr"),
     )
     output.send((data.tolist(), plugin.input_signal, records))
     output.close()
@@ -124,15 +115,14 @@ def _run_sdk_filter(context, output):
 
 @pytest.mark.integration
 def test_sdk_inputs_work_across_spawn(tmp_path):
-    from omnibci.sdk import ChannelDescriptor, ProcessingContext, SignalInfo
+    from omnibci.sdk import ChannelDescriptor, SignalInfo
     signal = SignalInfo(sample_rate=250, channels=(
-        ChannelDescriptor(0, "Oz", channel_id="oz", unit="µV"),
-        ChannelDescriptor(1, "O1", channel_id="o1", unit="μV"),
+        ChannelDescriptor("Oz", unit="µV", channel_id="oz"),
+        ChannelDescriptor("O1", unit="μV", channel_id="o1"),
     ))
-    proc_ctx = ProcessingContext(parameters={"gain": 2}, resource_root=tmp_path, input_signal=signal)
     context = mp.get_context("spawn")
     incoming, outgoing = context.Pipe(duplex=False)
-    process = context.Process(target=_run_sdk_filter, args=(proc_ctx, outgoing))
+    process = context.Process(target=_run_sdk_filter, args=({"gain": 2}, tmp_path, signal, outgoing))
     try:
         process.start()
         outgoing.close()
@@ -145,8 +135,9 @@ def test_sdk_inputs_work_across_spawn(tmp_path):
         assert received.sample_rate == 250.0 and type(received.sample_rate) is float
         assert [c.unit for c in received.channels] == ["uV", "uV"]
         assert records[0].samples.shape == (2, 3)
+        assert records[1].event_id == 7
+        assert records[2].target_id == 2
         assert records[3].detail == "low snr"
-        assert records[5].action_id == "move_up"
     finally:
         if process.is_alive():
             process.terminate()
@@ -163,7 +154,7 @@ def test_minimal_abstract_method_subclasses_for_all_seven_roles(tmp_path):
     from omnibci.infrastructure.plugin_management.loader import PluginLoadError, PluginLoader
     from omnibci.sdk import (
         ChannelDescriptor, Decoder, Effector, EpochDetector, Filter, Paradigm,
-        PluginContext, Prediction, ProcessingContext, SignalInfo, SignalSource, TriggerEmitter,
+        Prediction, SignalInfo, SignalSource, TriggerEmitter,
     )
 
     package = tmp_path / "minimal_roles"
@@ -268,15 +259,15 @@ def test_minimal_abstract_method_subclasses_for_all_seven_roles(tmp_path):
             def detect(self, chunk): return ()
 
         class MinFilter(Filter):
-            def apply(self, data, info): return data
+            def apply(self, data, pre_trigger_data): return data
 
         class MinDecoder(Decoder):
-            def decode(self, window, info): return None
+            def decode(self, window, is_final=False): return None
 
         class MinParadigm(Paradigm):
-            def setup(self, capabilities): pass
+            def setup(self, renderer, trigger): pass
             def present_trial(self, parameters): pass
-            def render_frame(self, frame): pass
+            def render_frame(self, elapsed_seconds): pass
             def is_presenting(self): return False
 
         class MinTrigger(TriggerEmitter):
@@ -284,32 +275,32 @@ def test_minimal_abstract_method_subclasses_for_all_seven_roles(tmp_path):
             def clear(self): pass
 
         class MinEffector(Effector):
-            def execute(self, command): pass
+            def execute(self, action_id, confidence=None): pass
             def quiesce(self): pass
 
         class CustomParamDecoder(Decoder):
-            def __init__(self, cfg):
-                self.received = cfg
-            def decode(self, window, info): return None
+            def __init__(self, *, input_signal, parameters, resource_root):
+                super().__init__(input_signal=input_signal, parameters=parameters, resource_root=resource_root)
+            def decode(self, window, is_final=False): return None
 
         class CustomParamEffector(Effector):
-            def __init__(self, cfg):
-                self.received = cfg
-            def execute(self, command): pass
+            def __init__(self, *, parameters, resource_root):
+                super().__init__(parameters=parameters, resource_root=resource_root)
+            def execute(self, action_id, confidence=None): pass
             def quiesce(self): pass
 
         class FailingEffector(Effector):
-            def __init__(self, cfg):
+            def __init__(self, *, parameters, resource_root):
                 global FAIL_CALLS
                 FAIL_CALLS += 1
                 raise ValueError("hardware port missing")
-            def execute(self, command): pass
+            def execute(self, action_id, confidence=None): pass
             def quiesce(self): pass
     """).strip(), encoding="utf-8")
 
     kinds = ("acquisition", "epoch_detector", "filter", "decoder", "paradigm", "trigger", "effector")
     catalog = PluginCatalog({kind: lambda: [PluginRoot(package, "user", 0)] for kind in kinds})
-    signal = SignalInfo(sample_rate=250.0, channels=(ChannelDescriptor(0, "Oz", channel_id="ch-0"),))
+    signal = SignalInfo(sample_rate=250.0, channels=(ChannelDescriptor("Oz", channel_id="ch-0"),))
 
     def load(kind, cid, base, *, input_signal=None):
         desc = catalog.resolve_selection(kind, PluginSelection("example.minimal-roles", cid, "1.0.0"))
@@ -345,11 +336,12 @@ def test_minimal_abstract_method_subclasses_for_all_seven_roles(tmp_path):
     assert eff.setup() is None and eff.teardown() is None
 
     custom_dec = load("decoder", "custom_dec", Decoder, input_signal=signal)
-    assert type(custom_dec.received) is ProcessingContext
-    assert custom_dec.received.input_signal == signal
+    assert custom_dec.input_signal == signal
+    assert custom_dec.resource_root == package.resolve()
 
     custom_eff = load("effector", "custom_eff", Effector)
-    assert type(custom_eff.received) is PluginContext
+    assert custom_eff.parameters == {}
+    assert custom_eff.resource_root == package.resolve()
 
     failing_desc = catalog.resolve_selection("effector", PluginSelection("example.minimal-roles", "failing_eff", "1.0.0"))
     with pytest.raises(PluginLoadError, match="hardware port missing"):
@@ -360,19 +352,17 @@ def test_minimal_abstract_method_subclasses_for_all_seven_roles(tmp_path):
 
 
 def test_paradigm_borrows_required_capabilities_only_during_setup():
-    import dataclasses
     import inspect
     from omnibci import sdk
-    from omnibci.sdk import Paradigm, ParadigmCapabilities
+    from omnibci.sdk import Paradigm
 
     parameters = list(inspect.signature(Paradigm.setup).parameters.values())
-    assert [p.name for p in parameters] == ["self", "capabilities"]
-    assert parameters[1].default is inspect.Parameter.empty
-    assert [f.name for f in dataclasses.fields(ParadigmCapabilities)] == ["renderer", "trigger"]
+    assert [p.name for p in parameters] == ["self", "renderer", "trigger"]
+    assert all(p.default is inspect.Parameter.empty for p in parameters[1:])
     assert tuple(inspect.signature(Paradigm.teardown).parameters) == ("self",)
-    assert tuple(inspect.signature(Paradigm.render_frame).parameters) == ("self", "frame")
+    assert tuple(inspect.signature(Paradigm.render_frame).parameters) == ("self", "elapsed_seconds")
     assert tuple(inspect.signature(Paradigm.present_result).parameters) == ("self", "prediction")
-    assert len(sdk.__all__) == 29
+    assert len(sdk.__all__) == 13
     assert not hasattr(sdk, "FrameTiming")
 
 

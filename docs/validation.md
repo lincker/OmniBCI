@@ -14,7 +14,8 @@ Three GitHub Actions workflows guard repository changes:
     builds a release wheel, force-reinstalls it over the editable checkout, and runs
     [check_installed_wheel.py](../.github/scripts/check_installed_wheel.py) under
     `python -I`. That isolated smoke check requires all 13 built-in Plugin API v1
-    contributions across all seven kinds, the 29 canonical `omnibci.sdk` exports,
+    contributions across all seven kinds, the canonical `omnibci.sdk` exports defined in
+    [plugin-api-v1.md](plugin-api-v1.md#2-public-export-inventory),
     PEP 561 `py.typed`, isolated `omnibci.sdk` import without server/device/render
     modules, type-hint resolution on the 7 role ABCs, external `mypy` static type
     checking on a copied [decoder.py](../examples/decoder_plugin/decoder.py) outside
@@ -100,7 +101,7 @@ The automated suites verify the following contracts:
   hardware-free 7-role 1.0 compatibility fixture
   ([compat-kit-1.0.0.zip](../tests/fixture/plugin_sdk_v1/compat-kit-1.0.0.zip) and
   [test_sdk_v1_compatibility_fixture.py](../tests/infrastructure/test_sdk_v1_compatibility_fixture.py))
-  exercising waiting, `Prediction`, early `Abstention`, mapped `ActionCommand`, and
+  exercising waiting, `Prediction`, early `Abstention`, mapped `Effector.execute(action_id, confidence)` delivery, and
   `omnibci >=1.1,<2` pre-import rejection; and isolated `omnibci-plugin develop` hosts
   that defer console interrupt signals in managed children to host shutdown, remove clean
   run directories, and retain artifacts only when shutdown is unconfirmed.

@@ -46,9 +46,9 @@ class RecordingDecoder(Decoder):
     def should_decode(self, window):
         return False
 
-    def decode(self, window, info):
+    def decode(self, window, is_final=False):
         self.windows.append(window.copy())
-        self.infos.append(info)
+        self.infos.append(is_final)
         return Prediction(1)
 
 
@@ -91,8 +91,8 @@ class CaptureBaseline(Filter):
     def __init__(self):
         self.baselines = []
 
-    def apply(self, data, info):
-        self.baselines.append(info.pre_trigger_data.copy())
+    def apply(self, data, pre_trigger_data):
+        self.baselines.append(pre_trigger_data.copy())
         return data
 
 
@@ -151,7 +151,7 @@ async def test_staged_configuration_applies_between_multiple_epochs_in_one_chunk
     assert len(original_instances) == 1
     assert len(replacement_instances) == 2
     np.testing.assert_array_equal(original_instances[0].windows[0], [[1, 2]])
-    assert original_instances[0].infos[0].is_final is True
+    assert original_instances[0].infos[0] is True
     build.assert_called_once()
 
 
@@ -217,7 +217,7 @@ async def test_first_trial_remains_published_when_later_epoch_in_chunk_fails():
         def should_decode(self, window):
             return False
 
-        def decode(self, window, info):
+        def decode(self, window, is_final=False):
             if window[0, 0] == 3:
                 raise RuntimeError("second epoch failed")
             return Prediction(1)

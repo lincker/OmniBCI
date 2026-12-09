@@ -9,7 +9,7 @@ import pytest
 
 from omnibci.domain.ports import algorithm
 from omnibci.domain.ports.acquisition import SourceChunk
-from omnibci.domain.ports.algorithm import Abstention, DecodeInfo, DecodeResult, Decoder, Filter, FilterInfo, Prediction
+from omnibci.domain.ports.algorithm import Abstention, Decoder, Filter, Prediction
 from omnibci.domain.signal import SignalChunk
 from omnibci.infrastructure.plugins.algorithms.epoch.detector import DefaultEpochDetector
 from omnibci.infrastructure.signal_processing.epoch.epoch_processor import EpochProcessor
@@ -28,22 +28,22 @@ class _SpyDecoder(Decoder):
     def should_decode(self, data) -> bool:
         return self._ready
 
-    def decode(self, data, info: DecodeInfo) -> DecodeResult:
+    def decode(self, data, is_final: bool = False) -> Prediction | Abstention | None:
         self.seen_data = data
-        self.seen_info = info
+        self.seen_info = is_final
         if self._ready:
             return Prediction(target_id=self._target, confidence=0.9)
         return None
 
 
 class _AddFilter(Filter):
-    """Adds a constant; records the FilterInfo it was handed."""
+    """Adds a constant; records the pre_trigger_data it was handed."""
     def __init__(self, k):
         self._k = k
-        self.seen_info = None
+        self.seen_pre_trigger = None
 
-    def apply(self, data, info: FilterInfo):
-        self.seen_info = info
+    def apply(self, data, pre_trigger_data):
+        self.seen_pre_trigger = pre_trigger_data
         return data + self._k
 
 
@@ -55,14 +55,14 @@ class TestPipelineNoFilters:
         pred = pipe.run(epoch)
         assert pred == Prediction(target_id=9, confidence=0.9)
         assert np.array_equal(dec.seen_data, epoch)
-        assert dec.seen_info == DecodeInfo(is_final=False)
+        assert dec.seen_info is False
 
     def test_decline_returns_none(self):
         dec = _SpyDecoder(ready=False)
         pipe = ProcessingPipeline(decoder=dec)
         epoch = np.ones((2, 4))
         assert pipe.run(epoch, is_final=True) is None
-        assert dec.seen_info == DecodeInfo(is_final=True)
+        assert dec.seen_info is True
 
 
 class TestPipelineWithFilters:
@@ -77,24 +77,22 @@ class TestPipelineWithFilters:
         f = _AddFilter(0)
         pipe = ProcessingPipeline(decoder=dec, filters=[f])
         pipe.run(np.ones((2, 2), dtype=np.float32))
-        assert isinstance(f.seen_info, FilterInfo)
-        assert f.seen_info.pre_trigger_data.shape == (2, 0)
-        assert f.seen_info.pre_trigger_data.dtype == np.float32
-        assert not f.seen_info.pre_trigger_data.flags.writeable
+        assert isinstance(f.seen_pre_trigger, np.ndarray)
+        assert f.seen_pre_trigger.shape == (2, 0)
+        assert f.seen_pre_trigger.dtype == np.float32
+        assert not f.seen_pre_trigger.flags.writeable
 
     def test_whole_window_filter_equivalence(self):
         from omnibci.infrastructure.plugins.algorithms.filters.baseline_correction import BaselineCorrection
-        from omnibci.sdk import ProcessingContext
 
-        flt = BaselineCorrection(ProcessingContext(parameters={}, resource_root=Path(__file__).parent, input_signal=prepared_signal(250)))
+        flt = BaselineCorrection(parameters={}, resource_root=Path(__file__).parent, input_signal=prepared_signal(250))
         ref = np.array([[1.0, 3.0], [10.0, 20.0]])
         w1 = np.array([[5.0, 7.0], [30.0, 40.0]])
         w2 = np.array([[5.0, 7.0, 9.0], [30.0, 40.0, 50.0]])
-        info = FilterInfo(pre_trigger_data=ref)
-        _ = flt.apply(w1, info)
-        after_second = flt.apply(w2, info)
-        fresh = BaselineCorrection(ProcessingContext(parameters={}, resource_root=Path(__file__).parent, input_signal=prepared_signal(250)))
-        np.testing.assert_array_equal(after_second, fresh.apply(w2, info))
+        _ = flt.apply(w1, ref)
+        after_second = flt.apply(w2, ref)
+        fresh = BaselineCorrection(parameters={}, resource_root=Path(__file__).parent, input_signal=prepared_signal(250))
+        np.testing.assert_array_equal(after_second, fresh.apply(w2, ref))
 
 
 class _ContractDecoder:
@@ -112,10 +110,10 @@ class _ContractDecoder:
         assert not raw_window.flags.writeable
         return True
 
-    def decode(self, filtered_window, info):
+    def decode(self, filtered_window, is_final=False):
         assert not filtered_window.flags.writeable
-        assert isinstance(info, DecodeInfo)
-        self.seen.append((filtered_window.copy(), info))
+        assert type(is_final) is bool
+        self.seen.append((filtered_window.copy(), is_final))
         return algorithm.Prediction(1)
 
     def teardown(self):
@@ -130,8 +128,7 @@ def boundary(offset=0, kind="start", event_id=7):
 
 def test_default_detector_returns_every_nonzero_marker_without_host_metadata():
     chunk = SourceChunk(samples=np.array([[10., 11., 12., 13.]]), events=np.array([7, 0, 9, 9], dtype=np.int64))
-    from omnibci.sdk import ProcessingContext
-    detector = DefaultEpochDetector(ProcessingContext(resource_root=Path(__file__).parent, parameters={}, input_signal=prepared_signal(250)))
+    detector = DefaultEpochDetector(resource_root=Path(__file__).parent, parameters={}, input_signal=prepared_signal(250))
     result = detector.detect(chunk)
     assert [(b.offset, b.kind, b.event_id) for b in result] == [(0, "start", 7), (2, "start", 9), (3, "start", 9)]
     empty_marker = SourceChunk(samples=np.array([[11.]]), events=np.array([0], dtype=np.int64))
@@ -187,8 +184,8 @@ def test_bad_filter_outputs_do_not_reach_decoder(output):
 @pytest.mark.parametrize("target", ["data", "pre_trigger_data"])
 def test_filter_cannot_modify_host_storage(target):
     data, reference = np.ones((2, 4)), np.ones((2, 2))
-    def apply(value, info):
-        (value if target == "data" else info.pre_trigger_data)[0, 0] = 99
+    def apply(value, pre_trigger_data):
+        (value if target == "data" else pre_trigger_data)[0, 0] = 99
         return value
     pipeline = ProcessingPipeline(_ContractDecoder(), [SimpleNamespace(apply=apply)])
     with pytest.raises(ValueError, match="read-only"):
@@ -201,16 +198,16 @@ def test_filter_cannot_modify_host_storage(target):
 def test_filters_share_original_reference_and_decoder_receives_decode_info():
     data, reference = np.ones((2, 4)), np.full((2, 2), 5.)
     decoder, seen = _ContractDecoder(), []
-    def apply(value, info):
-        assert not value.flags.writeable and not info.pre_trigger_data.flags.writeable
-        assert np.shares_memory(info.pre_trigger_data, reference)
-        seen.append(info.pre_trigger_data.copy())
+    def apply(value, pre_trigger_data):
+        assert not value.flags.writeable and not pre_trigger_data.flags.writeable
+        assert np.shares_memory(pre_trigger_data, reference)
+        seen.append(pre_trigger_data.copy())
         return (value + 2).astype(np.float32)
     ProcessingPipeline(decoder, [SimpleNamespace(apply=apply)] * 2).run(
         data, pre_trigger_data=reference, is_final=True)
     assert len(seen) == 2
     np.testing.assert_array_equal(decoder.seen[0][0], np.full((2, 4), 5.))
-    assert decoder.seen[0][1] == DecodeInfo(is_final=True)
+    assert decoder.seen[0][1] is True
 
 
 def test_epoch_reset_occurs_for_repeated_event_ids_and_gate_receives_readonly_raw_window():

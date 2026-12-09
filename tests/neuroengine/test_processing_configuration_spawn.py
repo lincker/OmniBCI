@@ -73,14 +73,14 @@ class ValueDecoder(Decoder):
         pass
     def teardown(self):
         pass
-    def __init__(self, context):
-        parameters = context.parameters
+    def __init__(self, *, input_signal, parameters, resource_root):
+        super().__init__(input_signal=input_signal, parameters=parameters, resource_root=resource_root)
         self.target = parameters["target"]
         self.root = Path(parameters["marker_dir"])
         (self.root / f"constructed-{self.target}").write_text("ready")
     def should_decode(self, data):
         return False
-    def decode(self, data, info):
+    def decode(self, data, is_final=False):
         return Prediction(self.target)
     def begin_epoch(self):
         (self.root / f"epoch-{self.target}").write_text("ready")
@@ -119,7 +119,7 @@ class ValueDecoder(Decoder):
         wait_for_startup_report(receiver, process, component="Signal Processing", timeout_s=10,
                                 expected_module_revisions={"processing": "a" * 64}, expected_engine_revision="b" * 64, expected_generation="run")
         assert not list((tmp_path / "profiles" / "execution-history").glob("*.json"))
-        source = SignalInfo(sample_rate=250, channels=(ChannelDescriptor(0, "O1", channel_id="channel-0"),))
+        source = SignalInfo(sample_rate=250, channels=(ChannelDescriptor("O1", index=0, channel_id="channel-0"),))
         plan = compile_processing_plan(source, ProcessingInput(), acquisition_revision="a" * 64)
         receipt = {"generation": "run", "acquisition_revision": "a" * 64, "processing_revision": "a" * 64, "engine_revision": "b" * 64, "connection_id": "connection",
                    "source_fingerprint": "f" * 64, "plan_fingerprint": plan.fingerprint, "input_id": "test-input"}

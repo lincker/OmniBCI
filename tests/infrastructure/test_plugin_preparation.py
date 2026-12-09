@@ -276,10 +276,8 @@ def test_prepare_and_load_bundle_hash_artifact_once_per_stage(tmp_path, monkeypa
     store = ManagedPluginPackageStore(tmp_path / 'plugins')
     code = """from omnibci.sdk import Effector
 class Driver(Effector):
-    def __init__(self, context):
-        self.parameters = context.parameters
     def setup(self): pass
-    def execute(self, command): pass
+    def execute(self, action_id, confidence=None): pass
     def quiesce(self): pass
     def teardown(self): pass
 """
@@ -445,9 +443,8 @@ def _prepared_helper_package(tmp_path, *, helper=False):
 
     source = '''from omnibci.sdk import Effector
 class Driver(Effector):
-    def __init__(self, context): pass
     def setup(self): pass
-    def execute(self, command):
+    def execute(self, action_id, confidence=None):
         from .helper import VALUE
         self.value = VALUE
     def quiesce(self): pass
@@ -490,14 +487,14 @@ def test_code_change_between_handoff_verification_and_import_is_rejected(tmp_pat
 
 @pytest.mark.parametrize("existed", [True, False])
 def test_lazy_relative_import_rejects_changed_or_injected_source(tmp_path, existed):
-    from omnibci.domain.ports.effector import ActionCommand, Effector
+    from omnibci.domain.ports.effector import Effector
     from omnibci.infrastructure.plugin_management.runtime import load_configured_plugin
 
     snapshot, root = _prepared_helper_package(tmp_path, helper=existed)
     instance = load_configured_plugin(snapshot, "actuation.effector", "effector", Effector)
     (root / "helper.py").write_text("VALUE = 999\n")
     with pytest.raises(PluginLoadError, match="source.*preparation"):
-        instance.execute(ActionCommand(action_id="move_up"))
+        instance.execute("move_up")
     assert not hasattr(instance, "value")
 
 
@@ -623,9 +620,8 @@ def test_cross_os_workflow_static_on_controller_and_enforced_pre_import_on_execu
         f"Path({str(sentinel)!r}).write_text('imported')\n"
         f"from omnibci.sdk import Effector\n"
         f"class ArmEffector(Effector):\n"
-        f"    def __init__(self, context): self.parameters = context.parameters\n"
         f"    def setup(self): pass\n"
-        f"    def execute(self, command): pass\n"
+        f"    def execute(self, action_id, confidence=None): pass\n"
         f"    def quiesce(self): pass\n"
         f"    def teardown(self): pass\n",
         encoding="utf-8",

@@ -139,7 +139,7 @@ class Driver(Effector):
     marker = {version!r}
     def setup(self): pass
     def teardown(self): pass
-    def execute(self, command): pass
+    def execute(self, action_id, confidence=None): pass
     def quiesce(self): pass
 """
         package = store.install_archive(package_archive(tmp_path, version, code=code)).package
@@ -394,9 +394,11 @@ def test_user_plugins_dir_preserves_windows_legacy_install_and_handles_conflicts
     code = (
         "from omnibci.sdk import Effector\n"
         "class Driver(Effector):\n"
-        "    def __init__(self, context): self.gain = context.parameters['gain']\n"
+        "    def __init__(self, *, parameters, resource_root):\n"
+        "        super().__init__(parameters=parameters, resource_root=resource_root)\n"
+        "        self.gain = parameters['gain']\n"
         "    def setup(self): pass\n"
-        "    def execute(self, command): pass\n"
+        "    def execute(self, action_id, confidence=None): pass\n"
         "    def quiesce(self): pass\n"
         "    def teardown(self): pass\n"
     )

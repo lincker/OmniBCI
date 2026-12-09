@@ -83,62 +83,56 @@ def reader_factory(tmp_path, monkeypatch):
     path.write_bytes(b"sample-file")
 
     def create(file_path=path):
-        from omnibci.sdk import PluginContext
-        return FileReader(PluginContext(
+        return FileReader(
             parameters={"data_file_path": str(file_path), "file_reader_chunk_size": 4},
             resource_root=Path(__file__).parent,
-        ))
+        )
 
     return create
 
 
 @pytest.mark.parametrize("parameters", [{}, {"data_file_path": ""}, {"data_file_path": "  "}])
 def test_reader_requires_an_explicit_path(parameters):
-    from omnibci.sdk import PluginContext
     with pytest.raises(ValueError, match="Select a recording file"):
-        FileReader(PluginContext(parameters=parameters, resource_root=Path(__file__).parent))
+        FileReader(parameters=parameters, resource_root=Path(__file__).parent)
 
 
 def test_file_reader_uses_explicit_path_and_chunk_size(tmp_path):
-    from omnibci.sdk import PluginContext
     path = tmp_path / "subject.cnt"
     parameters = {"data_file_path": str(path), "file_reader_chunk_size": 37}
 
-    reader = FileReader(PluginContext(parameters=parameters, resource_root=Path(__file__).parent))
+    reader = FileReader(parameters=parameters, resource_root=Path(__file__).parent)
     parameters["file_reader_chunk_size"] = 99
 
     assert reader.file_path == str(path)
     assert reader._chunk_size == 37
     assert reader.file_pointer == 0
     assert reader.reader_adapter is None
-    with pytest.raises(TypeError, match="context"):
-        FileReader()
+    with pytest.raises(TypeError):
+        FileReader({})
 
 
 class TestFileReaderLifecycle:
     def _reader(self, chunk_size: int = 100) -> FileReader:
-        from omnibci.sdk import PluginContext
-        r = FileReader(PluginContext(parameters={"data_file_path": "sample.cnt"}, resource_root=Path(__file__).parent))
+        r = FileReader(parameters={"data_file_path": "sample.cnt"}, resource_root=Path(__file__).parent)
         r.reader_adapter = _FakeAdapter()
         r._chunk_size = chunk_size
         return r
 
     def test_initial_flags(self):
-        from omnibci.sdk import PluginContext
-        r = FileReader(PluginContext(parameters={"data_file_path": "sample.cnt"}, resource_root=Path(__file__).parent))
+        r = FileReader(parameters={"data_file_path": "sample.cnt"}, resource_root=Path(__file__).parent)
         assert r.reader_adapter is None
         assert r._is_streaming is False
         assert r.file_pointer == 0
 
     def test_connect_and_disconnect_acquire_and_release_adapter(self, monkeypatch, tmp_path):
         from omnibci.infrastructure.plugins.acquisition.file import adapter
-        from omnibci.sdk import PluginContext
 
         monkeypatch.setattr(adapter, "CNTReaderAdapter", lambda _: _FakeAdapter())
         file_path = tmp_path / "sample.cnt"
         file_path.touch()
 
-        r = FileReader(PluginContext(parameters={"data_file_path": str(file_path)}, resource_root=Path(__file__).parent))
+        r = FileReader(parameters={"data_file_path": str(file_path)}, resource_root=Path(__file__).parent)
 
         assert _run(r.connect()) is None
         assert r.reader_adapter is not None
@@ -153,8 +147,7 @@ class TestFileReaderLifecycle:
         assert r._is_streaming is True
 
     def test_start_stream_requires_adapter(self):
-        from omnibci.sdk import PluginContext
-        r = FileReader(PluginContext(parameters={"data_file_path": "sample.cnt"}, resource_root=Path(__file__).parent))
+        r = FileReader(parameters={"data_file_path": "sample.cnt"}, resource_root=Path(__file__).parent)
         r.reader_adapter = None
         with pytest.raises(ValueError):
             _run(r.start_stream())
@@ -197,7 +190,9 @@ class TestFileReaderLifecycle:
 
     def test_observation_returns_adapter_metadata_without_a_layout(self):
         r = self._reader()
-        assert _run(r.observe()).native_text == "fake-device"
+        with pytest.raises(NotImplementedError):
+            _run(r.observe())
+        assert r.native_metadata() == "fake-device"
 
 
 def test_cnt_metadata_preserves_native_info_before_output_channel_selection(monkeypatch):
@@ -241,19 +236,19 @@ def test_resume_delivers_every_sample_once_and_manual_start_resets(reader_factor
         chunks = [await first.read_chunk(), await first.read_chunk()]
         await first.stop_stream()
         checkpoint = first.checkpoint()
-        assert checkpoint.state["next_sample"] == 8
+        assert checkpoint["state"]["next_sample"] == 8
         await first.disconnect()
 
         resumed = reader_factory()
         await resumed.connect()
         resumed.restore_checkpoint(checkpoint)
-        checkpoint.state["next_sample"] = 0
+        checkpoint["state"]["next_sample"] = 0
         await resumed.start_stream()
         chunks.append(await resumed.read_chunk())
         assert chunks[-1].samples.shape[1] == 3
         assert resumed.file_pointer == 11
         assert await resumed.read_chunk() is None
-        assert resumed.checkpoint().state["next_sample"] == 11
+        assert resumed.checkpoint()["state"]["next_sample"] == 11
         expected = _CheckpointFakeAdapter(None)
         np.testing.assert_array_equal(np.concatenate([c.samples for c in chunks], axis=1), expected.samples)
         np.testing.assert_array_equal(np.concatenate([c.events for c in chunks]), expected.events)
@@ -293,7 +288,7 @@ def test_cancelled_read_does_not_advance_cursor(reader_factory, monkeypatch, dur
         with pytest.raises(asyncio.CancelledError):
             await task
         assert reader.file_pointer == 0
-        assert reader.checkpoint().state["next_sample"] == 0
+        assert reader.checkpoint()["state"]["next_sample"] == 0
 
     asyncio.run(scenario())
 
@@ -342,9 +337,11 @@ def test_identity_survives_path_alias_and_chunk_size_change(reader_factory):
         resumed = reader_factory(alias)
         resumed._chunk_size = 2
         await resumed.connect()
-        restored = checkpoint_for_restore(previous, resumed.checkpoint())
+        from dataclasses import asdict
+
+        restored = checkpoint_for_restore(SourceCheckpoint(**previous), SourceCheckpoint(**resumed.checkpoint()))
         assert restored is not None
-        resumed.restore_checkpoint(restored)
+        resumed.restore_checkpoint(asdict(restored))
         await resumed.start_stream()
         next_chunk = await resumed.read_chunk()
         expected = _CheckpointFakeAdapter(None)
@@ -385,7 +382,7 @@ def test_checkpoint_rejects_malformed_or_out_of_range_data(reader_factory, field
         reader = reader_factory()
         await reader.connect()
         checkpoint = deepcopy(reader.checkpoint())
-        checkpoint.state[field] = value
+        checkpoint["state"][field] = value
         with pytest.raises(ValueError):
             reader.restore_checkpoint(checkpoint)
 
@@ -393,8 +390,6 @@ def test_checkpoint_rejects_malformed_or_out_of_range_data(reader_factory, field
 
 
 def test_non_checkpoint_sources_use_none_and_reject_restore():
-    from omnibci.sdk import PluginContext
-
     class LiveSource(SignalSource):
         trigger_mode = "events"
         resume_mode = "live-current"
@@ -405,33 +400,32 @@ def test_non_checkpoint_sources_use_none_and_reject_restore():
         async def stop_stream(self): return None
         async def disconnect(self): return None
 
-    source = LiveSource(PluginContext(parameters={}, resource_root=Path(".")))
+    source = LiveSource(parameters={}, resource_root=Path("."))
     assert source.checkpoint() is None
     with pytest.raises(NotImplementedError):
-        source.restore_checkpoint(SourceCheckpoint(resource_id="file", resource_revision="rev", state={}))
+        source.restore_checkpoint({"resource_id": "file", "resource_revision": "rev", "state": {}})
 
 
 @pytest.mark.integration
 def test_real_cnt_lifecycle_and_first_chunk():
-    from omnibci.sdk import PluginContext
     async def scenario():
-        reader = FileReader(PluginContext(parameters={"data_file_path": str(_CNT_FIXTURE)}, resource_root=Path(__file__).parent))
+        reader = FileReader(parameters={"data_file_path": str(_CNT_FIXTURE)}, resource_root=Path(__file__).parent)
 
         try:
             assert await reader.connect() is None
             assert reader.reader_adapter is not None
             assert type(reader.reader_adapter).__name__ == "CNTReaderAdapter"
-            metadata = await reader.observe()
-            assert isinstance(metadata.native_text, str)
-            assert "sfreq: 1000.0 Hz" in metadata.native_text
-            assert "Annotations" in metadata.native_text
-            descriptor = metadata.signal_info
+            descriptor = await reader.observe()
+            native_text = reader.native_metadata()
+            assert isinstance(native_text, str)
+            assert "sfreq: 1000.0 Hz" in native_text
+            assert "Annotations" in native_text
             assert descriptor.signal_channel_count == 9
             assert not hasattr(descriptor, "output_row_count")
             assert descriptor.sample_rate == 1000.0
             assert [channel.unit for channel in descriptor.channels] == ["V"] * 9
-            assert metadata.native_event == "annotations"
-            assert metadata.provenance == "file-reported"
+            assert reader.trigger_mode == "events"
+            assert reader.provenance == "file-reported"
             assert reader.file_pointer == 0
 
             assert await reader.start_stream() is None

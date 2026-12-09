@@ -14,6 +14,8 @@ from unittest.mock import MagicMock
 import numpy as np
 import omnibci
 from omnibci import sdk
+from omnibci.domain.ports.acquisition import TriggerOutput
+from omnibci.domain.ports.renderer import RenderSurface, TextureHandle
 
 from omnibci.application.plugin_management.schema import validate_parameters
 from omnibci.application.plugin_management.identity import PluginSelection
@@ -44,46 +46,34 @@ def main():
         contributions.extend(selected)
     assert len(contributions) == 13, len(contributions)
     expected_exports = {
-        "API_VERSION",
         "Abstention",
-        "ActionCommand",
         "ChannelDescriptor",
-        "Color",
-        "DecodeInfo",
-        "DecodeResult",
         "Decoder",
         "Effector",
         "EpochBoundary",
         "EpochDetector",
         "Filter",
-        "FilterInfo",
-        "FrameInfo",
         "Paradigm",
-        "ParadigmCapabilities",
-        "PluginContext",
         "Prediction",
-        "ProcessingContext",
-        "Rect",
-        "RenderSurface",
         "SignalInfo",
         "SignalSource",
-        "SourceCheckpoint",
         "SourceChunk",
-        "SourceObservation",
-        "TextureHandle",
         "TriggerEmitter",
-        "TriggerOutput",
     }
-    assert len(sdk.__all__) == len(set(sdk.__all__)) == len(expected_exports)
+    assert len(sdk.__all__) == len(set(sdk.__all__)) == len(expected_exports) == 13
     assert set(sdk.__all__) == expected_exports
-    assert sdk.API_VERSION == "1"
-    assert sdk.DecodeResult == (sdk.Prediction | sdk.Abstention | None)
+    assert {name for name in dir(sdk) if not name.startswith("_")} == expected_exports
     assert all(
         getattr(sdk, name).__module__.startswith("omnibci.domain.")
         and getattr(sdk, name).__name__ == name
-        for name in expected_exports - {"API_VERSION", "DecodeResult"}
+        for name in expected_exports
     )
-    assert not any(hasattr(sdk, name) for name in ("PluginParameters", "Renderer", "FrameTiming"))
+    assert not any(hasattr(sdk, name) for name in (
+        "API_VERSION", "PluginContext", "ProcessingContext", "FilterInfo", "DecodeInfo",
+        "DecodeResult", "FrameInfo", "ParadigmCapabilities", "ActionCommand",
+        "RenderSurface", "TriggerOutput", "TextureHandle", "Color", "Rect",
+        "SourceObservation", "SourceCheckpoint", "PluginParameters", "Renderer", "FrameTiming",
+    ))
     assert resources.files("omnibci").joinpath("py.typed").is_file()
     # Isolated subprocess verifies omnibci.sdk imports cleanly without server, device, or render modules.
     sdk_isolation_code = "\n".join([
@@ -105,9 +95,9 @@ def main():
     starter_ns: dict[str, object] = {}
     exec(compile(starter_decoder.read_text(encoding="utf-8"), str(starter_decoder), "exec"), starter_ns)
     cls = starter_ns["OzPolarityDemo"]
-    assert typing.get_type_hints(cls.__init__)["context"] is sdk.ProcessingContext
+    assert typing.get_type_hints(cls.__init__)["input_signal"] is sdk.SignalInfo
     decode_hints = typing.get_type_hints(cls.decode)
-    assert decode_hints["info"] is sdk.DecodeInfo and decode_hints["return"] == sdk.DecodeResult
+    assert decode_hints["is_final"] is bool and decode_hints["return"] == (sdk.Prediction | None)
 
     # Require archived 1.0 compatibility fixture, profiles, and self-contained runner; verify digest before replay.
     fixture_dir = checkout / "tests" / "fixture" / "plugin_sdk_v1"
@@ -133,16 +123,149 @@ def main():
         staged_author = temp_root / "author" / "decoder.py"
         staged_author.parent.mkdir(parents=True)
         shutil.copy2(starter_decoder, staged_author)
+        minimal_plugin_dir = temp_root / "minimal_plugin"
+        minimal_plugin_dir.mkdir(parents=True)
+        (minimal_plugin_dir / "manifest.toml").write_text(
+            """\
+manifest_version = 1
+
+[package]
+id = "minimal_typed"
+publisher = "example"
+version = "1.0.0"
+api_version = "1"
+
+[[contributions]]
+id = "src"
+kind = "acquisition"
+entrypoint = "plugin:MinimalSource"
+display_name = "Minimal Source"
+
+[[contributions]]
+id = "dec"
+kind = "decoder"
+entrypoint = "plugin:MinimalDecoder"
+display_name = "Minimal Decoder"
+
+[[contributions]]
+id = "stim"
+kind = "paradigm"
+entrypoint = "plugin:MinimalParadigm"
+display_name = "Minimal Paradigm"
+trial_schema = "trial.schema.json"
+
+[[contributions]]
+id = "eff"
+kind = "effector"
+entrypoint = "plugin:MinimalEffector"
+display_name = "Minimal Effector"
+
+[[contributions.actions]]
+action_id = "act"
+label = "Act"
+""",
+            encoding="utf-8",
+        )
+        (minimal_plugin_dir / "trial.schema.json").write_text(
+            '{"type": "object", "properties": {}, "additionalProperties": false}',
+            encoding="utf-8",
+        )
+        minimal_code_path = minimal_plugin_dir / "plugin.py"
+        minimal_code_path.write_text(
+            """\
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+from numpy.typing import NDArray
+from omnibci.sdk import (
+    ChannelDescriptor,
+    Decoder,
+    Effector,
+    Paradigm,
+    Prediction,
+    SignalInfo,
+    SignalSource,
+    SourceChunk,
+)
+
+
+class MinimalSource(SignalSource):
+    trigger_mode = "events"
+
+    async def connect(self) -> None:
+        _ = self.parameters.get("port")
+        _ = self.resource_root / "cal.txt"
+
+    async def observe(self) -> SignalInfo:
+        return SignalInfo(250, (ChannelDescriptor("Oz"),))
+
+    async def start_stream(self) -> None:
+        return None
+
+    async def read_chunk(self) -> SourceChunk | None:
+        return None
+
+    async def stop_stream(self) -> None:
+        return None
+
+    async def disconnect(self) -> None:
+        return None
+
+
+class MinimalDecoder(Decoder):
+    def decode(self, filtered_window: NDArray, is_final: bool = False) -> Prediction | None:
+        rate: float = self.input_signal.sample_rate
+        root: Path = self.resource_root
+        params: dict[str, object] = self.parameters
+        _ = (rate, root, params, is_final)
+        return Prediction(1) if filtered_window.shape[1] > 0 else None
+
+
+class MinimalParadigm(Paradigm):
+    def setup(self, renderer: Any, trigger: Any) -> None:
+        self._renderer = renderer
+        self._trigger = trigger
+        _ = (self.parameters, self.resource_root)
+
+    def present_trial(self, parameters: Mapping[str, object]) -> None:
+        self._trigger.send(1)
+
+    def render_frame(self, elapsed_seconds: float) -> None:
+        self._renderer.clear((0.0, 0.0, 0.0, 1.0))
+
+    def is_presenting(self) -> bool:
+        return False
+
+
+class MinimalEffector(Effector):
+    def execute(self, action_id: str, confidence: float | None = None) -> None:
+        root: Path = self.resource_root
+        params: dict[str, object] = self.parameters
+        _ = (action_id, confidence, root, params)
+
+    def quiesce(self) -> None:
+        return None
+""",
+            encoding="utf-8",
+        )
         subprocess.run(
             [
                 sys.executable, "-I", "-B", "-m", "mypy",
                 "--no-incremental",
+                "--check-untyped-defs",
                 "--cache-dir", str(temp_root / "mypy-cache"),
                 str(staged_author),
+                str(minimal_code_path),
             ],
             cwd=temp_root,
             check=True,
             timeout=120,
+        )
+        subprocess.run(
+            [sys.executable, "-I", "-B", "-m", "omnibci.plugin_cli", "validate", str(minimal_plugin_dir)],
+            cwd=temp_root,
+            check=True,
+            timeout=60,
         )
 
         replay_root = temp_root / "replay"
@@ -185,13 +308,13 @@ def main():
         "paradigm", PluginSelection("omnibci.command10_ssvep", "default", "0.1.0"),
     )
     paradigm = PluginLoader.instantiate(command10, sdk.Paradigm, parameters={})
-    renderer, trigger = MagicMock(spec=sdk.RenderSurface), MagicMock(spec=sdk.TriggerOutput)
-    renderer.upload_texture.side_effect = lambda pixels: sdk.TextureHandle()
+    renderer, trigger = MagicMock(spec=RenderSurface), MagicMock(spec=TriggerOutput)
+    renderer.upload_texture.side_effect = lambda pixels: TextureHandle()
     try:
-        paradigm.setup(sdk.ParadigmCapabilities(renderer=renderer, trigger=trigger))
+        paradigm.setup(renderer, trigger)
         assert renderer.upload_texture.call_count == 11
         paradigm.present_trial({"cue_target_id": 0})
-        assert paradigm.render_frame(sdk.FrameInfo(elapsed_seconds=0.0)) is None
+        assert paradigm.render_frame(0.0) is None
         trigger.send.assert_called_once_with(11)
     finally:
         paradigm.teardown()
@@ -200,9 +323,7 @@ def main():
         "decoder", PluginSelection("omnibci.command10_fbcca", "default", "0.1.0"),
     )
     assert (command10.location / "targets.py").read_bytes() == (command10_decoder.location / "targets.py").read_bytes()
-    signal = sdk.SignalInfo(sample_rate=250, channels=(
-        sdk.ChannelDescriptor(0, "Oz", channel_id="oz", signal_type="eeg", unit="uV"),
-    ))
+    signal = sdk.SignalInfo(sample_rate=250, channels=(sdk.ChannelDescriptor("Oz"),))
     decoder = PluginLoader.instantiate(command10_decoder, sdk.Decoder, parameters={}, input_signal=signal)
     try:
         decoder.setup()
@@ -212,14 +333,14 @@ def main():
             phase = ((target_id - 1) % 4) * np.pi / 2
             data = sum(np.sin(h * (2 * np.pi * frequency * time + phase)) / h for h in range(1, 6))[None, :]
             decoder.begin_epoch()
-            assert decoder.decode(data, sdk.DecodeInfo(is_final=False)).target_id == target_id
+            assert decoder.decode(data, False).target_id == target_id
     finally:
         decoder.teardown()
     host_version = metadata.version("omnibci")
     print(
         f"Installed wheel verified (omnibci {host_version}, {sys.platform}/{platform.machine()}, "
         f"fixture sha256={fixture_sha256[:12]}): {len(contributions)} API v1 contributions, "
-        "29 SDK exports, mypy starter check, 7-role 1.0 fixture replay, author CLI, "
+        "13 SDK exports, mypy starter check, 7-role 1.0 fixture replay, author CLI, "
         "321 Classic40 frames, 11 Command10 textures and 10 FBCCA target predictions"
     )
 

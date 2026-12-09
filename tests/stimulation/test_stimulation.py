@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 from omnibci.domain.ports.algorithm import Prediction
-from omnibci.domain.ports.paradigm import FrameInfo, Paradigm, ParadigmCapabilities
+from omnibci.domain.ports.paradigm import Paradigm
 from omnibci.infrastructure.stimulation.stimulator import Stimulator
 
 
@@ -88,9 +88,7 @@ class TestStimulatorStart:
             return_value=mock_loop,
         ):
             asyncio.run(s.start_async())
-        mock_paradigm.setup.assert_called_once_with(
-            ParadigmCapabilities(renderer=mock_renderer, trigger=mock_trigger)
-        )
+        mock_paradigm.setup.assert_called_once_with(mock_renderer, mock_trigger)
 
     def test_render_loop_started(self):
         s, mock_renderer, mock_paradigm, _, mock_loop = _make_stimulator()
@@ -218,23 +216,22 @@ class TestStimulatorPresent:
 
     def test_open_loop_paradigm_inherits_noop_present_result(self):
         from pathlib import Path
-        from omnibci.sdk import PluginContext
 
         class OpenLoopParadigm(Paradigm):
-            def setup(self, capabilities: ParadigmCapabilities) -> None:
-                self.capabilities = capabilities
+            def setup(self, renderer, trigger) -> None:
+                self.capabilities = (renderer, trigger)
 
             def present_trial(self, parameters) -> None:
                 self.last_trial = parameters
 
-            def render_frame(self, frame: FrameInfo) -> None:
-                self.last_frame = frame
+            def render_frame(self, elapsed_seconds: float) -> None:
+                self.last_frame = elapsed_seconds
 
             def is_presenting(self) -> bool:
                 return False
 
         s = Stimulator(settings_snapshot={})
-        s.paradigm = OpenLoopParadigm(PluginContext(parameters={}, resource_root=Path(".")))
+        s.paradigm = OpenLoopParadigm(parameters={}, resource_root=Path("."))
         s.present_result(Prediction(1, confidence=0.9))
         assert s.is_presenting is False
 
@@ -338,10 +335,9 @@ def make_owner(monkeypatch, failures=()):
     paradigm = SimpleNamespace(**{name: operation('paradigm.' + name) for name in
         ('teardown', 'render_frame', 'present_trial', 'present_result')})
 
-    def setup(capabilities):
-        assert isinstance(capabilities, ParadigmCapabilities)
-        assert capabilities.renderer is owner._renderer
-        assert capabilities.trigger is owner.trigger
+    def setup(renderer_arg, trigger_arg):
+        assert renderer_arg is owner._renderer
+        assert trigger_arg is owner.trigger
         operation('paradigm.setup')()
 
     paradigm.setup = setup
@@ -441,8 +437,8 @@ def test_blocked_callback_retains_resources_until_it_returns(monkeypatch):
     entered, release = threading.Event(), threading.Event()
     failures = []
 
-    def blocked_frame(frame):
-        assert isinstance(frame, FrameInfo)
+    def blocked_frame(elapsed_seconds):
+        assert isinstance(elapsed_seconds, float)
         entered.set()
         assert release.wait(2)
 
@@ -481,16 +477,20 @@ def test_no_trigger_uses_complete_explicit_lifecycle():
 
 def test_public_capabilities_exclude_host_lifecycle():
     from omnibci import sdk
+    from omnibci.domain.ports.acquisition import TriggerOutput
+    from omnibci.domain.ports.renderer import RenderSurface
     assert not hasattr(sdk, 'Renderer')
-    assert not hasattr(sdk.RenderSurface, 'initialize')
-    assert not hasattr(sdk.RenderSurface, 'end_frame')
-    assert not hasattr(sdk.TriggerOutput, 'setup')
-    assert not hasattr(sdk.TriggerOutput, 'teardown')
+    assert not hasattr(sdk, 'RenderSurface')
+    assert not hasattr(sdk, 'TriggerOutput')
+    assert not hasattr(RenderSurface, 'initialize')
+    assert not hasattr(RenderSurface, 'end_frame')
+    assert not hasattr(TriggerOutput, 'setup')
+    assert not hasattr(TriggerOutput, 'teardown')
 
 
 def test_trigger_provides_default_lifecycle_hooks():
     from pathlib import Path
-    from omnibci.sdk import PluginContext, TriggerEmitter
+    from omnibci.sdk import TriggerEmitter
 
     class MinimalTrigger(TriggerEmitter):
         def send(self, event_id: int) -> None:
@@ -499,7 +499,7 @@ def test_trigger_provides_default_lifecycle_hooks():
         def clear(self) -> None:
             pass
 
-    trigger = MinimalTrigger(PluginContext(parameters={}, resource_root=Path(".")))
+    trigger = MinimalTrigger(parameters={}, resource_root=Path("."))
     assert trigger.setup() is None
     assert trigger.teardown() is None
 

@@ -224,10 +224,9 @@ def test_v2_effector_can_be_loaded_from_exact_selection(tmp_path):
     (location / "driver.py").write_text(
         "from omnibci.domain.ports.effector import Effector\n"
         "class Driver(Effector):\n"
-        "    def __init__(self, context): pass\n"
         "    def setup(self): pass\n"
         "    def teardown(self): pass\n"
-        "    def execute(self, command): self.command = command\n"
+        "    def execute(self, action_id, confidence=None): self.command = (action_id, confidence)\n"
         "    def quiesce(self): pass\n",
         encoding="utf-8",
     )
@@ -235,13 +234,11 @@ def test_v2_effector_can_be_loaded_from_exact_selection(tmp_path):
         "effector", _selection("output"),
     )
 
-    from omnibci.domain.ports.effector import ActionCommand
     instance = PluginLoader.instantiate(descriptor, Effector, parameters={})
-    cmd = ActionCommand(action_id="move_up", confidence=0.5)
-    instance.execute(cmd)
+    instance.execute("move_up", 0.5)
 
     assert isinstance(instance, Effector)
-    assert instance.command == cmd
+    assert instance.command == ("move_up", 0.5)
 
 
 

@@ -22,12 +22,11 @@ def signal_info(
         raise ValueError(f"Source channel labels must describe exactly {signal_channel_count} signal rows")
     types = channel_types or ["unknown"] * signal_channel_count
     units = channel_units or [None] * signal_channel_count
-    if channel_ids is None:
-        channel_ids = [f"channel-{index}" for index in range(signal_channel_count)]
+    validated_sequences = (types, units) if channel_ids is None else (types, units, channel_ids)
     if any(not isinstance(values, (list, tuple)) or len(values) != signal_channel_count
-           for values in (types, units, channel_ids)):
+           for values in validated_sequences):
         raise ValueError("Source channel types, units and IDs must match the signal row count")
-    if any(not isinstance(value, str) or not value.strip() for value in channel_ids):
+    if channel_ids is not None and any(not isinstance(value, str) or not value.strip() for value in channel_ids):
         raise ValueError("Source channel IDs must be nonempty strings")
     channels = []
     for index in range(signal_channel_count):
@@ -35,7 +34,7 @@ def signal_info(
         generated = name is None or isinstance(name, str) and not name.strip()
         channels.append(ChannelDescriptor(
             index=index, name=f"CH{index + 1}" if generated else name,
-            channel_id=channel_ids[index],
+            channel_id=None if channel_ids is None else channel_ids[index],
             name_provenance="generated" if generated else None,
             signal_type=types[index], unit=units[index],
         ))

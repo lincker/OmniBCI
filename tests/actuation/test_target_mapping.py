@@ -199,8 +199,8 @@ class _SpyEffector(Effector):
     def teardown(self): pass
     def quiesce(self): pass
 
-    def execute(self, command):
-        self.commands.append(command)
+    def execute(self, action_id, confidence=None):
+        self.commands.append((action_id, confidence))
 
 
 def test_actuator_and_actuation_node_map_targets_and_ack_unmapped():
@@ -238,15 +238,15 @@ def test_actuator_and_actuation_node_map_targets_and_ack_unmapped():
         {"target_id": 1, "event_id": 1, "confidence": 0.85}, command_id="cmd-up",
     )))
     asyncio.run(app.execute_command())
-    assert spy.commands == [ActionCommand(action_id="move_up", confidence=0.85)]
+    assert spy.commands == [("move_up", 0.85)]
     assert _typed(app.event_bus, EventType.ActuationAck)[-1].data["status"] == "ok"
 
-    # Bound target without confidence -> ActionCommand carries confidence=None.
+    # Bound target without confidence -> confidence=None passed to Effector.execute.
     app._enqueue_command(Event(EventType.ActuationCommand, actuation_payload(
         {"target_id": 3}, command_id="cmd-left",
     )))
     asyncio.run(app.execute_command())
-    assert spy.commands[-1] == ActionCommand(action_id="move_left", confidence=None)
+    assert spy.commands[-1] == ("move_left", None)
     assert _typed(app.event_bus, EventType.ActuationAck)[-1].data["status"] == "ok"
 
     # Queue superseding happens before mapping: a newer unbound command supersedes

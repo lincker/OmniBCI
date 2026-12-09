@@ -4,19 +4,25 @@
 # @Author   : lincker
 # @Date     : 2025-04-17 07:05
 import asyncio
+from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
 
-from omnibci.sdk import PluginContext, SignalSource, SourceCheckpoint, SourceChunk, SourceObservation
+from omnibci.sdk import SignalInfo, SignalSource, SourceChunk
 
 
 class FileReader(SignalSource):
     trigger_mode = 'events'
     resume_mode = 'checkpoint'
+    provenance = 'file-reported'
 
-    def __init__(self, context: PluginContext) -> None:
-        super().__init__(context)
-        parameters = context.parameters
+    def __init__(
+        self,
+        *,
+        parameters: Mapping[str, object] = {},
+        resource_root: Path = Path('.'),
+    ) -> None:
+        super().__init__(parameters=parameters, resource_root=resource_root)
         self.reader_adapter = None
         self._is_streaming = False
         self.file_pointer = 0
@@ -59,7 +65,7 @@ class FileReader(SignalSource):
             self.file_pointer = 0
         else:
             self._validate_checkpoint(self._resume_checkpoint)
-            self.file_pointer = self._resume_checkpoint.state["next_sample"]
+            self.file_pointer = self._resume_checkpoint["state"]["next_sample"]
             self._resume_checkpoint = None
         self._is_streaming = True
 
@@ -81,23 +87,23 @@ class FileReader(SignalSource):
         finally:
             self._read_in_progress = False
 
-    def checkpoint(self) -> SourceCheckpoint:
+    def checkpoint(self) -> dict[str, object]:
         """Capture the next sample after stop and acquisition-task completion."""
         self._require_stopped()
         if self._file_identity is None or self.reader_adapter is None:
             raise ValueError("Reader must be connected before creating a checkpoint")
         self._validate_file_identity(self._file_identity)
-        return SourceCheckpoint(
-            resource_id=self._file_identity["path"],
-            resource_revision=f'{self._file_identity["size"]}:{self._file_identity["mtime_ns"]}',
-            state={"next_sample": self.file_pointer},
-        )
+        return {
+            "resource_id": self._file_identity["path"],
+            "resource_revision": f'{self._file_identity["size"]}:{self._file_identity["mtime_ns"]}',
+            "state": {"next_sample": self.file_pointer},
+        }
 
-    def restore_checkpoint(self, checkpoint: SourceCheckpoint) -> None:
+    def restore_checkpoint(self, checkpoint: Mapping[str, object]) -> None:
         """Stage a stopped reader to resume once, rejecting a changed source file."""
         self._require_stopped()
         self._validate_checkpoint(checkpoint)
-        self._resume_checkpoint = deepcopy(checkpoint)
+        self._resume_checkpoint = deepcopy(dict(checkpoint))
 
     def _require_stopped(self) -> None:
         if self._is_streaming or self._read_in_progress:
@@ -112,20 +118,22 @@ class FileReader(SignalSource):
         if expected != self._current_file_identity():
             raise ValueError("Checkpoint source file differs or has changed")
 
-    def _validate_checkpoint(self, checkpoint: SourceCheckpoint) -> None:
-        if (not isinstance(checkpoint, SourceCheckpoint)
-                or set(checkpoint.state) != {"next_sample"}
-                or type(checkpoint.state["next_sample"]) is not int
-                or checkpoint.state["next_sample"] < 0):
+    def _validate_checkpoint(self, checkpoint: Mapping[str, object]) -> None:
+        if (not isinstance(checkpoint, Mapping)
+                or set(checkpoint) != {"resource_id", "resource_revision", "state"}
+                or not isinstance(checkpoint["state"], Mapping)
+                or set(checkpoint["state"]) != {"next_sample"}
+                or type(checkpoint["state"]["next_sample"]) is not int
+                or checkpoint["state"]["next_sample"] < 0):
             raise ValueError("Invalid file reader checkpoint")
         if self.reader_adapter is None or self._file_identity is None:
             raise ValueError("Reader must be connected before restoring a checkpoint")
         self._validate_file_identity(self._file_identity)
         identity = self._file_identity
-        if (checkpoint.resource_id != identity["path"]
-                or checkpoint.resource_revision != f'{identity["size"]}:{identity["mtime_ns"]}'):
+        if (checkpoint["resource_id"] != identity["path"]
+                or checkpoint["resource_revision"] != f'{identity["size"]}:{identity["mtime_ns"]}'):
             raise ValueError("Checkpoint source file differs or has changed")
-        if checkpoint.state["next_sample"] > self.reader_adapter.samples.shape[1]:
+        if checkpoint["state"]["next_sample"] > self.reader_adapter.samples.shape[1]:
             raise ValueError("Checkpoint sample position exceeds the signal file length")
 
     async def stop_stream(self) -> None:
@@ -140,16 +148,13 @@ class FileReader(SignalSource):
         self._file_identity = self._resume_checkpoint = None
         self._is_streaming = False
 
-    async def observe(self) -> SourceObservation:
+    def native_metadata(self) -> str:
+        """Return raw file metadata captured from the opened recording."""
+        return "" if self.reader_adapter is None else self.reader_adapter.get_metadata()
+
+    async def observe(self) -> SignalInfo:
         """Inspect the opened file without consuming signal samples."""
         self._require_stopped()
         if self.reader_adapter is None:
             raise ValueError("Reader not initialized. Call connect() first.")
-        text = self.reader_adapter.get_metadata()
-        try:
-            info = self.reader_adapter.describe_output()
-        except (ValueError, NotImplementedError) as exc:
-            return SourceObservation(native_text=text, signal_info=None, native_event="annotations",
-                                     provenance="file-reported", layout_error=(str(exc) or "Invalid file layout")[:4096])
-        return SourceObservation(native_text=text, signal_info=info,
-                                 native_event="annotations", provenance="file-reported")
+        return self.reader_adapter.describe_output()

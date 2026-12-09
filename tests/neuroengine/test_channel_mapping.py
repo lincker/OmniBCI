@@ -31,7 +31,7 @@ from omnibci.infrastructure.plugin_management.catalog import PluginCatalog
 
 def _plan():
     source = SignalInfo(sample_rate=250, channels=tuple(
-        ChannelDescriptor(i, name, signal_type="eeg", unit="V", channel_id=f"channel-{i}")
+        ChannelDescriptor(name, signal_type="eeg", unit="V", index=i, channel_id=f"channel-{i}")
         for i, name in enumerate(("O1", "O2", "M1"))))
     return compile_processing_plan(source, ProcessingInput(outputs=(
         ChannelBinding("O2", "channel-1"), ChannelBinding("O1", "channel-0"))),
@@ -84,9 +84,9 @@ class _Decoder(Decoder):
     def should_decode(self, window):
         return True
 
-    def decode(self, window, info):
+    def decode(self, window, is_final=False):
         self.window = window.copy()
-        self.info = info
+        self.is_final = is_final
         return None
 
 
@@ -104,8 +104,8 @@ class _Filter(Filter):
     def __init__(self):
         pass
 
-    def apply(self, data, info):
-        self.baseline = info.pre_trigger_data.copy()
+    def apply(self, data, pre_trigger_data):
+        self.baseline = pre_trigger_data.copy()
         return data
 
 
@@ -365,17 +365,17 @@ async def test_bound_channels_enter_epoch_before_ordered_filters_and_decoder(mon
         def __init__(self):
             pass
 
-        def apply(self, data, info):
+        def apply(self, data, pre_trigger_data):
             calls.append("baseline")
-            np.testing.assert_array_equal(info.pre_trigger_data, [[31, 32], [11, 12]])
+            np.testing.assert_array_equal(pre_trigger_data, [[31, 32], [11, 12]])
             np.testing.assert_array_equal(data, [[33, 34, 35], [13, 14, 15]])
-            return data - info.pre_trigger_data.mean(axis=1, keepdims=True)
+            return data - pre_trigger_data.mean(axis=1, keepdims=True)
 
     class ScaleFilter(Filter):
         def __init__(self):
             pass
 
-        def apply(self, data, info):
+        def apply(self, data, pre_trigger_data):
             calls.append("scale")
             np.testing.assert_array_equal(data, [[1.5, 2.5, 3.5], [1.5, 2.5, 3.5]])
             return data * 2
@@ -384,9 +384,9 @@ async def test_bound_channels_enter_epoch_before_ordered_filters_and_decoder(mon
         def should_decode(self, window):
             return window.shape[1] >= 3
 
-        def decode(self, window, info):
+        def decode(self, window, is_final=False):
             calls.append("decoder")
-            return super().decode(window, info)
+            return super().decode(window, is_final)
 
     decoder, detector = OrderedDecoder(), _Detector()
     monkeypatch.setattr(signal_configuration, "load_signal_pipeline", MagicMock(
@@ -433,16 +433,23 @@ async def test_stream_barrier_bypasses_signal_transform(monkeypatch):
 def test_input_context_preserves_live_channels_and_describes_ordered_aliases(duplicate_names):
     plan = _plan()
     source = plan.source
+    right_id, left_id = "channel-1", "channel-0"
     if duplicate_names:
+        right_id, left_id = "port-1", "port-0"
         source = replace(source, channels=tuple(
-            replace(channel, name="O1") if channel.index == 1 else channel
-            for channel in source.channels))
+            replace(
+                channel,
+                name="O1" if channel.index == 1 else channel.name,
+                channel_id=f"port-{channel.index}",
+            )
+            for channel in source.channels
+        ))
     plan = compile_processing_plan(source, ProcessingInput(outputs=(
-        ChannelBinding("posterior-right", "channel-1"), ChannelBinding("posterior-left", "channel-0"))),
+        ChannelBinding("posterior-right", right_id), ChannelBinding("posterior-left", left_id))),
         acquisition_revision=plan.acquisition_revision)
     context = signal_configuration.mapped_input(plan)
     assert tuple(c.name for c in context.channels) == ("posterior-right", "posterior-left")
-    assert tuple(c.channel_id for c in context.channels) == ("channel-1", "channel-0")
+    assert tuple(c.channel_id for c in context.channels) == (right_id, left_id)
     assert tuple(c.index for c in context.channels) == (0, 1)
     assert not hasattr(context, "source_id")
     assert not hasattr(context, "connection_id")

@@ -29,13 +29,13 @@ import asyncio
 import json
 from pathlib import Path
 import numpy as np
-from omnibci.sdk import ChannelDescriptor, SignalInfo, SignalSource, SourceCheckpoint, SourceChunk, SourceObservation
+from omnibci.sdk import ChannelDescriptor, SignalInfo, SignalSource, SourceChunk
 class Replay(SignalSource):
     trigger_mode = "events"
     resume_mode = "checkpoint"
-    def __init__(self, context):
-        super().__init__(context)
-        parameters = context.parameters
+    provenance = "protocol-defined"
+    def __init__(self, *, parameters, resource_root):
+        super().__init__(parameters=parameters, resource_root=resource_root)
         self.size = parameters['size']
         self.sample_rate = parameters['sample_rate']
         if self.size == 0:
@@ -53,16 +53,17 @@ class Replay(SignalSource):
         await asyncio.sleep(.01)
         self.cursor += self.size
         return SourceChunk(samples=np.zeros((1, self.size)), events=np.zeros(self.size, dtype=np.int64))
+    def native_metadata(self):
+        return 'Test recording'
     async def observe(self):
-        return SourceObservation(native_text='Test recording', signal_info=SignalInfo(self.sample_rate,
-            (ChannelDescriptor(0, 'CH1', 'eeg', 'V', channel_id='channel-0'),)),
-            native_event='final-row', provenance='protocol-defined')
+        return SignalInfo(self.sample_rate,
+            (ChannelDescriptor('CH1', 'eeg', 'V', index=0, channel_id='channel-0'),))
     def checkpoint(self):
-        return SourceCheckpoint(resource_id='test-recording', resource_revision='immutable', state={'cursor':self.cursor})
+        return {'resource_id': 'test-recording', 'resource_revision': 'immutable', 'state': {'cursor': self.cursor}}
     def restore_checkpoint(self, checkpoint):
-        self.restored = checkpoint.state['cursor']
+        self.restored = checkpoint['state']['cursor']
         with Path(self.path).open('a') as output:
-            output.write(json.dumps(checkpoint.state) + '\\n')
+            output.write(json.dumps(checkpoint['state']) + '\\n')
 '''
 
 

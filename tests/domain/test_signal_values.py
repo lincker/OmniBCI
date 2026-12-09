@@ -85,11 +85,65 @@ def test_layout_contains_only_rate_and_channels_without_legacy_matrix_rows():
     assert source_fingerprint(desc_float) == source_fingerprint(desc_int)
 
 
-def test_channel_identity_is_required_at_construction():
+def test_channel_defaults_and_auto_indexing():
     from omnibci.domain import signal_info
 
-    with pytest.raises(TypeError, match="channel_id"):
-        signal_info.ChannelDescriptor(index=0, name="C3")
+    ch = signal_info.ChannelDescriptor("C3")
+    assert ch.signal_type == "eeg" and ch.unit == "uV"
+    assert ch.index is None and ch.channel_id is None
+    with pytest.raises(ValueError, match="SignalInfo"):
+        ch.to_dict()
+
+    info = signal_info.SignalInfo(250, (signal_info.ChannelDescriptor("C3"), signal_info.ChannelDescriptor("C4")))
+    assert [(c.index, c.channel_id, c.signal_type, c.unit) for c in info.channels] == [
+        (0, "C3", "eeg", "uV"),
+        (1, "C4", "eeg", "uV"),
+    ]
+
+
+@pytest.mark.parametrize("bad_channel", [
+    {"name": "C3", "channel_id": "C3"},
+    {"index": 0, "name": "C3"},
+    {"index": None, "name": "C3", "channel_id": "C3"},
+    {"index": True, "name": "C3", "channel_id": "C3"},
+    {"index": "0", "name": "C3", "channel_id": "C3"},
+    {"index": -1, "name": "C3", "channel_id": "C3"},
+    {"index": 0, "name": "C3", "channel_id": None},
+    {"index": 0, "name": "C3", "channel_id": ""},
+    {"index": 0, "name": "C3", "channel_id": "   "},
+    {"index": 0, "name": "C3", "channel_id": 0},
+])
+def test_channel_deserialization_rejects_missing_null_or_mistyped_identities(bad_channel):
+    from omnibci.application.source_metadata import metadata_receipt, source_descriptor, source_fingerprint
+    from omnibci.domain.ports.acquisition import SourceObservation
+    from omnibci.domain.signal_info import ChannelDescriptor, SignalInfo
+
+    valid = SignalInfo(250, (ChannelDescriptor("Oz"), ChannelDescriptor("O1")))
+    valid_desc = source_descriptor(
+        SourceObservation(native_text="", signal_info=valid, native_event="events", provenance="file-reported"),
+        source_id="src", connection_id="conn-1",
+    )
+    round_tripped = SignalInfo.from_dict(valid.to_dict())
+    assert round_tripped == valid
+    rt_desc = source_descriptor(
+        SourceObservation(native_text="", signal_info=round_tripped, native_event="events", provenance="file-reported"),
+        source_id="src", connection_id="conn-1",
+    )
+    assert source_fingerprint(rt_desc) == source_fingerprint(valid_desc)
+
+    with pytest.raises(ValueError):
+        ChannelDescriptor.from_dict(bad_channel)
+    with pytest.raises(ValueError):
+        SignalInfo.from_dict({"sample_rate": 250, "channels": [bad_channel]})
+    tampered = {**valid_desc, "channels": [bad_channel, valid_desc["channels"][1]]}
+    with pytest.raises(ValueError, match="invalid acquisition descriptor"):
+        metadata_receipt({
+            "source_id": "src",
+            "connection_id": "conn-1",
+            "metadata": "",
+            "descriptor": tampered,
+            "descriptor_error": None,
+        })
 
 
 @pytest.mark.parametrize("field", ["source_id", "connection_id", "native_event", "provenance", "trigger_row_index"])
@@ -177,27 +231,27 @@ def test_signal_info_normalizes_float_sample_rate_and_microvolt_units():
     from omnibci.domain.signal_info import ChannelDescriptor, SignalInfo, fingerprint
 
     info_int = SignalInfo(250, (
-        ChannelDescriptor(0, "Oz", channel_id="oz", unit="\u00b5V"),
-        ChannelDescriptor(1, "Pz", channel_id="pz", unit="\u03bcV"),
-        ChannelDescriptor(2, "Cz", channel_id="cz", unit="mV"),
+        ChannelDescriptor("Oz", index=0, channel_id="oz", unit="\u00b5V"),
+        ChannelDescriptor("Pz", index=1, channel_id="pz", unit="\u03bcV"),
+        ChannelDescriptor("Cz", index=2, channel_id="cz", unit="mV"),
     ))
     info_float = SignalInfo(250.0, (
-        ChannelDescriptor(0, "Oz", channel_id="oz", unit="uV"),
-        ChannelDescriptor(1, "Pz", channel_id="pz", unit="uV"),
-        ChannelDescriptor(2, "Cz", channel_id="cz", unit="mV"),
+        ChannelDescriptor("Oz", index=0, channel_id="oz", unit="uV"),
+        ChannelDescriptor("Pz", index=1, channel_id="pz", unit="uV"),
+        ChannelDescriptor("Cz", index=2, channel_id="cz", unit="mV"),
     ))
     assert type(info_int.sample_rate) is float and info_int.sample_rate == 250.0
     assert [c.unit for c in info_int.channels] == ["uV", "uV", "mV"]
     assert info_int == info_float
     assert fingerprint(info_int.to_dict()) == fingerprint(SignalInfo.from_dict({"sample_rate": 250, "channels": info_int.to_dict()["channels"]}).to_dict())
 
-    fractional = SignalInfo(1925.926, (ChannelDescriptor(0, "Oz", channel_id="oz"),))
+    fractional = SignalInfo(1925.926, (ChannelDescriptor("Oz", index=0, channel_id="oz"),))
     assert fractional.sample_rate == pytest.approx(1925.926)
     assert SignalInfo.from_dict(fractional.to_dict()) == fractional
 
     for bad_rate in (True, False, 0, -250, float("nan"), float("inf"), float("-inf"), "250", 10**400):
         with pytest.raises(ValueError, match="sample_rate"):
-            SignalInfo(bad_rate, (ChannelDescriptor(0, "Oz", channel_id="oz"),))
+            SignalInfo(bad_rate, (ChannelDescriptor("Oz", index=0, channel_id="oz"),))
 
 
 @pytest.mark.parametrize("sample_dtype", [
@@ -260,7 +314,7 @@ def test_source_chunk_rejects_invalid_shapes_dtypes_and_event_bounds(samples, ev
 
 
 def test_source_chunk_validates_underlying_ndarray_for_subclasses():
-    from omnibci.sdk import FilterInfo, SourceChunk
+    from omnibci.sdk import SourceChunk
 
     class LyingEvents(np.ndarray):
         def min(self, *args, **kwargs):
@@ -274,59 +328,38 @@ def test_source_chunk_validates_underlying_ndarray_for_subclasses():
         with pytest.raises(ValueError):
             SourceChunk(samples=np.ones((1, 2)), events=wrapped)
 
-    with pytest.raises(TypeError):
-        FilterInfo(pre_trigger_data=np.ma.array([[1.0, 2.0]], mask=[[False, True]]))
 
+def test_role_constructor_and_abstention_invariants(tmp_path):
+    from omnibci.domain.ports.effector import ActionCommand
+    from omnibci.sdk import Abstention, Decoder, Effector
 
-def test_sdk_contexts_and_call_info_invariants(tmp_path):
-    from dataclasses import FrozenInstanceError
-    from omnibci.sdk import (
-        Abstention, ActionCommand, DecodeInfo, FilterInfo, FrameInfo,
-        ParadigmCapabilities, PluginContext, ProcessingContext,
-    )
+    class _Eff(Effector):
+        def execute(self, action_id, confidence=None): pass
+        def quiesce(self): pass
+
+    class _Dec(Decoder):
+        def decode(self, window, is_final=False): return None
 
     info = _layout()
-    ctx = PluginContext(parameters={"a": 1}, resource_root=tmp_path)
-    pctx = ProcessingContext(parameters={"a": 1}, resource_root=tmp_path, input_signal=info)
-    assert isinstance(pctx, PluginContext) and pctx.input_signal == info
-    with pytest.raises(FrozenInstanceError):
-        ctx.parameters = {}
+    eff = _Eff(parameters={"a": 1}, resource_root=tmp_path)
+    dec = _Dec(input_signal=info, parameters={"a": 1}, resource_root=tmp_path)
+    assert eff.parameters == {"a": 1} and eff.resource_root == tmp_path
+    assert dec.input_signal == info
     with pytest.raises(TypeError):
-        PluginContext(parameters=[], resource_root=tmp_path)
+        _Eff(parameters=[], resource_root=tmp_path)
     with pytest.raises(TypeError):
-        PluginContext(parameters={}, resource_root=str(tmp_path))
+        _Eff(parameters={}, resource_root=str(tmp_path))
     with pytest.raises(TypeError):
-        ProcessingContext(parameters={}, resource_root=tmp_path, input_signal=None)
-
-    assert FilterInfo(pre_trigger_data=np.zeros((2, 0), dtype=np.float32)).pre_trigger_data.shape == (2, 0)
-    with pytest.raises(ValueError):
-        FilterInfo(pre_trigger_data=np.zeros((2,), dtype=np.float32))
-    with pytest.raises(ValueError):
-        FilterInfo(pre_trigger_data=np.zeros((2, 2), dtype=bool))
-
-    di = DecodeInfo(is_final=True)
-    assert di.is_final is True and set(di.__dataclass_fields__) == {"is_final"}
-    for bad_flag in (1, 0, None, "true", np.bool_(True)):
-        with pytest.raises(TypeError):
-            DecodeInfo(is_final=bad_flag)
+        _Dec(input_signal=None, parameters={}, resource_root=tmp_path)
 
     assert Abstention().detail == ""
-    assert len(Abstention(detail="x" * 256).detail) == 256
+    assert Abstention("low snr").detail == "low snr"
+    assert len(Abstention("x" * 256).detail) == 256
     with pytest.raises(ValueError):
-        Abstention(detail="x" * 257)
+        Abstention("x" * 257)
     for bad_detail in (None, 1, b"text"):
         with pytest.raises(TypeError):
-            Abstention(detail=bad_detail)
-
-    assert FrameInfo(elapsed_seconds=0).elapsed_seconds == 0.0
-    assert type(FrameInfo(elapsed_seconds=2).elapsed_seconds) is float
-    with pytest.raises(ValueError):
-        FrameInfo(elapsed_seconds=-0.1)
-    with pytest.raises(TypeError):
-        FrameInfo(elapsed_seconds=True)
-
-    caps = ParadigmCapabilities(renderer=object(), trigger=object())
-    assert caps.renderer is not None and caps.trigger is not None
+            Abstention(bad_detail)
 
     cmd = ActionCommand(action_id="move_up", confidence=0.5)
     assert cmd.action_id == "move_up" and cmd.confidence == 0.5

@@ -21,7 +21,7 @@ from omnibci.application.events import (
 from omnibci.application.services.acquisition_service import AcquisitionAppService
 from omnibci.application.services.command_result_service import CommandResultBroker
 from omnibci.domain.ports.acquisition import SourceChunk
-from omnibci.domain.ports.algorithm import Abstention, DecodeInfo, Decoder, EpochDetector, EpochBoundary, Prediction
+from omnibci.domain.ports.algorithm import Abstention, Decoder, EpochDetector, EpochBoundary, Prediction
 from omnibci.domain.signal import SignalChunk
 from omnibci.infrastructure.acquisition.acquisition import AcquisitionRuntime, AcquisitionCommand
 from omnibci.infrastructure.ipc.data_manager import DataManager
@@ -81,7 +81,7 @@ class _Decoder(Decoder):
     def should_decode(self, window):
         return window.shape[1] >= self.samples
 
-    def decode(self, window, info: DecodeInfo):
+    def decode(self, window, is_final: bool = False):
         self.calls += 1
         if self.delay:
             time.sleep(self.delay)

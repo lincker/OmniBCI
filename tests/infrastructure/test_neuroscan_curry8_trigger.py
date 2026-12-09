@@ -17,8 +17,7 @@ from omnibci.infrastructure.stimulation.stimulator import Stimulator
 
 
 def prepared(*, parameters):
-    from omnibci.sdk import PluginContext
-    output = trigger.Curry8Trigger(PluginContext(parameters=parameters, resource_root=Path(__file__).parent))
+    output = trigger.Curry8Trigger(parameters=parameters, resource_root=Path(__file__).parent)
     output.setup()
     output.clear()
     return output
@@ -171,8 +170,7 @@ def test_stimulator_loads_exact_curry_trigger_and_free_run_keeps_zero(driver, ad
     pack.iter_result_frames.return_value = iter(())
     monkeypatch.setattr(module, "_frame_pack_path", lambda root: "fake.ofp")
     monkeypatch.setattr(module, "FramePack", lambda path: pack)
-    from omnibci.sdk import ParadigmCapabilities
-    paradigm.setup(ParadigmCapabilities(renderer=Mock(), trigger=output))
+    paradigm.setup(Mock(), output)
     driver.Out32.reset_mock()
     paradigm.present_trial({"event_id": 0})
     base = int(address, 16)

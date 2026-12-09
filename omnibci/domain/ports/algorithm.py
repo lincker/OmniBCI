@@ -2,28 +2,43 @@
 Algorithm domain ports — the decoding pipeline's plugin contracts.
 
   Filter        — one ordered preprocessing stage (pure transform).
-  Decoder       — turns a filtered epoch window into a Prediction.
+  Decoder       — turns a filtered epoch window into a Prediction or Abstention.
   EpochDetector — finds epoch start/end markers in a signal chunk.
 """
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, Optional, TypeAlias
+from pathlib import Path
+from types import MappingProxyType
+from typing import Literal, Optional
 
-import numpy as np
 from numpy import typing as npt
 
 from omnibci.domain.classification import _normalize_confidence, _normalize_target_id
-from omnibci.domain.ports.acquisition import SourceChunk
-from omnibci.domain.ports.context import ProcessingContext
-from omnibci.domain.signal_info import integer, safe_integer
+from omnibci.domain.ports.acquisition import SourceChunk, _init_plugin_fields
+from omnibci.domain.signal_info import SignalInfo, integer, safe_integer
+
+_EMPTY_PARAMETERS: Mapping[str, object] = MappingProxyType({})
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+def _init_processing_fields(
+    instance: object,
+    input_signal: SignalInfo,
+    parameters: Mapping[str, object],
+    resource_root: Path,
+) -> None:
+    if not isinstance(input_signal, SignalInfo):
+        raise TypeError("input_signal must be a SignalInfo")
+    _init_plugin_fields(instance, parameters, resource_root)
+    instance.input_signal = input_signal
+
+
+@dataclass(frozen=True, slots=True)
 class EpochBoundary:
     """One ordered sample boundary; only a start carries an event label."""
     offset: int
-    kind: Literal["start", "end"]
-    event_id: int | None
+    kind: Literal["start", "end"] = "start"
+    event_id: int | None = None
 
     def __post_init__(self) -> None:
         integer(self.offset, "boundary offset")
@@ -33,21 +48,6 @@ class EpochBoundary:
             raise ValueError("Boundary must be start with an event ID or end with event_id=None")
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class FilterInfo:
-    """Read-only per-call context for Filter.apply()."""
-
-    pre_trigger_data: np.ndarray
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.pre_trigger_data, np.ndarray) or isinstance(self.pre_trigger_data, np.ma.MaskedArray):
-            raise TypeError("pre_trigger_data must be a numpy.ndarray")
-        if self.pre_trigger_data.ndim != 2 or self.pre_trigger_data.shape[0] < 1:
-            raise ValueError("pre_trigger_data must be a 2D array with shape (channels, samples)")
-        if self.pre_trigger_data.dtype.kind not in ("i", "u", "f") or self.pre_trigger_data.dtype.itemsize > 8:
-            raise ValueError(f"Unsupported pre_trigger_data dtype: {self.pre_trigger_data.dtype}")
-
-
 class Filter(ABC):
     """Transform a whole window, preserving shape, channel order, rate and units.
 
@@ -55,15 +55,26 @@ class Filter(ABC):
     Repeated calls contain accumulated windows, not incremental sample delivery.
     """
 
-    def __init__(self, context: ProcessingContext) -> None:
-        """Accept host-provided ProcessingContext; stateless filters may omit overriding this."""
+    input_signal: SignalInfo
+    parameters: dict[str, object]
+    resource_root: Path
+
+    def __init__(
+        self,
+        *,
+        input_signal: SignalInfo,
+        parameters: Mapping[str, object] = _EMPTY_PARAMETERS,
+        resource_root: Path = Path("."),
+    ) -> None:
+        """Store input signal, parameters and package directory; stateless filters may omit overriding this."""
+        _init_processing_fields(self, input_signal, parameters, resource_root)
 
     def setup(self) -> None:
         """Prepare reusable filter resources once for this binding."""
 
     @abstractmethod
-    def apply(self, data: npt.NDArray, info: FilterInfo) -> npt.NDArray:
-        """Transform a whole window using info.pre_trigger_data ((C, P); P == 0 when absent)."""
+    def apply(self, data: npt.NDArray, pre_trigger_data: npt.NDArray) -> npt.NDArray:
+        """Transform a whole window using pre_trigger_data ((C, P); P == 0 when absent)."""
 
     def teardown(self) -> None:
         """Release filter resources, including after partially failed setup."""
@@ -85,18 +96,7 @@ class Prediction:
         object.__setattr__(self, "confidence", _normalize_confidence(self.confidence))
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class DecodeInfo:
-    """Per-call metadata for Decoder.decode()."""
-
-    is_final: bool
-
-    def __post_init__(self) -> None:
-        if type(self.is_final) is not bool:
-            raise TypeError("is_final must be a boolean")
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(frozen=True, slots=True)
 class Abstention:
     """Explicit decoder decision that an epoch has no valid target answer."""
 
@@ -109,9 +109,6 @@ class Abstention:
             raise ValueError("Abstention detail must not exceed 256 characters")
 
 
-DecodeResult: TypeAlias = Prediction | Abstention | None
-
-
 class Decoder(ABC):
     """One prepared model, with explicitly reset working state for one active epoch.
 
@@ -119,8 +116,19 @@ class Decoder(ABC):
     anything retained or mutated. Event labels and runtime identity stay in the host.
     """
 
-    def __init__(self, context: ProcessingContext) -> None:
-        """Accept host-provided ProcessingContext; stateless decoders may omit overriding this."""
+    input_signal: SignalInfo
+    parameters: dict[str, object]
+    resource_root: Path
+
+    def __init__(
+        self,
+        *,
+        input_signal: SignalInfo,
+        parameters: Mapping[str, object] = _EMPTY_PARAMETERS,
+        resource_root: Path = Path("."),
+    ) -> None:
+        """Store input signal, parameters and package directory; stateless decoders may omit overriding this."""
+        _init_processing_fields(self, input_signal, parameters, resource_root)
 
     def setup(self) -> None:
         """Prepare reusable model resources once for this binding."""
@@ -133,13 +141,17 @@ class Decoder(ABC):
         return True
 
     @abstractmethod
-    def decode(self, filtered_window: npt.NDArray, info: DecodeInfo) -> DecodeResult:
+    def decode(
+        self,
+        filtered_window: npt.NDArray,
+        is_final: bool = False,
+    ) -> Prediction | Abstention | None:
         """Decode an accumulated filtered window; return Prediction, Abstention, or None.
 
         Neither input contains pre-trigger samples or an event row. Closing
-        boundaries set info.is_final=True and bypass the readiness gate, so
-        short windows may occur. Prediction or Abstention closes the epoch;
-        None continues collecting when info.is_final is False.
+        boundaries set is_final=True and bypass the readiness gate, so short
+        windows may occur. Prediction or Abstention closes the epoch; None
+        continues collecting when is_final is False.
         """
 
     def teardown(self) -> None:
@@ -149,8 +161,19 @@ class Decoder(ABC):
 class EpochDetector(ABC):
     """Detect all boundaries in one mapped SourceChunk with int64 events."""
 
-    def __init__(self, context: ProcessingContext) -> None:
-        """Accept host-provided ProcessingContext; stateless detectors may omit overriding this."""
+    input_signal: SignalInfo
+    parameters: dict[str, object]
+    resource_root: Path
+
+    def __init__(
+        self,
+        *,
+        input_signal: SignalInfo,
+        parameters: Mapping[str, object] = _EMPTY_PARAMETERS,
+        resource_root: Path = Path("."),
+    ) -> None:
+        """Store input signal, parameters and package directory; stateless detectors may omit overriding this."""
+        _init_processing_fields(self, input_signal, parameters, resource_root)
 
     @abstractmethod
     def detect(self, chunk: SourceChunk) -> tuple[EpochBoundary, ...]:

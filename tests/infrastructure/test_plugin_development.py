@@ -95,7 +95,7 @@ def test_each_kind_uses_installed_development_artifact_and_canonical_loader(deve
     assert snapshot["PLUGINS.artifacts"][SLOTS[kind]]["origin"] == "development"
     kwargs = {"parameters": {}}
     if kind in {"filter", "decoder", "epoch_detector"}:
-        kwargs["input_signal"] = sdk.SignalInfo(sample_rate=250, channels=(sdk.ChannelDescriptor(0, "Oz", channel_id="oz"),))
+        kwargs["input_signal"] = sdk.SignalInfo(sample_rate=250, channels=(sdk.ChannelDescriptor("Oz", channel_id="oz"),))
     instance = PluginLoader.instantiate(descriptor, port, **kwargs)
     assert instance.value == "first"
     assert instance.resource_root.is_relative_to(run)

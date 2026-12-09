@@ -10,16 +10,31 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 from math import isfinite
-from typing import Any, Literal, Protocol
+from pathlib import Path
+from types import MappingProxyType
+from typing import Literal, Protocol
 
 import numpy as np
-from numpy import typing as npt
 
-from omnibci.domain.ports.context import PluginContext
 from omnibci.domain.signal_info import MAX_SAFE_INT, SignalInfo, name
 
+_EMPTY_PARAMETERS: Mapping[str, object] = MappingProxyType({})
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+
+def _init_plugin_fields(
+    instance: object,
+    parameters: Mapping[str, object],
+    resource_root: Path,
+) -> None:
+    if not isinstance(parameters, Mapping):
+        raise TypeError("parameters must be a mapping")
+    if not isinstance(resource_root, Path):
+        raise TypeError("resource_root must be a pathlib.Path")
+    instance.parameters = dict(parameters)
+    instance.resource_root = resource_root
+
+
+@dataclass(frozen=True, slots=True)
 class SourceChunk:
     """One transferred acquisition block of mapped signal samples and event codes."""
 
@@ -109,8 +124,18 @@ def _validate_json(value):
 class SignalSource(ABC):
     """A source owns its transport; the host owns lifecycle state and read ordering."""
 
-    def __init__(self, context: PluginContext) -> None:
-        """Accept host-provided PluginContext; stateless sources may omit overriding this."""
+    parameters: dict[str, object]
+    resource_root: Path
+    provenance: Literal["device-reported", "file-reported", "protocol-defined", "user-declared"] = "user-declared"
+
+    def __init__(
+        self,
+        *,
+        parameters: Mapping[str, object] = _EMPTY_PARAMETERS,
+        resource_root: Path = Path("."),
+    ) -> None:
+        """Store validated parameters and package directory; stateless sources may omit overriding this."""
+        _init_plugin_fields(self, parameters, resource_root)
 
     @property
     @abstractmethod
@@ -127,8 +152,12 @@ class SignalSource(ABC):
         """Connect successfully or raise; cleanup must tolerate partial setup."""
 
     @abstractmethod
-    async def observe(self) -> SourceObservation:
-        """Inspect a connected, stopped source with no pending read."""
+    async def observe(self) -> SignalInfo:
+        """Inspect a connected, stopped source with no pending read; raise ValueError on invalid layout."""
+
+    def native_metadata(self) -> str:
+        """Return cached raw device or file diagnostic text without new device I/O."""
+        return ""
 
     @abstractmethod
     async def start_stream(self) -> None:
@@ -151,11 +180,11 @@ class SignalSource(ABC):
     async def disconnect(self) -> None:
         """Release resources, including after partial connection or prior cleanup."""
 
-    def checkpoint(self) -> SourceCheckpoint | None:
+    def checkpoint(self) -> dict[str, object] | None:
         """Checkpoint sources override this to capture the next undelivered sample."""
         return None
 
-    def restore_checkpoint(self, checkpoint: SourceCheckpoint) -> None:
+    def restore_checkpoint(self, checkpoint: Mapping[str, object]) -> None:
         """Stage the next start while connected and stopped, with no pending read."""
         raise NotImplementedError("This signal source does not support checkpoints")
 
@@ -173,8 +202,17 @@ class TriggerOutput(Protocol):
 
 
 class TriggerEmitter(ABC):
-    def __init__(self, context: PluginContext) -> None:
-        """Accept host-provided PluginContext; stateless emitters may omit overriding this."""
+    parameters: dict[str, object]
+    resource_root: Path
+
+    def __init__(
+        self,
+        *,
+        parameters: Mapping[str, object] = _EMPTY_PARAMETERS,
+        resource_root: Path = Path("."),
+    ) -> None:
+        """Store validated parameters and package directory; stateless emitters may omit overriding this."""
+        _init_plugin_fields(self, parameters, resource_root)
 
     def setup(self) -> None:
         """Acquire driver resources on the host's rendering thread."""

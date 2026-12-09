@@ -54,12 +54,10 @@ class CNTReaderAdapter:
             raise ValueError("Source metadata requires a positive integer signal channel count")
         channels = tuple(
             ChannelDescriptor(
-                index=idx,
                 name=f"CH{idx + 1}" if not isinstance(label, str) or not label.strip() else label,
-                channel_id=f"channel-{idx}",
-                name_provenance="generated" if not isinstance(label, str) or not label.strip() else None,
                 signal_type=ch_type,
                 unit="V" if ch_info["unit"] == 107 else None,
+                name_provenance="generated" if not isinstance(label, str) or not label.strip() else None,
             )
             for idx, (label, ch_type, ch_info) in enumerate(zip(labels, types, chs, strict=True))
         )
@@ -72,7 +70,7 @@ class CNTReaderAdapter:
         samples = self.samples[:, start:end]
         if samples.shape[1] == 0:
             return None
-        return SourceChunk(samples=samples.copy(), events=self.events[start:end].copy())
+        return SourceChunk(samples.copy(), self.events[start:end].copy())
 
     async def close(self):
         self.file.close()

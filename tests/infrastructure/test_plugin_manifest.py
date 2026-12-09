@@ -378,17 +378,16 @@ def test_decoder_min_sample_rate_is_enforced_in_domain_preview_and_loader(tmp_pa
     (tmp_path / "decoder.py").write_text(
         "from omnibci.sdk import Decoder\n"
         "class Decoder(Decoder):\n"
-        "    def __init__(self, context): pass\n"
         "    def setup(self): pass\n"
         "    def teardown(self): pass\n"
         "    def begin_epoch(self): pass\n"
         "    def should_decode(self, data): return False\n"
-        "    def decode(self, data, info): return None\n",
+        "    def decode(self, data, is_final=False): return None\n",
         encoding="utf-8",
     )
     selection = PluginSelection("test.example", "default", "1")
     descriptor = catalog.resolve_selection("decoder", selection)
-    channels = (ChannelDescriptor(0, "Oz", channel_id="ch-0", signal_type="eeg", unit="uV"),)
+    channels = (ChannelDescriptor("Oz", index=0, channel_id="ch-0", signal_type="eeg", unit="uV"),)
     with pytest.raises(PluginLoadError, match="sample rate"):
         PluginLoader.instantiate(descriptor, Decoder, parameters={}, input_signal=SignalInfo(199, channels))
     instance = PluginLoader.instantiate(descriptor, Decoder, parameters={}, input_signal=SignalInfo(200, channels))

@@ -258,17 +258,15 @@ def prepared_input_decoder(tmp_path, monkeypatch):
                 pass
             def teardown(self):
                 pass
-            def __init__(self, context):
-                input_signal = context.input_signal
-                if input_signal is None:
-                    raise ValueError("ReadinessDecoder requires prepared input")
+            def __init__(self, *, input_signal, parameters, resource_root):
+                super().__init__(input_signal=input_signal, parameters=parameters, resource_root=resource_root)
                 self.sample_rate = input_signal.sample_rate
                 Path({str(marker)!r}).write_text("ready", encoding="utf-8")
 
             def should_decode(self, window):
                 return False
 
-            def decode(self, window, info):
+            def decode(self, window, is_final=False):
                 return None
     '''), encoding="utf-8")
     monkeypatch.setenv("OMNIBCI_PLUGIN_DIR", str(plugin_dir))
@@ -339,7 +337,7 @@ def test_spawned_configured_worker_reports_real_plugin_initialization(kind, brok
                 from omnibci.domain.signal_info import SignalInfo, ChannelDescriptor
                 from omnibci.domain.channel_mapping import ProcessingInput, compile_processing_plan
                 from omnibci.shared.events import EventType
-                source = SignalInfo(sample_rate=250, channels=(ChannelDescriptor(0, "O1", channel_id="channel-0"),))
+                source = SignalInfo(sample_rate=250, channels=(ChannelDescriptor("O1", index=0, channel_id="channel-0"),))
                 plan = compile_processing_plan(source, ProcessingInput(), acquisition_revision="a" * 64)
                 receipt = {"generation": "g", "acquisition_revision": "a" * 64, "processing_revision": "a" * 64, "engine_revision": "b" * 64, "connection_id": "connection",
                            "source_fingerprint": "f" * 64, "plan_fingerprint": plan.fingerprint, "input_id": "test-input"}

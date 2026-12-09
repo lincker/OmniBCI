@@ -10,11 +10,11 @@ A Package is an immutable release archive. Each Contribution in `manifest.toml` 
 | --- | --- | --- |
 | `acquisition` | Acquisition | Fixed `trigger_mode` (`"events"` / `"level"`), async connect/observe/start/read (`SourceChunk`)/stop/disconnect; optional `resume_mode` & checkpoints. |
 | `epoch_detector` | Processing | `detect(chunk: SourceChunk)` returning ordered `EpochBoundary` records. |
-| `filter` | Processing | Whole-window `apply(data, info: FilterInfo)` preserving shape/layout; optional `setup()`/`teardown()`. |
-| `decoder` | Processing | `decode(filtered_window, info: DecodeInfo) -> DecodeResult` (`Prediction`, `Abstention`, or `None`); optional `setup()`/`begin_epoch()`/`should_decode()`/`teardown()`. |
-| `paradigm` | Stimulation | `setup(capabilities: ParadigmCapabilities)`, `present_trial(params)`, `render_frame(frame: FrameInfo)`, `is_presenting()`; optional `present_result(prediction)` (default no-op), `teardown()`, `required_refresh_rate_hz`. |
+| `filter` | Processing | Whole-window `apply(data, pre_trigger_data)` preserving shape/layout; optional `setup()`/`teardown()`. |
+| `decoder` | Processing | `decode(filtered_window, is_final: bool = False) -> Prediction \| Abstention \| None`; optional `setup()`/`begin_epoch()`/`should_decode()`/`teardown()`. |
+| `paradigm` | Stimulation | `setup(renderer, trigger)`, `present_trial(params)`, `render_frame(elapsed_seconds: float)`, `is_presenting()`; optional `present_result(prediction)` (default no-op), `teardown()`, `required_refresh_rate_hz`. |
 | `trigger` | Stimulation | `send(event_id)` and `clear()` on the renderer owner thread; optional `setup()`/`teardown()`. |
-| `effector` | Actuation | `execute(command: ActionCommand)` and `quiesce()` through one serial owner; optional `setup()`/`teardown()`. |
+| `effector` | Actuation | `execute(action_id: str, confidence: float \| None = None)` and `quiesce()` through one serial owner; optional `setup()`/`teardown()`. |
 
 Use the [API reference](plugin-api-v1.md) for exact signatures and invariants.
 
@@ -22,26 +22,108 @@ Use the [API reference](plugin-api-v1.md) for exact signatures and invariants.
 
 Keep `manifest.toml` at the selected project root. Reference your Python module, optional parameter schema, and packaged resources from the manifest. No registry decorator, build hook, `setup.py`, or plugin wheel is needed.
 
-Import only from `omnibci.sdk` (plus the standard library and declared installed distributions). Every role receives a single positional `context` argument; stateless plugins may inherit the base constructor:
+Import only from `omnibci.sdk` (plus the standard library and declared installed distributions). `omnibci.sdk` exposes 13 public names:
+- **7 role ABCs**: `SignalSource`, `TriggerEmitter`, `EpochDetector`, `Filter`, `Decoder`, `Paradigm`, `Effector`
+- **6 value types**: `SignalInfo`, `ChannelDescriptor`, `SourceChunk`, `EpochBoundary`, `Prediction`, `Abstention`
+
+Role constructors receive keyword arguments (`parameters`, `resource_root`, and `input_signal` for processing roles) and automatically store typed `self.parameters: dict[str, object]`, `self.resource_root: Path`, and (for processing roles) `self.input_signal: SignalInfo`. Stateless plugins can omit `__init__` entirely and still pass `mypy`; override `__init__` only when validating constructor inputs or computing local attributes:
 
 ```python
-from omnibci.sdk import PluginContext, ProcessingContext
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
 
-# Acquisition, Paradigm, TriggerEmitter, or Effector
-def __init__(self, context: PluginContext) -> None:
-    self.params = context.parameters
-    self.assets = context.resource_root / "assets"
+import numpy as np
+from numpy.typing import NDArray
 
-# Decoder, Filter, or EpochDetector
-def __init__(self, context: ProcessingContext) -> None:
-    self.params = context.parameters
-    self.assets = context.resource_root / "assets"
-    self.input_signal = context.input_signal
+from omnibci.sdk import (
+    Abstention,
+    ChannelDescriptor,
+    Decoder,
+    Effector,
+    EpochBoundary,
+    EpochDetector,
+    Filter,
+    Paradigm,
+    Prediction,
+    SignalInfo,
+    SignalSource,
+    SourceChunk,
+    TriggerEmitter,
+)
+
+
+# 1. Acquisition source (provenance defaults to "user-declared"; set "device-reported" or
+#    "file-reported" only when observe() reads actual device/file hardware metadata).
+class DemoSource(SignalSource):
+    trigger_mode = "events"
+    provenance = "device-reported"
+
+    async def connect(self) -> None: ...
+
+    async def observe(self) -> SignalInfo:
+        # ChannelDescriptor defaults signal_type="eeg", unit="uV", and unique names
+        # automatically receive channel_id=name ("Oz", "O1") for stable remapping.
+        return SignalInfo(250, (ChannelDescriptor("Oz"), ChannelDescriptor("O1")))
+
+    async def start_stream(self) -> None: ...
+    async def read_chunk(self) -> SourceChunk | None:
+        return SourceChunk(np.zeros((2, 25), dtype=np.float32), np.zeros(25, dtype=np.int64))
+    async def stop_stream(self) -> None: ...
+    async def disconnect(self) -> None: ...
+
+
+# 2. Processing roles (inherit self.input_signal, self.parameters, self.resource_root)
+class NonZeroStartDetector(EpochDetector):
+    def detect(self, chunk: SourceChunk) -> tuple[EpochBoundary, ...]:
+        return tuple(
+            EpochBoundary(int(i), "start", int(chunk.events[i]))
+            for i in np.flatnonzero(chunk.events > 0)
+        )
+
+
+class MeanBaselineFilter(Filter):
+    def apply(self, data: NDArray, pre_trigger_data: NDArray) -> NDArray:
+        if pre_trigger_data.shape[1] == 0:
+            return data
+        return data - pre_trigger_data.mean(axis=1, keepdims=True)
+
+
+class ThresholdDecoder(Decoder):
+    def decode(self, filtered_window: NDArray, is_final: bool = False) -> Prediction | Abstention | None:
+        needed = int(self.input_signal.sample_rate)
+        if filtered_window.shape[1] < needed:
+            return Abstention("short epoch") if is_final else None
+        return Prediction(target_id=1, confidence=0.9)
+
+
+# 3. Stimulation & Actuation roles (colors use (r, g, b[, a]); rects use NDC (x, y, w, h))
+class FlashParadigm(Paradigm):
+    def setup(self, renderer: Any, trigger: Any) -> None:
+        self._renderer = renderer
+        self._trigger = trigger
+
+    def present_trial(self, parameters: Mapping[str, object]) -> None:
+        target_id = parameters.get("target_id")
+        if type(target_id) is int:
+            self._trigger.send(target_id)
+
+    def render_frame(self, elapsed_seconds: float) -> None:
+        self._renderer.clear((0.0, 0.0, 0.0, 1.0))
+        self._renderer.draw_rect((-0.25, -0.25, 0.5, 0.5), (1.0, 1.0, 1.0, 1.0))
+
+    def is_presenting(self) -> bool:
+        return False
+
+
+class SerialEffector(Effector):
+    def execute(self, action_id: str, confidence: float | None = None) -> None: ...
+    def quiesce(self) -> None: ...
 ```
 
-- `context.parameters` is the selected Contribution's validated copy (with any `"format": "path"` strings resolved on the executing node).
-- `context.resource_root` points to the verified package root; locate packaged assets beneath it rather than using the working directory.
-- `context.input_signal` describes only the mapped signal rows and positive `float` sample rate (`µV`/`μV` normalized to `uV`).
+- `self.parameters` is the selected Contribution's validated `dict` copy (with any `"format": "path"` strings resolved on the executing node).
+- `self.resource_root` points to the verified package root; locate packaged assets beneath it rather than using the working directory.
+- `self.input_signal` describes only the mapped signal rows and positive `float` sample rate (`µV`/`μV` normalized to `uV`). Unique non-generated channel names automatically become stable `channel_id`s; unnamed placeholder rows (`name_provenance="generated"`) have no electrode identity and must be mapped by zero-based `source_channel_index`.
 - Static AST validation rejects imports from private `omnibci.*` modules and relative imports escaping the package root. Do not vendor `omnibci`.
 - Acquire heavy/device resources in `connect()`/`setup()` and release partial initialization in `disconnect()`/`teardown()`. Do not mutate borrowed NumPy arrays in place.
 - Declare `manifest_version = 1`, `api_version = "1"`, lowercase `publisher` / `id` / `contribution_id`, exact dot-numeric `version`, and kind-specific declarations (`trial_schema` for paradigms, `actions` for effectors, optional `configuration` / `channel_requirements` / `targets`) as documented in [plugin-manifest.md](plugin-manifest.md).

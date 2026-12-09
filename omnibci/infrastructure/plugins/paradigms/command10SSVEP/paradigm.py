@@ -9,28 +9,26 @@ from collections.abc import Mapping
 from enum import Enum, auto
 import logging
 import math
+from numbers import Real
+from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-from omnibci.sdk import (
-    Color, FrameInfo, Paradigm, ParadigmCapabilities, PluginContext, Prediction,
-    Rect, RenderSurface, TextureHandle, TriggerOutput,
-)
+from omnibci.sdk import Paradigm, Prediction
 from .targets import CUE_FRAMES, FREE_CHOICE_EVENT_ID, REFRESH_RATE_HZ, RESULT_FRAMES, STIM_FRAMES, TARGETS
 
 
-_BACKGROUND = Color(.06, .07, .09)
-_IDLE_TARGET = Color(.18, .20, .23)
-_CUE_COLOR = Color(1.0, 0.0, 0.0)
-_RESULT_COLOR = Color(1.0, 0.0, 0.0)
-_TEXT_COLOR = Color(.85, .85, .85)
+_BACKGROUND = (.06, .07, .09)
+_IDLE_TARGET = (.18, .20, .23)
+_CUE_COLOR = (1.0, 0.0, 0.0)
+_RESULT_COLOR = (1.0, 0.0, 0.0)
+_TEXT_COLOR = (.85, .85, .85)
 
 
-def _rect(cx: float, cy: float, width: float, height: float) -> Rect:
+def _rect(cx: float, cy: float, width: float, height: float) -> tuple[float, float, float, float]:
     """Reference pixels in the host's 1920 x 1080 window to NDC."""
-    return Rect(x=(cx - width / 2) / 960, y=(cy - height / 2) / 540,
-                w=width / 960, h=height / 540)
+    return ((cx - width / 2) / 960, (cy - height / 2) / 540, width / 960, height / 540)
 
 
 _FEEDBACK_CAPTION = _rect(0, 70, 160, 40)
@@ -55,14 +53,19 @@ def _payload_id(payload: Mapping[str, object], key: str, minimum: int) -> int:
 class Command10SSVEP(Paradigm):
     required_refresh_rate_hz = float(REFRESH_RATE_HZ)
 
-    def __init__(self, context: PluginContext) -> None:
-        parameters = context.parameters
+    def __init__(
+        self,
+        *,
+        parameters: Mapping[str, object] = {},
+        resource_root: Path = Path("."),
+    ) -> None:
         if not isinstance(parameters, Mapping) or parameters:
             raise ValueError("Command10 uses a fixed protocol and accepts empty parameters only")
-        self._resource_root = context.resource_root
-        self._renderer: RenderSurface | None = None
-        self._trigger: TriggerOutput | None = None
-        self._textures: dict[int, TextureHandle] = {}
+        super().__init__(parameters=parameters, resource_root=resource_root)
+        self._resource_root = self.resource_root
+        self._renderer = None
+        self._trigger = None
+        self._textures: dict[int, object] = {}
         self._ready = False
         self._state = _State.IDLE
         self._trial_start_time: float | None = None
@@ -74,12 +77,11 @@ class Command10SSVEP(Paradigm):
         self._marker_sent = False
         self._last_scene: tuple[_State, int, int, int | None] = (_State.IDLE, 0, 0, None)
 
-    def setup(self, capabilities: ParadigmCapabilities) -> None:
-        if not isinstance(capabilities, ParadigmCapabilities):
-            raise TypeError("setup requires a ParadigmCapabilities instance")
+    def setup(self, renderer, trigger) -> None:
+        if renderer is None or trigger is None:
+            raise TypeError("setup requires renderer and trigger capabilities")
         if self._renderer is not None:
             raise RuntimeError("Command10 is already initialized; finish teardown before setup")
-        renderer, trigger = capabilities.renderer, capabilities.trigger
         self._renderer, self._trigger = renderer, trigger
         for target_id in range(11):
             name = 'feedback.png' if target_id == 0 else f'target-{target_id:02}.png'
@@ -159,12 +161,12 @@ class Command10SSVEP(Paradigm):
     def is_presenting(self) -> bool:
         return self._state is not _State.IDLE
 
-    def render_frame(self, frame: FrameInfo) -> None:
+    def render_frame(self, elapsed_seconds: float) -> None:
         if not self._ready:
             return
-        if not isinstance(frame, FrameInfo):
-            raise TypeError("render_frame requires a FrameInfo instance")
-        t = frame.elapsed_seconds
+        if isinstance(elapsed_seconds, bool) or not isinstance(elapsed_seconds, Real) or not math.isfinite(elapsed_seconds) or elapsed_seconds < 0:
+            raise ValueError("elapsed_seconds must be a finite non-negative number")
+        t = float(elapsed_seconds)
 
         if self._state is _State.IDLE:
             self._last_scene = (_State.IDLE, 0, 0, self._result_target_id)
@@ -242,7 +244,7 @@ class Command10SSVEP(Paradigm):
                 brightness = .5 + .5 * math.sin(
                     2 * math.pi * target.frequency_hz * stim_idx / REFRESH_RATE_HZ + target.phase_rad,
                 )
-                color = Color(brightness, brightness, brightness)
+                color = (brightness, brightness, brightness)
             renderer.draw_rect(_rect(cx, cy, 200, 200), color)
             renderer.draw_texture(self._textures[target.target_id], _rect(cx, cy, 128, 128))
 

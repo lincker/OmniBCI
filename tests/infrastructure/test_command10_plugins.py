@@ -19,18 +19,17 @@ from omnibci.infrastructure.plugins.algorithms.decoders.command10_fbcca.decoder 
     _reference_signals,
 )
 from omnibci.infrastructure.plugins.algorithms.decoders.command10_fbcca.targets import TARGETS
+from omnibci.domain.ports.acquisition import TriggerOutput
+from omnibci.domain.ports.renderer import RenderSurface, TextureHandle
 from omnibci.infrastructure.signal_processing.epoch.epoch_processor import EpochProcessor
 from omnibci.sdk import (
     Abstention,
     ChannelDescriptor,
-    DecodeInfo,
     Decoder,
     Paradigm,
-    RenderSurface,
+    Prediction,
     SignalInfo,
     SourceChunk,
-    TextureHandle,
-    TriggerOutput,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -47,7 +46,7 @@ PARADIGM_SELECTION = PluginSelection("omnibci.command10_ssvep", "default", "0.1.
 
 def signal_info(rate=250, channels=3, signal_type="eeg"):
     return SignalInfo(sample_rate=rate, channels=tuple(
-        ChannelDescriptor(i, f"EEG{i}", channel_id=f"channel-{i}", signal_type=signal_type, unit="uV")
+        ChannelDescriptor(f"EEG{i}", index=i, channel_id=f"channel-{i}", signal_type=signal_type, unit="uV")
         for i in range(channels)
     ))
 
@@ -64,11 +63,10 @@ def synthetic(target_id, rate=250, *, channels=3, delay=0.11, noise=0.2):
 
 
 def make_decoder(rate=250, channels=3, **parameters):
-    from omnibci.sdk import ProcessingContext
-    return Command10FBCCA(ProcessingContext(
+    return Command10FBCCA(
         parameters={**DEFAULTS, **parameters}, resource_root=PACKAGE,
         input_signal=signal_info(rate, channels),
-    ))
+    )
 
 
 @pytest.fixture
@@ -98,7 +96,7 @@ def test_all_ten_noisy_delayed_targets_decode_to_matching_ids(target_id, rate):
         instance.begin_epoch()
         data = synthetic(target_id, rate)
         assert instance.should_decode(data)
-        result = instance.decode(data, DecodeInfo(is_final=False))
+        result = instance.decode(data, False)
         assert result is not None
         assert result.target_id == target_id
         assert 0.3 <= result.confidence <= 1
@@ -120,10 +118,10 @@ def test_exact_readiness_and_forced_short_windows(decoder):
     data = synthetic(10)
     end = 35 + 750
     assert not decoder.should_decode(data[:, :end - 1])
-    assert decoder.decode(data[:, :end - 1], DecodeInfo(is_final=False)) is None
-    assert decoder.decode(data[:, :end - 1], DecodeInfo(is_final=True)) is None
+    assert decoder.decode(data[:, :end - 1], False) is None
+    assert decoder.decode(data[:, :end - 1], True) is None
     assert decoder.should_decode(data[:, :end])
-    assert decoder.decode(data[:, :end], DecodeInfo(is_final=False)).target_id == 10
+    assert decoder.decode(data[:, :end], False).target_id == 10
 
 
 @pytest.mark.parametrize("target_id", range(1, 11))
@@ -133,7 +131,7 @@ def test_minimum_window_and_single_eeg_channel(target_id):
         instance.setup()
         instance.begin_epoch()
         data = synthetic(target_id, 200, channels=1)[:, :200]
-        assert instance.decode(data, DecodeInfo(is_final=False)).target_id == target_id
+        assert instance.decode(data, False).target_id == target_id
     finally:
         instance.teardown()
 
@@ -142,7 +140,7 @@ def test_offset_and_fixed_window_ignore_excluded_samples(decoder):
     data = synthetic(6)
     data[:, :35] = 1e6
     data[:, 785:] = synthetic(1)[:, 785:]
-    assert decoder.decode(data, DecodeInfo(is_final=False)).target_id == 6
+    assert decoder.decode(data, False).target_id == 6
 
 
 @pytest.mark.parametrize("kind", ["zero", "constant", "noise", "nan", "inf", "shared_harmonic"])
@@ -158,7 +156,7 @@ def test_unusable_or_ambiguous_windows_abstain(decoder, kind):
         data[0, 200] = float(kind)
     else:
         data[:] = np.sin(2 * np.pi * 24 * np.arange(data.shape[1]) / 250)
-    result = decoder.decode(data, DecodeInfo(is_final=False))
+    result = decoder.decode(data, False)
     assert isinstance(result, Abstention)
     assert result.detail
 
@@ -170,7 +168,7 @@ def test_explicit_rejection_thresholds_are_applied(parameter):
         instance.setup()
         instance.begin_epoch()
         data = synthetic(7)
-        result = instance.decode(data, DecodeInfo(is_final=False))
+        result = instance.decode(data, False)
         assert isinstance(result, Abstention)
         assert parameter in result.detail
     finally:
@@ -182,7 +180,7 @@ def test_duplicate_and_flat_channels_do_not_create_spurious_cca_dimensions(decod
     data = np.vstack((signal, signal, np.full(signal.size, 123.0)))
     assert _basis(data).shape[1] == 1
     assert _basis(np.zeros_like(data)).shape[1] == 0
-    assert decoder.decode(data, DecodeInfo(is_final=False)).target_id == 4
+    assert decoder.decode(data, False).target_id == 4
 
 
 def test_readonly_inputs_are_unchanged_and_epoch_reset_reuses_resources(decoder):
@@ -192,7 +190,7 @@ def test_readonly_inputs_are_unchanged_and_epoch_reset_reuses_resources(decoder)
     references, filters = decoder._references, decoder._filters
     for _ in range(2):
         decoder.begin_epoch()
-        assert decoder.decode(data, DecodeInfo(is_final=False)).target_id == 9
+        assert decoder.decode(data, False).target_id == 9
     np.testing.assert_array_equal(data, before)
     assert decoder._references is references and decoder._filters is filters
 
@@ -200,7 +198,7 @@ def test_readonly_inputs_are_unchanged_and_epoch_reset_reuses_resources(decoder)
 @pytest.mark.parametrize("scale", [1e-6, 1e6])
 def test_channel_units_and_order_do_not_change_prediction(decoder, scale):
     data = synthetic(8)[::-1] * scale
-    assert decoder.decode(data, DecodeInfo(is_final=False)).target_id == 8
+    assert decoder.decode(data, False).target_id == 8
 
 
 @pytest.mark.parametrize("parameters", [
@@ -219,9 +217,8 @@ def test_invalid_parameters_fail_before_setup(parameters):
 @pytest.mark.parametrize("metadata", [None, signal_info(199), signal_info(signal_type="eog"),
                                       signal_info(signal_type="unknown")])
 def test_incompatible_input_metadata_is_rejected(metadata):
-    from omnibci.sdk import ProcessingContext
     with pytest.raises((TypeError, ValueError)):
-        Command10FBCCA(ProcessingContext(parameters=DEFAULTS, resource_root=PACKAGE, input_signal=metadata))
+        Command10FBCCA(parameters=DEFAULTS, resource_root=PACKAGE, input_signal=metadata)
 
 
 @pytest.mark.parametrize("data", [np.zeros(1000), np.zeros((2, 1000)), np.zeros((4, 1000)),
@@ -230,12 +227,12 @@ def test_invalid_window_shape_or_dtype_is_rejected(decoder, data):
     with pytest.raises(ValueError):
         decoder.should_decode(data)
     with pytest.raises(ValueError):
-        decoder.decode(data, DecodeInfo(is_final=False))
+        decoder.decode(data, False)
 
 
-def test_decode_requires_decode_info(decoder):
+def test_decode_requires_boolean_is_final(decoder):
     data = synthetic(1)
-    with pytest.raises(TypeError, match="DecodeInfo"):
+    with pytest.raises(TypeError, match="is_final"):
         decoder.decode(data, None)
 
 
@@ -254,16 +251,16 @@ def test_setup_teardown_and_reinitialization():
     instance.setup()
     instance.begin_epoch()
     data = synthetic(1)
-    assert instance.decode(data, DecodeInfo(is_final=False)).target_id == 1
+    assert instance.decode(data, False).target_id == 1
     instance.teardown()
 
 
 def test_rejected_epoch_can_be_followed_by_a_valid_epoch(decoder):
-    result = decoder.decode(np.zeros((3, 1000)), DecodeInfo(is_final=False))
+    result = decoder.decode(np.zeros((3, 1000)), False)
     assert isinstance(result, Abstention)
     decoder.begin_epoch()
     data = synthetic(3)
-    assert decoder.decode(data, DecodeInfo(is_final=False)).target_id == 3
+    assert decoder.decode(data, False).target_id == 3
 
 
 def test_partial_setup_failure_can_be_cleaned_up_and_retried(monkeypatch):
@@ -328,7 +325,7 @@ def test_standalone_zip_installs_with_all_protocol_files_and_decodes(tmp_path):
         for target_id in range(1, 11):
             instance.begin_epoch()
             data = synthetic(target_id)
-            result = instance.decode(data, DecodeInfo(is_final=False))
+            result = instance.decode(data, False)
             assert result.target_id == target_id
     finally:
         instance.teardown()
@@ -370,11 +367,10 @@ async def test_command10_abstains_on_250_sample_window_in_real_processor(splits)
     from omnibci.infrastructure.ipc.data_manager import DataManager
     from omnibci.infrastructure.plugins.algorithms.epoch.detector import DefaultEpochDetector
     from omnibci.infrastructure.signal_processing.signal_processor import SignalProcessor, SignalProcessorCommand
-    from omnibci.sdk import PluginContext
     from omnibci.shared.events import EventType
 
     dec = make_decoder(rate=250, channels=3, window_duration=1.0, offset_time=0.0)
-    detector = DefaultEpochDetector(PluginContext(parameters={}, resource_root=PACKAGE))
+    detector = DefaultEpochDetector(parameters={}, resource_root=PACKAGE, input_signal=signal_info())
     events = []
     data = DataManager(Queue())
     processor = SignalProcessor(
@@ -471,17 +467,16 @@ def test_installed_zip_is_complete_and_executes_without_source_resources(tmp_pat
     descriptor = catalog.resolve_selection("paradigm", PARADIGM_SELECTION)
     instance = PluginLoader.instantiate(descriptor, Paradigm, parameters={})
     assert instance._resource_root == installed.location
-    from omnibci.sdk import FrameInfo, ParadigmCapabilities, Prediction
     renderer, trigger = MagicMock(spec=RenderSurface), MagicMock(spec=TriggerOutput)
     renderer.upload_texture.side_effect = lambda pixels: TextureHandle()
     try:
-        instance.setup(ParadigmCapabilities(renderer=renderer, trigger=trigger))
+        instance.setup(renderer, trigger)
         assert renderer.upload_texture.call_count == 11
         instance.present_trial({"cue_target_id": 0})
-        instance.render_frame(FrameInfo(elapsed_seconds=0.0))
+        instance.render_frame(0.0)
         trigger.send.assert_called_once_with(11)
         instance.present_result(Prediction(10))
-        instance.render_frame(FrameInfo(elapsed_seconds=4.0))
+        instance.render_frame(4.0)
         assert trigger.clear.call_count == 2
     finally:
         instance.teardown()

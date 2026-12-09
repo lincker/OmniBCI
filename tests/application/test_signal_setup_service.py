@@ -21,7 +21,8 @@ from omnibci.shared.events import Event, EventType
 @pytest.fixture
 def signal_service(tmp_path):
     metadata = source_descriptor(SourceObservation(native_text="native", signal_info=SignalInfo(sample_rate=500, channels=(
-        ChannelDescriptor(0, "O1", unit="uV", channel_id="channel-0"), ChannelDescriptor(1, "M1", unit="uV", channel_id="channel-1"),
+        ChannelDescriptor("O1", signal_type="unknown", unit="uV", index=0, channel_id="channel-0"),
+        ChannelDescriptor("M1", signal_type="unknown", unit="uV", index=1, channel_id="channel-1"),
     )), native_event="final-row", provenance="protocol-defined"), source_id="test.source/default@1", connection_id="connection")
     setup = ProcessingInput(outputs=(ChannelBinding("O1", "channel-0"),)).to_dict()
     snapshot = { "CONFIG.module_revisions": {"acquisition": "a" * 64, "processing": "p" * 64},
@@ -564,7 +565,7 @@ def proc_source():
     return SignalInfo(
         sample_rate=250,
         channels=tuple(
-            ChannelDescriptor(index, name, unit="uV", channel_id=f"channel-{index}")
+            ChannelDescriptor(name, signal_type="unknown", unit="uV", index=index, channel_id=f"channel-{index}")
             for index, name in enumerate(("C3", "C4", "M1"))
         ),
     )
@@ -650,7 +651,7 @@ def test_binding_key_copies_mutable_parameters(proc_snapshot):
 @pytest.mark.parametrize("change,message", [
     ({"source_id": "another-device"}, "different acquisition source"),
     ({"sample_rate": 500}, "sample rate"),
-    ({"channels": (ChannelDescriptor(0, "C3", channel_id="channel-0"),)}, "channel count"),
+    ({"channels": (ChannelDescriptor("C3", signal_type="unknown", index=0, channel_id="channel-0"),)}, "channel count"),
 ])
 def test_source_binding_rejects_descriptor_from_a_different_contract(proc_snapshot, proc_source, change, message):
     from omnibci.application.processing_source import validate_source_binding
