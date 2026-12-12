@@ -126,7 +126,68 @@ class SerialEffector(Effector):
 - `self.input_signal` describes only the mapped signal rows and positive `float` sample rate (`µV`/`μV` normalized to `uV`). Unique non-generated channel names automatically become stable `channel_id`s; unnamed placeholder rows (`name_provenance="generated"`) have no electrode identity and must be mapped by zero-based `source_channel_index`.
 - Static AST validation rejects imports from private `omnibci.*` modules and relative imports escaping the package root. Do not vendor `omnibci`.
 - Acquire heavy/device resources in `connect()`/`setup()` and release partial initialization in `disconnect()`/`teardown()`. Do not mutate borrowed NumPy arrays in place.
-- Declare `manifest_version = 1`, `api_version = "1"`, lowercase `publisher` / `id` / `contribution_id`, exact dot-numeric `version`, and kind-specific declarations (`trial_schema` for paradigms, `actions` for effectors, optional `configuration` / `channel_requirements` / `targets`) as documented in [plugin-manifest.md](plugin-manifest.md).
+- Declare `manifest_version = 1`, `api_version = "1"`, lowercase `publisher` / `id` / `contribution_id`, exact dot-numeric `version`, and kind-specific declarations (`trial_schema` for paradigms, `actions` for effectors, optional `configuration` / `channel_requirements` / `targets`) as documented in [Plugin API v1 §8](plugin-api-v1.md#8-manifest-schema-validation-and-packaging).
+
+## Writing a Decoder plugin
+
+Open **Plugins → Decoder developer guide** in the console for this offline reference and the actual starter files. The executable [Oz Polarity Demo](../examples/decoder_plugin/) is validated, installed, and executed in repository tests (demonstrating the interface rather than a validated BCI classifier).
+
+### Starter project layout
+
+```text
+my-decoder/
+  manifest.toml          # Required at the project / ZIP root
+  decoder.py             # Implementation named by the entrypoint
+  default.schema.json    # Parameters, defaults, and validation
+  README.md              # Usage, model assumptions, and validation notes
+  assets/                # Optional packaged model resources
+```
+
+Only `manifest.toml` has a prescribed filename; the manifest references the other paths.
+
+### Channel requirements and `processing_input`
+
+Declare `kind = "decoder"`, a package-relative `module:Class` entrypoint, and optional `[contributions.channel_requirements]` (omitted defaults to empty requirements; omitted `[contributions.configuration]` defaults to `schema_version = 1` and an empty closed object):
+
+| Field | Meaning |
+| --- | --- |
+| `description` | Explain the model's assumptions; this text does not run validation. |
+| `signal_type` | Optional type required for every final input channel, such as `eeg`. |
+| `min_count` | Minimum signal-channel count after mapping, excluding the event row. |
+| `min_sample_rate` | Optional positive minimum sample rate (Hz) validated during preview and execution preparation. |
+| `required_names` | Required name subset; extra channels are allowed and order is not prescribed. |
+| `default_names` | Ordered label suggestions for mapping. Names alone do not identify source rows. |
+
+Names match the final mapped inputs exactly. Additional assumptions about exact channel order, units, or sample rate belong in constructor validation against `input_signal`.
+
+Configuration owns `processing_input`: source selection, order, renamed outputs, and declarations for unknown signal types (do not duplicate channel preferences in `parameters`). An empty `outputs` list uses all source signal channels; individual rows use `source_channel_id` for identified electrodes or zero-based `source_channel_index` for unnamed/generated rows (such as `CH1..CH9` on Scan 4.5), excluding the event row:
+
+```json
+{"name": "Oz", "source_channel_id": "Oz", "signal_type": "eeg"}
+```
+
+Preview and runtime preparation reject missing rows, duplicate source selection, and incompatible layouts. Offline Profiles remain unverified until a source descriptor is available.
+
+### Decoder lifecycle and window semantics
+
+| Method | Required behavior |
+| --- | --- |
+| `__init__(self, *, input_signal: SignalInfo, parameters=..., resource_root=...)` | Initialize local state and check mapped input assumptions. Calling `super().__init__(...)` stores `self.input_signal`, `self.parameters`, and `self.resource_root`. Stateless decoders can omit `__init__`. |
+| `setup(self)` | Optional hook (default no-op). Load reusable model resources once per binding. |
+| `begin_epoch(self)` | Optional hook (default no-op). Reset working state for every epoch, including repeated event IDs. |
+| `should_decode(self, raw_window)` | Optional hook (default `True`). Return a boolean readiness result on the accumulated window before filters. |
+| `decode(self, filtered_window, is_final: bool = False) -> Prediction \| Abstention \| None` | Return `Prediction`, `Abstention`, or `None`; calling it may update working state. |
+| `teardown(self)` | Optional hook (default no-op). Release resources, including after partially failed setup. |
+
+- `raw_window` and `filtered_window` are borrowed read-only NumPy arrays shaped **signal channels × samples**, without pre-trigger samples or an event row. `should_decode()` runs before the ordered Filter chain; `decode()` sees the post-filter accumulated window. (Pre-trigger buffering is passed to `Filter.apply(data, pre_trigger_data)` only.)
+- `Prediction` ends collection of the current epoch and publishes a decoded trial (`target_id` is a safe integer in `0 .. 2**53 - 1`; `confidence` is `None` or finite in `[0, 1]`). The decoder never receives ground-truth event labels.
+- `Abstention(detail=...)` ends either an ordinary or final call immediately as `no_result` (`reason = "decoder_abstained"`, `detail` up to 256 chars) with zero feedback or actuation.
+- Returning `None` keeps collection open on an ordinary call (`is_final=False`), whereas on a closing-boundary final call (`is_final=True`, which bypasses `should_decode()`) it closes the epoch once as `no_result` (`end_marker` or `next_start`). Handle short and non-finite windows explicitly.
+- Stream drain retains the readiness gate and checks for pending samples so unchanged windows are not decoded twice.
+
+### Verify decoder behavior
+
+The starter tests cover static installation, mapped/reordered named inputs, missing required channels, short/forced/non-finite windows, unchanged borrowed arrays, and end-to-end File Reader → Decoder → Logger correlation. For stateful models, also test repeated epochs, `None` returns, partial setup failure, `teardown()`, and live candidate replacement. Validate decoding accuracy on actual datasets and measure hardware/display timing directly on target equipment.
 
 ## Validate and package
 

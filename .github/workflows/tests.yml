@@ -1,6 +1,6 @@
 # Headless tests, spawned-worker integration, and packaged resources run on each
 # supported OS; frontend checks run separately. Hardware and display timing need
-# separate validation; see docs/validation.md.
+# separate validation directly on target equipment and displays.
 # Configure required checks in branch protection.
 name: tests
 

@@ -97,7 +97,7 @@ Concrete implementations are SHA-256 verified and loaded on demand inside the
 owning module process.
 
 To write a third-party Decoder, open **Plugins → Decoder developer guide**
-in the app, or read [the authoring guide](docs/decoder-plugin-development.md).
+in the app, or read [the authoring guide](docs/plugin-development.md#writing-a-decoder-plugin).
 The [executable starter](examples/decoder_plugin/) includes a commented manifest,
 Python implementation and parameter schema.
 
@@ -217,7 +217,7 @@ npm --workspace web run dev
 
 (`npm run dev` from the repository root is a shorthand for the same command; to
 launch the Electron desktop shell instead, run `npm --workspace desktop run dev`
-after building, or see [docs/desktop.md](docs/desktop.md).)
+after building, or see [desktop/README.md](desktop/README.md).)
 
 Open <http://localhost:5173> and operate the **Session** workspace:
 
@@ -267,7 +267,7 @@ independently started Server. When `OMNIBCI_API_TOKEN` is set, enter that token 
 either client; the Web console exchanges it for a browser session cookie for
 subsequent API and WebSocket requests. A local loopback Server without
 authentication needs no token. See
-[desktop and shared Server setup](docs/desktop.md#share-one-server-between-web-and-desktop).
+[desktop and shared Server setup](desktop/README.md#share-one-server-between-web-and-desktop).
 
 ### Distributed Stimulation and Actuation
 
@@ -317,15 +317,29 @@ cleanup errors stop the script for inspection. Saving a Profile does not alter a
 running node. See [system architecture](docs/architecture.md) for output-session
 lifecycles and recovery rules.
 
+## Verification
+
+Run local automated checks from the repository root with Python 3.14 and Node 22+:
+
+```bash
+python -m pytest -m "not gui and not hardware and not integration"
+python -m pytest -m "integration and not gui and not hardware"
+lint-imports
+python scripts/export_openapi.py
+npm run codegen:check
+npm run typecheck
+npm test
+npm run build
+```
+
+Headless and simulated-device tests do not verify physical EEG amplifier connectivity, hardware trigger jitter, display refresh/VSync timing, or physical actuator stopping behavior; validate those properties directly on target hardware and displays (`gui` and `hardware` tests are excluded from headless CI).
+
 ## Documentation
 
 | Document | Topic |
 | --- | --- |
-| [System architecture](docs/architecture.md) | End-to-end backend, IPC, configuration, plugin, Web, and Desktop architecture |
-| [Plugin API v1](docs/plugin-api-v1.md) | Canonical 13-name `omnibci.sdk` contracts, role lifecycles, and display-timing boundaries |
-| [Plugin manifest](docs/plugin-manifest.md) | `manifest.toml` format v1, parameter/payload schemas, and host/library compatibility |
-| [Develop a plugin](docs/plugin-development.md) | Authoring workflow with `omnibci-plugin validate`, `package`, and `develop` |
-| [Write a Decoder plugin](docs/decoder-plugin-development.md) | Decoder authoring guide and channel-mapping contract |
-| [Web and server contracts](docs/frontend-separation.md) | REST `/api/v1` routes, authentication, and WebSocket result stream |
-| [Desktop app](docs/desktop.md) | Electron packaging, bundled CPython runtime, and local/remote server modes |
-| [Validation](docs/validation.md) | Automated checks, local test commands, and hardware/display validation gates |
+| [System architecture](docs/architecture.md) | End-to-end backend, IPC, configuration, plugin, REST/WS/auth, Web, and Desktop architecture |
+| [OpenAPI contract](docs/openapi.json) | Machine-readable REST and WebSocket schemas |
+| [Plugin API v1](docs/plugin-api-v1.md) | Canonical 13-name `omnibci.sdk` contracts, role lifecycles, `manifest.toml` v1, and schemas |
+| [Develop a plugin](docs/plugin-development.md) | Authoring workflow (`validate`, `package`, `develop`) and Decoder plugin guide |
+| [Desktop app](desktop/README.md) | Electron packaging, bundled CPython runtime, and local/remote server modes |

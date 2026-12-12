@@ -445,7 +445,7 @@ sequenceDiagram
 
 - **Renderer Isolation ([main.ts](../desktop/src/main.ts), [preload.ts](../desktop/src/preload.ts)):** Runs with `contextIsolation: true`, `sandbox: true`, `nodeIntegration: false`, all browser permissions denied, navigation/popups blocked, and a strict `Content-Security-Policy` served via the custom `app://omnibci` protocol handler. Bearer tokens live solely inside `ServerConnection` in the Electron main process.
 - **FD-Isolated Sidecar Protocol ([server.py](../omnibci/presentation/server.py)):** Immediately on `--desktop` startup, Python duplicates the inherited `stdout` descriptor for JSONL control messages and redirects file descriptor `1` (`stdout`) to `stderr` via `os.dup2`, ensuring stray `print()` calls or C-library output from native EEG/OpenGL drivers can never corrupt the control stream.
-- **Reproducible Bundled Runtime ([desktop.md](desktop.md)):** Packages a real, relocatable `python-build-standalone` CPython 3.14.8 interpreter outside `app.asar` (preserving `sys.executable` and `multiprocessing` `spawn` semantics across `win32-x64`, `darwin-arm64`, `darwin-x64`, and `linux-x64`), verified against hash-locked wheels (`desktop/runtime/locks/`), Mach-O/GLIBC baseline audits, post-build [verify-runtime.py](../desktop/scripts/verify-runtime.py), and end-to-end Electron [smoke.mjs](../desktop/scripts/smoke.mjs).
+- **Reproducible Bundled Runtime ([desktop/README.md](../desktop/README.md)):** Packages a real, relocatable `python-build-standalone` CPython 3.14.8 interpreter outside `app.asar` (preserving `sys.executable` and `multiprocessing` `spawn` semantics across `win32-x64`, `darwin-arm64`, `darwin-x64`, and `linux-x64`), verified against hash-locked wheels (`desktop/runtime/locks/`), Mach-O/GLIBC baseline audits, post-build [verify-runtime.py](../desktop/scripts/verify-runtime.py), and end-to-end Electron [smoke.mjs](../desktop/scripts/smoke.mjs).
 
 ---
 
@@ -453,10 +453,7 @@ sequenceDiagram
 
 | Topic | Document |
 | --- | --- |
-| Plugin API v1 (`omnibci.sdk`) contracts & lifecycles | [plugin-api-v1.md](plugin-api-v1.md) |
-| `manifest.toml` v1, parameter & trial JSON schemas | [plugin-manifest.md](plugin-manifest.md) |
-| Plugin CLI workflow (`validate`, `package`, `develop`) | [plugin-development.md](plugin-development.md) |
-| Authoring a third-party Decoder plugin | [decoder-plugin-development.md](decoder-plugin-development.md) |
-| Web/Server REST, auth & WebSocket contracts | [frontend-separation.md](frontend-separation.md), [openapi.json](openapi.json) |
-| Electron desktop packaging & runtime verification | [desktop.md](desktop.md) |
-| Test suites & hardware/display validation gates | [validation.md](validation.md) |
+| Plugin API v1 (`omnibci.sdk`) contracts, `manifest.toml` v1 & schemas | [plugin-api-v1.md](plugin-api-v1.md) |
+| Plugin authoring workflow (`validate`, `package`, `develop`) & Decoder guide | [plugin-development.md](plugin-development.md) |
+| Machine-readable REST & WebSocket contract | [openapi.json](openapi.json) |
+| Electron desktop packaging & runtime verification | [desktop/README.md](../desktop/README.md) |

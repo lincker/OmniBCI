@@ -36,7 +36,7 @@ test("offline Decoder guide downloads the executable starter and complete author
     ["decoder.py", "../../examples/decoder_plugin/decoder.py"],
     ["default.schema.json", "../../examples/decoder_plugin/default.schema.json"],
     ["README.md", "../../examples/decoder_plugin/README.md"],
-    ["decoder-plugin-development.md", "../../docs/decoder-plugin-development.md"],
+    ["plugin-development.md", "../../docs/plugin-development.md"],
   ]);
   assert.equal(downloads.length, expected.size);
   for (const [, encoded, name] of downloads) {
