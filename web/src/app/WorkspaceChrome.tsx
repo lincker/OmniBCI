@@ -121,7 +121,7 @@ export function SessionFailureBanner({ runner: runnerProp }: { runner?: SessionR
         <ul>{runner.failures.map((f) => <li key={f.id}><strong>{f.label}:</strong> {f.error}</li>)}</ul>
         {runner.skipped.length > 0 && (
           <p className="meta">
-            {t("session.skippedAfterEngine", { modules: runner.skipped.map((s) => s.label).join(", ") })}
+            {t("session.skippedSteps", { modules: runner.skipped.map((s) => s.label).join(", ") })}
           </p>
         )}
       </div>

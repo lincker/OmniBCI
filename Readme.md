@@ -223,11 +223,12 @@ Open <http://localhost:5173> and operate the **Session** workspace:
 
 1. Open the **Acquisition** and **Signal Processing** drawers on the pipeline board
    to review or edit current parameters and channel mapping. Saving Profiles is optional.
-2. Start the Session directly, or use individual controls: start the Engine
-   (initializes shared `NeuroEngine` infrastructure), connect Acquisition, and
-   start Processing.
-3. Start reading. Triggered epochs are decoded and published live to **Session**
-   and **Results** (`#results`).
+2. Choose **Start session**. With Acquisition and Processing configured, the console
+   starts the Engine, starts Processing, connects Acquisition, and checks that the
+   decoder input is ready for this connection before reading.
+3. If using individual controls, follow the same order and select **Start reading**
+   last. Triggered epochs are decoded and published live to **Session** and
+   **Results** (`#results`).
 4. Stop reading to drain queued samples cleanly, or let file playback reach EOF.
 
 Stimulation and Actuation have independent start/stop controls on `IpcRuntime` and

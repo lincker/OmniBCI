@@ -34,9 +34,9 @@ export interface SessionRunnerDriver {
   readSnapshot: () => SessionRunnerSnapshot;
   labels: Record<SessionTaskId, string>;
   startEngine: () => Promise<void>;
-  connectAcquisition: () => Promise<void>;
-  startReading: () => Promise<void>;
   startProcessing: () => Promise<void>;
+  connectAcquisition: () => Promise<void>;
+  startReading: (requireProcessing: boolean) => Promise<void>;
   startStimulation: () => Promise<void>;
   startActuation: () => Promise<void>;
   stopEngine: () => Promise<void>;
@@ -80,11 +80,11 @@ export async function executeSessionStart(
   if (!initial.engineRunning && (acqCanRun || procCanRun)) {
     planned.push("engine");
   }
+  if (procNeedsStart) planned.push("processing");
   if (initial.acquisitionConfigured) {
     if (!initial.sourceConnected) planned.push("connect");
     if (!initial.sourceReading && !initial.blocked?.acquisition) planned.push("read");
   }
-  if (procNeedsStart) planned.push("processing");
   if (stimNeedsStart) planned.push("stimulation");
   if (actNeedsStart) planned.push("actuation");
 
@@ -134,41 +134,42 @@ export async function executeSessionStart(
     if (!snap.engineRunning && (acqEligible || procEligible)) {
       const ok = await runStep("engine", driver.startEngine);
       if (!ok) {
+        if (procBlocked && snap.processingConfigured && !snap.processingActive) failStep("processing", procBlocked);
+        else if (snap.processingConfigured && !snap.processingActive) {
+          skipped.push({ id: "processing", label: driver.labels.processing });
+        }
         if (acqBlocked && snap.acquisitionConfigured && !snap.sourceConnected) failStep("connect", acqBlocked);
         else if (snap.acquisitionConfigured) {
           if (!snap.sourceConnected) skipped.push({ id: "connect", label: driver.labels.connect });
           if (!snap.sourceReading) skipped.push({ id: "read", label: driver.labels.read });
-        }
-        if (procBlocked && snap.processingConfigured && !snap.processingActive) failStep("processing", procBlocked);
-        else if (snap.processingConfigured && !snap.processingActive) {
-          skipped.push({ id: "processing", label: driver.labels.processing });
         }
         return;
       }
       snap = driver.readSnapshot();
     }
 
-    if (snap.acquisitionConfigured) {
-      const blockedNow = snap.blocked?.acquisition ?? null;
-      if (blockedNow && (!snap.sourceConnected || !snap.sourceReading)) {
-        failStep(snap.sourceConnected ? "read" : "connect", blockedNow);
-      } else {
-        let connected = snap.sourceConnected;
-        if (!connected) {
-          connected = await runStep("connect", driver.connectAcquisition);
-        }
-        if (connected && !driver.readSnapshot().sourceReading) {
-          await runStep("read", driver.startReading);
-        }
-      }
-    }
-
-    snap = driver.readSnapshot();
-    if (snap.processingConfigured && !snap.processingActive) {
+    // Processing can wait for a source. It only receives samples read after attachment.
+    const requireProcessing = initial.processingConfigured;
+    let processingStarted = snap.processingActive;
+    if (requireProcessing && !processingStarted) {
       const blockedNow = snap.blocked?.processing ?? null;
       if (blockedNow) failStep("processing", blockedNow);
-      else await runStep("processing", driver.startProcessing);
+      else processingStarted = await runStep("processing", driver.startProcessing);
+      snap = driver.readSnapshot();
     }
+
+    if (aborted() || !snap.acquisitionConfigured || snap.sourceReading) return;
+    if (snap.blocked?.acquisition) {
+      failStep(snap.sourceConnected ? "read" : "connect", snap.blocked.acquisition);
+      return;
+    }
+    const connected = snap.sourceConnected || await runStep("connect", driver.connectAcquisition);
+    if (!connected || aborted() || driver.readSnapshot().sourceReading) return;
+    if (requireProcessing && !processingStarted) {
+      skipped.push({ id: "read", label: driver.labels.read });
+      return;
+    }
+    await runStep("read", () => driver.startReading(requireProcessing));
   };
 
   const stimulationTrack = async () => {

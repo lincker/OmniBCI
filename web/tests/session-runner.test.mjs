@@ -73,10 +73,12 @@ function createMockDriver(overrides = {}) {
   return driver;
 }
 
-test("one-click start runs Engine -> Connect -> Read -> Processing sequentially while launching Stimulation in parallel", async () => {
+test("one-click start waits for Processing after Engine and before connecting, with outputs in parallel", async () => {
   const events = [];
   let releaseEngine;
   const engineGate = new Promise((resolve) => { releaseEngine = resolve; });
+  const processingStarted = Promise.withResolvers();
+  const processingGate = Promise.withResolvers();
   const driver = createMockDriver({
     initial: { actuationConfigured: true },
     handlers: {
@@ -85,6 +87,12 @@ test("one-click start runs Engine -> Connect -> Read -> Processing sequentially 
         await engineGate;
         events.push("engine:done");
         driver.state.engineRunning = true;
+      },
+      startProcessing: async () => {
+        events.push("processing:start");
+        processingStarted.resolve();
+        await processingGate.promise;
+        driver.state.processingActive = true;
       },
       startStimulation: async () => {
         events.push("stimulation:parallel");
@@ -105,12 +113,18 @@ test("one-click start runs Engine -> Connect -> Read -> Processing sequentially 
   assert.equal(driver.state.sourceConnected, false, "Acquisition waits for Engine");
 
   releaseEngine();
+  await processingStarted.promise;
+  assert.ok(events.indexOf("engine:done") < events.indexOf("processing:start"));
+  assert.equal(driver.state.sourceConnected, false, "Acquisition waits for Processing");
+  assert.equal(driver.state.sourceReading, false, "No samples are consumed while Processing starts");
+  processingGate.resolve();
   const result = await running;
   assert.equal(result.ok, true);
   assert.deepEqual(result.failures, []);
   assert.equal(driver.state.sourceConnected, true);
   assert.equal(driver.state.sourceReading, true);
   assert.equal(driver.state.processingActive, true);
+  assert.deepEqual(driver.log, ["connect", "read"]);
   assert.equal(driver.progressLog.at(-1).done, 6);
 });
 
@@ -130,7 +144,7 @@ test("engine failure skips acquisition and processing while keeping independent 
   assert.equal(first.ok, false);
   assert.equal(first.failures.length, 1);
   assert.equal(first.failures[0].id, "engine");
-  assert.deepEqual(first.skipped.map((s) => s.id), ["connect", "read", "processing"], "Skipped dependent steps are reported when Engine fails");
+  assert.deepEqual(first.skipped.map((s) => s.id), ["processing", "connect", "read"], "Skipped dependent steps are reported when Engine fails");
   assert.equal(driver.state.stimulationActive, true, "Independent stimulation still starts");
   assert.equal(driver.state.sourceConnected, false);
   assert.equal(driver.state.processingActive, false);
@@ -139,7 +153,36 @@ test("engine failure skips acquisition and processing while keeping independent 
   failEngine = false;
   const retry = await executeSessionStart(driver);
   assert.equal(retry.ok, true);
-  assert.deepEqual(driver.log, ["stimulation", "engine:retry", "connect", "read", "processing"], "Retry does not relaunch stimulation");
+  assert.deepEqual(driver.log, ["stimulation", "engine:retry", "processing", "connect", "read"], "Retry does not relaunch stimulation");
+});
+
+test("a failed or blocked decoder leaves the source unread until retry succeeds", async () => {
+  for (const blocked of [false, true]) {
+    const driver = createMockDriver({ initial: { blocked: blocked ? { processing: "conflict" } : {} } });
+    const startProcessing = driver.startProcessing;
+    driver.startProcessing = async () => { throw new Error("startup failed"); };
+    const first = await executeSessionStart(driver);
+    assert.equal(first.ok, false);
+    assert.equal(first.failures[0].error, blocked ? "conflict" : "startup failed");
+    assert.deepEqual(first.skipped.map((s) => s.id), ["read"]);
+    assert.equal(driver.state.sourceReading, false);
+    assert.equal(driver.state.stimulationActive, true);
+
+    driver.state.blocked = {};
+    driver.startProcessing = startProcessing;
+    const retry = await executeSessionStart(driver);
+    assert.equal(retry.ok, true);
+    assert.deepEqual(driver.log, ["engine", "stimulation", "connect", "processing", "read"]);
+  }
+});
+
+test("acquisition-only sessions still read and attaching Processing never restarts a running stream", async () => {
+  const driver = createMockDriver({ initial: { processingConfigured: false, stimulationConfigured: false } });
+  assert.equal((await executeSessionStart(driver)).ok, true);
+  assert.deepEqual(driver.log, ["engine", "connect", "read"]);
+  driver.state.processingConfigured = true;
+  assert.equal((await executeSessionStart(driver)).ok, true);
+  assert.deepEqual(driver.log, ["engine", "connect", "read", "processing"]);
 });
 
 test("cancellation mid-start prevents subsequent sequential steps, and stopSession stops all active subsystems", async () => {
@@ -156,11 +199,12 @@ test("cancellation mid-start prevents subsequent sequential steps, and stopSessi
   const outcome = await executeSessionStart(driver);
   assert.equal(outcome.ok, false);
   assert.equal(driver.log.includes("read"), false);
-  assert.equal(driver.log.includes("processing"), false);
+  assert.equal(driver.state.processingActive, true);
 
   const stopFailures = await executeSessionStop(driver);
   assert.deepEqual(stopFailures, []);
   assert.equal(driver.state.engineRunning, false);
+  assert.equal(driver.state.processingActive, false);
   assert.equal(driver.state.stimulationActive, false);
 });
 
@@ -295,6 +339,105 @@ function makeRunnerContext(overrides = {}) {
   };
   return ctx;
 }
+
+function jointEntries() {
+  const entry = (id) => ({ selection: { package_id: id, contribution_id: "c", version: "1.0.0" }, parameters: {} });
+  return {
+    "acquisition.source": entry("s"),
+    "processing.decoder": entry("d"),
+    "processing.epoch_detector": entry("ed"),
+  };
+}
+
+test("joint start only reads with a fresh input receipt for this source and decoder, including on retry", async () => {
+  const original = { ...api };
+  const ctx = makeRunnerContext({ entries: jointEntries() });
+  const receipt = {
+    generation: "gen-1", connection_id: "conn-1",
+    acquisition_revision: "new-source", processing_revision: "new-decoder",
+  };
+  const ready = { readiness: { ready: true, receipt }, source_error: null };
+  let signal;
+  const calls = [];
+  ctx.runtimeControls.signal.data = ready;
+  ctx.runtimeControls.signal.refresh = async () => signal;
+  api.engineStart = async () => { calls.push("engine"); ctx.state.engine.running = true; };
+  api.moduleStart = async (mod) => {
+    calls.push(mod);
+    ctx.state.engine.processor_alive = true;
+    ctx.runtime.status.applied.processing = "new-decoder";
+    return { status: "succeeded", target_revisions: { processing: "new-decoder" } };
+  };
+  api.acqConnect = async () => {
+    calls.push("connect");
+    ctx.state.acquisition = { connected: true, streaming: false, connection_id: "conn-1" };
+    ctx.runtime.status.applied.acquisition = "new-source";
+    return { status: "succeeded", target_revisions: { acquisition: "new-source" } };
+  };
+  api.acqStreamStart = async (request) => {
+    calls.push(request);
+    ctx.state.acquisition.streaming = true;
+  };
+  const getRunner = renderRunnerHook(() => ctx);
+  try {
+    for (signal of [
+      { readiness: { ready: false, receipt: null }, source_error: "Source row 100 is missing" },
+      null,
+      { readiness: { ready: false, receipt } },
+      { readiness: { ready: true, receipt: null } },
+      ...Object.keys(receipt).map((key) => ({ readiness: { ready: true, receipt: { ...receipt, [key]: "old" } } })),
+    ]) {
+      assert.equal((await getRunner().startSession()).ok, false);
+      assert.equal(getRunner().notice, null);
+      assert.equal(getRunner().failures[0].id, "read");
+      if (signal?.source_error) assert.match(getRunner().failures[0].error, /Source row 100/);
+      assert.deepEqual(calls, ["engine", "processing", "connect"]);
+    }
+    signal = ready;
+    assert.equal((await getRunner().startSession()).ok, true);
+    assert.deepEqual(calls, ["engine", "processing", "connect",
+      { expected_revision: "new-source", generation: "gen-1", connection_id: "conn-1" }]);
+    assert.deepEqual(getRunner().failures, []);
+  } finally {
+    Object.assign(api, original);
+  }
+});
+
+test("stopping while input confirmation is pending prevents a late stream start", async () => {
+  const original = { ...api };
+  const ctx = makeRunnerContext({
+    entries: jointEntries(),
+    state: {
+      engine: { running: true, acquisition_alive: true, processor_alive: true },
+      acquisition: { connected: true, streaming: false, connection_id: "conn-1" },
+    },
+    runtimeStatus: { running: true, applied: { processing: "rev-proc", acquisition: "rev-acq" } },
+  });
+  const checking = Promise.withResolvers();
+  const confirmation = Promise.withResolvers();
+  const calls = [];
+  ctx.runtimeControls.signal.refresh = () => { checking.resolve(); return confirmation.promise; };
+  api.acqStreamStart = async () => { calls.push("read"); };
+  api.engineStop = async () => {
+    calls.push("stop");
+    ctx.state.engine = { running: false, acquisition_alive: false, processor_alive: false };
+    ctx.state.acquisition = { connected: false, streaming: false, connection_id: null };
+  };
+  const getRunner = renderRunnerHook(() => ctx);
+  try {
+    const start = getRunner().startSession();
+    await checking.promise;
+    const stop = getRunner().stopSession();
+    confirmation.resolve({ readiness: { ready: true, receipt: {
+      generation: "gen-1", connection_id: "conn-1", acquisition_revision: "rev-acq", processing_revision: "rev-proc",
+    } } });
+    await stop;
+    assert.equal((await start).ok, false);
+    assert.deepEqual(calls, ["stop"]);
+  } finally {
+    Object.assign(api, original);
+  }
+});
 
 test("useSessionRunner stops Actuation when it finishes starting during Stop session and reports stop failures", async () => {
   for (const failActuationStop of [false, true]) {
