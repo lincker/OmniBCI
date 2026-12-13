@@ -38,8 +38,13 @@ class PeerConnectionChanged(ConnectionError):
     """The queued frame's connection ended before any bytes were written."""
 
 
-def _validate_idle_timeout(value: float | None) -> float | None:
-    if value is None:
+def _validate_positive_timeout(
+    value: float | None,
+    name: str,
+    *,
+    allow_none: bool = False,
+) -> float | None:
+    if allow_none and value is None:
         return None
     if (
         isinstance(value, bool)
@@ -47,19 +52,26 @@ def _validate_idle_timeout(value: float | None) -> float | None:
         or not math.isfinite(value)
         or value <= 0
     ):
-        raise ValueError("idle_timeout must be a positive number or None")
+        suffix = " or None" if allow_none else ""
+        raise ValueError(f"{name} must be a positive number{suffix}")
     return float(value)
+
+
+def _validate_idle_timeout(value: float | None) -> float | None:
+    return _validate_positive_timeout(value, "idle_timeout", allow_none=True)
 
 
 def _validate_write_timeout(value: float) -> float:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or value <= 0
-    ):
-        raise ValueError("write_timeout must be a positive number")
-    return float(value)
+    timeout = _validate_positive_timeout(value, "write_timeout", allow_none=False)
+    assert timeout is not None
+    return timeout
+
+
+_PROTOCOL_ERRORS = (
+    UnsupportedProtocolVersion,
+    InvalidEventBody,
+    FrameProtocolError,
+)
 
 
 async def _readexactly(reader, size: int, idle_timeout: float | None) -> bytes:
@@ -128,7 +140,69 @@ async def _close_stream_writer(
     return True
 
 
-class NetworkServer:
+class _FramedEventTransport:
+    """Shared inbound dispatch, liveness, framed send, and writer-close tracking."""
+
+    def __init__(self) -> None:
+        self.status = "INIT"
+        self._closing_writers: set = set()
+        self._inbound_handler = None
+        self._liveness_handler = None
+        self._lifecycle_lock = asyncio.Lock()
+        self._send_lock = asyncio.Lock()
+
+    def set_inbound_handler(self, handler) -> None:
+        self._inbound_handler = handler
+
+    def set_liveness_handler(self, handler) -> None:
+        self._liveness_handler = handler
+
+    def _dispatch_inbound(self, event) -> bool:
+        """Only an explicitly accepted Event proves application liveness."""
+        if self._inbound_handler is not None:
+            return self._inbound_handler(event) is True
+        return False
+
+    def _notify_liveness(self) -> None:
+        if self._liveness_handler is not None:
+            self._liveness_handler()
+
+    async def _read_and_dispatch(self, reader, *, idle_timeout: float | None) -> None:
+        event = await read_event_frame(reader, idle_timeout=idle_timeout)
+        # Keep-alives prove transport liveness directly.  Event frames
+        # prove application liveness only after the route owner accepts
+        # them; a valid-but-unauthorised Event cannot feed a watchdog.
+        if event is None:
+            self._notify_liveness()
+        elif self._dispatch_inbound(event):
+            self._notify_liveness()
+
+    def _effective_write_timeout(self) -> float:
+        raise NotImplementedError
+
+    async def _write_frame(self, writer, frame: bytes) -> None:
+        """Write one encoded frame and confirm bounded drain."""
+        writer.write(frame)
+        await asyncio.wait_for(writer.drain(), timeout=self._effective_write_timeout())
+
+    async def _close_tracked_writer(self, writer) -> bool:
+        if writer is None:
+            return True
+        self._closing_writers.add(writer)
+        closed = await _close_stream_writer(writer, self._effective_write_timeout())
+        if closed:
+            self._closing_writers.discard(writer)
+        return closed
+
+    async def send_event(self, event: Event, *, connection_token=None) -> bool:
+        """Write one Event to active socket(s) without implying peer handling."""
+        return await self._send_frame(encode_event(event), connection_token=connection_token)
+
+    async def _send_frame(self, frame: bytes, *, connection_token=None) -> bool:
+        raise NotImplementedError
+
+
+class NetworkServer(_FramedEventTransport):
     def __init__(
         self,
         host=None,
@@ -141,34 +215,26 @@ class NetworkServer:
     ):
         if max_clients is not None and max_clients < 1:
             raise ValueError("max_clients must be >= 1 or None")
+        super().__init__()
         self.host = host
         self.port = port
         self.max_clients = max_clients
         self.idle_timeout = _validate_idle_timeout(idle_timeout)
         self.write_timeout = _validate_write_timeout(write_timeout)
         self.identity = identity
-        self._last_connection_token = None
+        self._last_connection_token: frozenset | None = None
         self._record_execution = record_execution
         self.execution_receipt: PluginExecutionReceipt | None = None
-        self.status = "INIT"
-        self.server = None
+        self.server: asyncio.Server | None = None
         self._clients: set = set()
         self._pending_clients: set = set()
-        self._closing_writers: set = set()
         self._client_tasks: set[asyncio.Task] = set()
-        self._inbound_handler = None
-        self._liveness_handler = None
         self._connection_handler = None
         self._notified_connected = False
-        self._lifecycle_lock = asyncio.Lock()
-        self._send_lock = asyncio.Lock()
         self._stopping = False
 
-    def set_inbound_handler(self, handler) -> None:
-        self._inbound_handler = handler
-
-    def set_liveness_handler(self, handler) -> None:
-        self._liveness_handler = handler
+    def _effective_write_timeout(self) -> float:
+        return self.write_timeout
 
     def set_connection_handler(self, handler) -> None:
         self._connection_handler = handler
@@ -183,16 +249,6 @@ class NetworkServer:
                 self._connection_handler(connected)
             except Exception:
                 logger.exception("NetworkServer connection handler failed")
-
-    def _dispatch_inbound(self, event) -> bool:
-        """Only an explicitly accepted Event proves application liveness."""
-        if self._inbound_handler is not None:
-            return self._inbound_handler(event) is True
-        return False
-
-    def _notify_liveness(self) -> None:
-        if self._liveness_handler is not None:
-            self._liveness_handler()
 
     @property
     def is_connected(self) -> bool:
@@ -297,8 +353,10 @@ class NetworkServer:
                 self.execution_receipt = receipt
                 if self._record_execution is not None:
                     await await_owned(asyncio.create_task(asyncio.to_thread(self._record_execution, receipt)))
-                writer.write(encode_event(Event(EventType.PeerAccepted, receipt.to_dict())))
-                await asyncio.wait_for(writer.drain(), timeout=self.write_timeout)
+                await self._write_frame(
+                    writer,
+                    encode_event(Event(EventType.PeerAccepted, receipt.to_dict())),
+                )
             if self._stopping:
                 return
             self._pending_clients.discard(writer)
@@ -308,26 +366,12 @@ class NetworkServer:
             self._notify_connection_changed()
             logger.info("Peer client connected: %s (%d total)", addr, len(self._clients))
             while True:
-                event = await read_event_frame(
-                    reader,
-                    idle_timeout=self.idle_timeout,
-                )
-                # Keep-alives prove transport liveness directly.  Event frames
-                # prove application liveness only after the route owner accepts
-                # them; a valid-but-unauthorised Event cannot feed a watchdog.
-                if event is None:
-                    self._notify_liveness()
-                elif self._dispatch_inbound(event):
-                    self._notify_liveness()
+                await self._read_and_dispatch(reader, idle_timeout=self.idle_timeout)
         except asyncio.IncompleteReadError:
             logger.info("Peer client disconnected: %s", addr)
         except asyncio.TimeoutError:
             logger.warning("Peer client timed out: %s", addr)
-        except (
-            UnsupportedProtocolVersion,
-            InvalidEventBody,
-            FrameProtocolError,
-        ) as exc:
+        except _PROTOCOL_ERRORS as exc:
             logger.warning("Peer protocol violation from %s: %s", addr, exc)
         except (ConnectionError, OSError) as exc:
             logger.info("Peer client connection lost %s: %s", addr, exc)
@@ -345,11 +389,16 @@ class NetworkServer:
         self._clients.discard(writer)
         self._pending_clients.discard(writer)
         self._notify_connection_changed()
-        self._closing_writers.add(writer)
-        closed = await _close_stream_writer(writer, self.write_timeout)
-        if closed:
-            self._closing_writers.discard(writer)
-        return closed
+        return await self._close_tracked_writer(writer)
+
+    async def _close_all_owned_writers(self) -> None:
+        await asyncio.gather(
+            *(
+                self._close_owned_writer(writer)
+                for writer in set(self._clients) | set(self._pending_clients) | set(self._closing_writers)
+            ),
+            return_exceptions=True,
+        )
 
     async def stop(self) -> None:
         """Stop accepting, close every client, and await every handler task."""
@@ -371,13 +420,7 @@ class NetworkServer:
             # Let already-accepted callbacks enter handle_client and register
             # themselves before taking the task snapshot.
             await asyncio.sleep(0)
-            await asyncio.gather(
-                *(
-                    self._close_owned_writer(writer)
-                    for writer in set(self._clients) | set(self._pending_clients) | set(self._closing_writers)
-                ),
-                return_exceptions=True,
-            )
+            await self._close_all_owned_writers()
 
             current = asyncio.current_task()
             while True:
@@ -394,13 +437,7 @@ class NetworkServer:
 
             # A callback racing the first snapshot sees _stopping and exits, but
             # close its writer here as a final ownership sweep.
-            await asyncio.gather(
-                *(
-                    self._close_owned_writer(writer)
-                    for writer in set(self._clients) | set(self._pending_clients) | set(self._closing_writers)
-                ),
-                return_exceptions=True,
-            )
+            await self._close_all_owned_writers()
             self._clients.clear()
             self._notify_connection_changed()
             self._client_tasks = {
@@ -433,14 +470,6 @@ class NetworkServer:
                 ) from listener_error
             self.status = "STOP"
 
-    async def send_event(self, event: Event, *, connection_token=None) -> bool:
-        """Write one Event to at least one active socket.
-
-        True confirms only that a framed write/drain succeeded for one currently
-        connected peer; it is not an application-level acknowledgement.
-        """
-        return await self._send_frame(encode_event(event), connection_token=connection_token)
-
     async def _send_frame(self, frame: bytes, *, connection_token=None) -> bool:
         """Broadcast one frame concurrently; isolate clients and frame ordering."""
         async with self._send_lock:
@@ -464,11 +493,7 @@ class NetworkServer:
 
             async def send_one(writer):
                 try:
-                    writer.write(frame)
-                    await asyncio.wait_for(
-                        writer.drain(),
-                        timeout=self.write_timeout,
-                    )
+                    await self._write_frame(writer, frame)
                     return writer, True
                 except Exception as exc:  # pragma: no cover - platform dependent
                     logger.warning("NetworkServer.send: dropping dead client: %s", exc)
@@ -490,7 +515,7 @@ class NetworkServer:
             return any(ok for _, ok in results)
 
 
-class NetworkClient:
+class NetworkClient(_FramedEventTransport):
     """Dial-out peer link with supervised reconnection."""
 
     def __init__(
@@ -505,14 +530,11 @@ class NetworkClient:
         receipt: PluginExecutionReceipt | None = None,
         reconnect: bool = True,
     ):
+        super().__init__()
         self.server_ip = server_ip
         self.server_port = server_port
-        self.reader = None
-        self.writer = None
-        self._closing_writers: set = set()
-        self.status = "INIT"
-        self._inbound_handler = None
-        self._liveness_handler = None
+        self.reader: asyncio.StreamReader | None = None
+        self.writer: asyncio.StreamWriter | None = None
         self._connect_timeout = connect_timeout
         self._reconnect_initial = reconnect_initial
         self._reconnect_max = reconnect_max
@@ -522,25 +544,10 @@ class NetworkClient:
         self._reconnect = reconnect
         self._should_run = False
         self._supervisor_task: asyncio.Task | None = None
-        self._lifecycle_lock = asyncio.Lock()
         self._connection_lock = asyncio.Lock()
-        self._send_lock = asyncio.Lock()
 
-    def set_inbound_handler(self, handler) -> None:
-        self._inbound_handler = handler
-
-    def set_liveness_handler(self, handler) -> None:
-        self._liveness_handler = handler
-
-    def _dispatch_inbound(self, event) -> bool:
-        """Dispatch one Event and report whether the application accepted it."""
-        if self._inbound_handler is not None:
-            return self._inbound_handler(event) is True
-        return False
-
-    def _notify_liveness(self) -> None:
-        if self._liveness_handler is not None:
-            self._liveness_handler()
+    def _effective_write_timeout(self) -> float:
+        return self._write_timeout
 
     @property
     def is_connected(self) -> bool:
@@ -580,9 +587,7 @@ class NetworkClient:
                 except (
                     asyncio.IncompleteReadError,
                     asyncio.TimeoutError,
-                    UnsupportedProtocolVersion,
-                    InvalidEventBody,
-                    FrameProtocolError,
+                    *_PROTOCOL_ERRORS,
                     ConnectionError,
                     OSError,
                 ) as exc:
@@ -655,8 +660,10 @@ class NetworkClient:
                         self.status = "HANDSHAKING" if self.receipt is not None else "CONNECTED"
                         accepted = True
                 if accepted and self.receipt is not None:
-                    writer.write(encode_event(Event(EventType.PeerHello, self.receipt.to_dict())))
-                    await asyncio.wait_for(writer.drain(), timeout=self._write_timeout)
+                    await self._write_frame(
+                        writer,
+                        encode_event(Event(EventType.PeerHello, self.receipt.to_dict())),
+                    )
                     event = await asyncio.wait_for(
                         read_event_frame(reader), timeout=PEER_HANDSHAKE_TIMEOUT,
                     )
@@ -686,10 +693,6 @@ class NetworkClient:
             self.status = "DISCONNECTED"
         return False
 
-    async def send_event(self, event: Event, *, connection_token=None) -> bool:
-        """Write one Event to the active socket, without implying peer handling."""
-        return await self._send_frame(encode_event(event), connection_token=connection_token)
-
     async def _send_frame(self, frame: bytes, *, connection_token=None) -> bool:
         """Send one frame, returning False for disconnects instead of raising."""
         async with self._send_lock:
@@ -709,11 +712,7 @@ class NetworkClient:
                 )
                 return False
             try:
-                writer.write(frame)
-                await asyncio.wait_for(
-                    writer.drain(),
-                    timeout=self._write_timeout,
-                )
+                await self._write_frame(writer, frame)
                 return True
             except Exception as exc:
                 logger.warning("NetworkClient.send failed; disconnecting: %s", exc)
@@ -728,11 +727,7 @@ class NetworkClient:
         reader = self.reader
         if reader is None:
             raise ConnectionError("NetworkClient.receive called without a connection")
-        event = await read_event_frame(reader, idle_timeout=self._idle_timeout)
-        if event is None:
-            self._notify_liveness()
-        elif self._dispatch_inbound(event):
-            self._notify_liveness()
+        await self._read_and_dispatch(reader, idle_timeout=self._idle_timeout)
 
     async def stop(self) -> None:
         """Deliberate, idempotent shutdown with no reconnect after this."""
@@ -770,15 +765,6 @@ class NetworkClient:
                     "NetworkClient cleanup incomplete: writer close was not confirmed"
                 )
             self.status = "STOP"
-
-    async def _close_tracked_writer(self, writer) -> bool:
-        if writer is None:
-            return True
-        self._closing_writers.add(writer)
-        closed = await _close_stream_writer(writer, self._write_timeout)
-        if closed:
-            self._closing_writers.discard(writer)
-        return closed
 
     async def _close_writer(self, expected_writer=None) -> bool:
         async with self._connection_lock:

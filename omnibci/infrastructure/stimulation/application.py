@@ -8,8 +8,9 @@ import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
 from queue import Empty, Queue
+from typing import Any
 
-from omnibci.application.command_contracts import command_contract, stimulation_trial_request
+from omnibci.application.command_contracts import stimulation_trial_request
 from omnibci.application.events import CommandFailureKind, CommandRequest, CommandResult, TrialOutcome
 from omnibci.domain.classification import Classification
 from omnibci.domain.ports.algorithm import Prediction
@@ -82,18 +83,10 @@ class Stimulation(OutputNodeHost):
             try:
                 # A cooperative stop can win the race before the spawned child
                 # gets CPU time.  Do not open IPC/GL merely to tear it down.
-                if self._stop_requested():
-                    self._report_startup_failed(
-                        "preflight",
-                        RuntimeError("stop requested before Stimulation startup"),
-                    )
+                if self._abort_if_stopped_during_startup("preflight", preposition="before"):
                     return
                 await self.start()
-                if self._stop_requested():
-                    self._report_startup_failed(
-                        "initialization",
-                        RuntimeError("stop requested during Stimulation startup"),
-                    )
+                if self._abort_if_stopped_during_startup("initialization", preposition="during"):
                     return
                 # Render loop runs as a concurrent coroutine on the asyncio main
                 # thread. On macOS this keeps Cocoa event polling on that thread.
@@ -125,21 +118,7 @@ class Stimulation(OutputNodeHost):
                 # IPC command loop — the engine connection lives as long as this
                 # loop runs. It is deliberately decoupled from a normally-closed
                 # render window.
-                while not self._stop_requested():
-                    # A normal render-task return means "window closed" and the
-                    # IPC process stays available to report explicit errors. An
-                    # exception is a subsystem failure and must be observed.
-                    if (
-                        self._render_task.done()
-                        and not self._render_task.cancelled()
-                    ):
-                        render_error = self._render_task.exception()
-                        if render_error is not None:
-                            raise render_error
-                    await self.execute_command()
-                    if self._stop_requested():
-                        break
-                    await self._wait_next_command()
+                await self._run_command_loop()
             except BaseException as exc:
                 if not startup_complete:
                     self._report_startup_failed("initialization", exc)
@@ -212,10 +191,7 @@ class Stimulation(OutputNodeHost):
             await self.stop()
         except BaseException as exc:
             errors.append(exc)
-        if len(errors) == 1:
-            raise errors[0]
-        if errors:
-            raise BaseExceptionGroup("Stimulation shutdown failed", errors)
+        self._raise_shutdown_errors(errors, "Stimulation shutdown failed")
 
     async def start(self):
         logger.info("Stimulation event loop starting")
@@ -228,8 +204,7 @@ class Stimulation(OutputNodeHost):
 
     async def _await_managed_readiness(self) -> None:
         """Wait for the engine link while continuing to supervise GL startup."""
-        if (getattr(self, "_startup_reporter", None) is None
-                and not getattr(self, "_external_node", False)):
+        if not self._requires_managed_connection():
             return
         if getattr(self, "_external_node", False):
             # Renderer and plugin setup completed before advertising this node.
@@ -271,6 +246,19 @@ class Stimulation(OutputNodeHost):
             await asyncio.gather(connection_task, return_exceptions=True)
             raise
 
+    def _before_command_iteration(self) -> None:
+        # A normal render-task return means "window closed" and the IPC process
+        # stays available to report explicit errors. An exception is a subsystem
+        # failure and must be observed.
+        render_task: Any = self._render_task
+        if (
+            render_task.done()
+            and not render_task.cancelled()
+        ):
+            render_error = render_task.exception()
+            if render_error is not None:
+                raise render_error
+
     async def _wait_next_command(self) -> None:
         if getattr(self, "_paused", False):
             await self._wait_for_wakeup()
@@ -292,8 +280,7 @@ class Stimulation(OutputNodeHost):
         await self._wait_for_wakeup()
 
     async def execute_command(self):
-        if getattr(self, "_external_node", False) and not self.peer_channel.is_connected:
-            self._connection_lost()
+        if not self._check_external_connection():
             return
         if getattr(self, "_paused", False) or self._stop_requested():
             return
@@ -471,17 +458,6 @@ class Stimulation(OutputNodeHost):
             self.result_command_queue.put(command)
             self._signal_wake()
 
-    def _control_request(self, event):
-        request = CommandRequest.from_value(event.data)
-        if request is not None:
-            try:
-                command_contract(event.type).parse_payload(request.payload)
-            except (TypeError, ValueError) as exc:
-                self._emit_command_result(request, event.type, ok=False,
-                                          message=str(exc), error_code="INVALID_COMMAND_PAYLOAD")
-                return None
-        return request
-
     async def _pause_stimulation(self, event: Event) -> None:
         """Acknowledge only after the real rendering task exits and triggers clear."""
         request = self._control_request(event)
@@ -511,15 +487,12 @@ class Stimulation(OutputNodeHost):
                 raise RuntimeError("Stimulation renderer was not started")
             self.stimulator.request_stop()
             await asyncio.shield(self._render_task)
-            snapshot = getattr(self, "_runtime_snapshot", {})
             result = CommandResult(
                 request.command_id, EventType.PauseStimulation.name, ok=True,
                 data={
                     "paused": True, "renderer_stopped": True,
                     "cancelled_trials": cancelled,
-                    "generation": snapshot.get("CONFIG.generation"),
-                    "module_revision": snapshot.get("CONFIG.module_revisions", {}).get("stimulation"),
-                    "engine_revision": snapshot.get("CONFIG.engine_revision"),
+                    **self._runtime_identity_receipt(),
                 },
             )
         except Exception as exc:
@@ -539,23 +512,3 @@ class Stimulation(OutputNodeHost):
         if request is not None:
             self._stop_requests.append(request)
         self._signal_wake()
-
-    def _emit_command_result(
-        self,
-        request: CommandRequest,
-        command: EventType,
-        *,
-        ok: bool,
-        message: str | None,
-        error_code: str | None,
-    ) -> None:
-        self.event_bus.put_event(Event(
-            EventType.CommandResult,
-            CommandResult(
-                command_id=request.command_id,
-                command=command.name,
-                ok=ok,
-                message=message,
-                error_code=error_code,
-            ),
-        ))

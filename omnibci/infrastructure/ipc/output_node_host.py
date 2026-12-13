@@ -9,12 +9,14 @@ from queue import Queue
 from threading import Lock
 from typing import Any, Callable
 
+from omnibci.application.command_contracts import command_contract
 from omnibci.application.configuration.definitions import MODULE_SETTING_DEFAULTS
+from omnibci.application.events import CommandFailureKind, CommandRequest, CommandResult
 from omnibci.infrastructure.ipc.event_bus import EventBus
 from omnibci.infrastructure.ipc.peer_channel import PeerChannel
 from omnibci.infrastructure.plugin_management.preparation import execution_receipt
 from omnibci.infrastructure.process_lifecycle import StartupReporter
-from omnibci.shared.events import Event
+from omnibci.shared.events import Event, EventType
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +30,7 @@ class OutputNodeHost:
 
     _role: str = ""
     _node_label: str = "OutputNode"
+    _invalid_payload_failure_kind: CommandFailureKind | None = None
 
     def _init_host(
         self,
@@ -49,7 +52,7 @@ class OutputNodeHost:
             if self._external_node
             else None
         )
-        self._event_queue = Queue()
+        self._event_queue: Queue[Any] = Queue()
         self._event_queue_closed = False
         self.event_bus = EventBus(self._event_queue)
         self.peer_channel = PeerChannel(
@@ -71,6 +74,107 @@ class OutputNodeHost:
         self._wake_event: asyncio.Event | None = None
         self._wake_pending = False
         return source
+
+    async def serve(self) -> None:
+        raise NotImplementedError
+
+    async def execute_command(self) -> None:
+        raise NotImplementedError
+
+    def _before_command_iteration(self) -> None:
+        return None
+
+    async def _wait_next_command(self) -> None:
+        await self._wait_for_wakeup()
+
+    async def _run_command_loop(self) -> None:
+        while not self._stop_requested():
+            self._before_command_iteration()
+            await self.execute_command()
+            if self._stop_requested():
+                break
+            await self._wait_next_command()
+
+    def _abort_if_stopped_during_startup(
+        self,
+        stage: str = "preflight",
+        *,
+        preposition: str = "before",
+    ) -> bool:
+        if not self._stop_requested():
+            return False
+        self._report_startup_failed(
+            stage,
+            RuntimeError(f"stop requested {preposition} {self._node_label} startup"),
+        )
+        return True
+
+    def _requires_managed_connection(self) -> bool:
+        return (
+            getattr(self, "_startup_reporter", None) is not None
+            or getattr(self, "_external_node", False)
+        )
+
+    def _check_external_connection(self) -> bool:
+        if getattr(self, "_external_node", False) and not self.peer_channel.is_connected:
+            self._connection_lost()
+            return False
+        return True
+
+    def _runtime_identity_receipt(self, *, require_snapshot: bool = False) -> dict[str, Any]:
+        snapshot = self._runtime_snapshot if require_snapshot else getattr(self, "_runtime_snapshot", {})
+        return {
+            "generation": snapshot.get("CONFIG.generation"),
+            "module_revision": snapshot.get("CONFIG.module_revisions", {}).get(self._role),
+            "engine_revision": snapshot.get("CONFIG.engine_revision"),
+        }
+
+    def _emit_command_result(
+        self,
+        request: CommandRequest,
+        command: EventType,
+        *,
+        ok: bool,
+        message: str | None = None,
+        error_code: str | None = None,
+        failure_kind: CommandFailureKind | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        self.event_bus.put_event(Event(
+            EventType.CommandResult,
+            CommandResult(
+                command_id=request.command_id,
+                command=command.name,
+                ok=ok,
+                message=message,
+                error_code=error_code,
+                failure_kind=failure_kind,
+                data=data,
+            ),
+        ))
+
+    def _control_request(self, event: Event) -> CommandRequest | None:
+        request = CommandRequest.from_value(event.data)
+        if request is not None:
+            try:
+                command_contract(event.type).parse_payload(request.payload)
+            except (TypeError, ValueError) as exc:
+                self._emit_command_result(
+                    request,
+                    event.type,
+                    ok=False,
+                    message=str(exc),
+                    error_code="INVALID_COMMAND_PAYLOAD",
+                    failure_kind=self._invalid_payload_failure_kind,
+                )
+                return None
+        return request
+
+    def _raise_shutdown_errors(self, errors: list[BaseException], message: str) -> None:
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise BaseExceptionGroup(message, errors)
 
     def run(self) -> bool:
         logger.info("%s process starting", self._node_label)
