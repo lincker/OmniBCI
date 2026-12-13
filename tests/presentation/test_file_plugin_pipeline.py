@@ -243,9 +243,9 @@ def test_cnt_replay_serial_and_raced_stop_sequences_exit_cleanly(tmp_path, monke
         drain_entered = Event()
         original_drain = container.acquisition_service.handle_stop_and_drain
 
-        def instrumented_drain(*args, **kwargs):
+        async def instrumented_drain(*args, **kwargs):
             drain_entered.set()
-            return original_drain(*args, **kwargs)
+            return await original_drain(*args, **kwargs)
 
         monkeypatch.setattr(container.acquisition_service, "handle_stop_and_drain", instrumented_drain)
         with ThreadPoolExecutor(max_workers=2) as pool:

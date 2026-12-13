@@ -455,8 +455,8 @@ def running_modules(engine_service, mock_engine):
     acquisition, commands, signal = MagicMock(), MagicMock(), MagicMock()
     acquisition.handle_get_status.return_value = SimpleNamespace(connected=True, streaming=False)
     calls = []
-    acquisition.handle_stop_and_drain.side_effect = lambda: calls.append("drain")
-    acquisition.handle_start_stream.side_effect = lambda cmd: calls.append("read")
+    acquisition.handle_stop_and_drain = AsyncMock(side_effect=lambda: calls.append("drain"))
+    acquisition.handle_start_stream = AsyncMock(side_effect=lambda cmd: calls.append("read"))
 
     def request(event, payload=None):
         calls.append(event.name)
@@ -1246,7 +1246,11 @@ def reading_engine():
     engine._engine = Mock()
     engine._engine_thread = Mock(is_alive=lambda: True)
     engine._applied_snapshot = {"CONFIG.generation": "generation", "CONFIG.module_revisions": {"acquisition": "revision"}}
-    engine._acquisition = Mock(handle_get_status=lambda _: SimpleNamespace(connected=True, connection_id="connection"))
+    engine._acquisition = Mock(
+        handle_get_status=lambda _: SimpleNamespace(connected=True, connection_id="connection"),
+        handle_start_stream=AsyncMock(),
+        prepare_processing=AsyncMock(),
+    )
     return engine
 
 
@@ -1261,19 +1265,42 @@ async def test_reading_rejects_stale_identity_without_dispatching(reading_engine
 
 
 @pytest.mark.asyncio
-async def test_reading_checks_identity_in_owned_task_and_does_not_merge_other_requests(reading_engine):
-    entered, release = threading.Event(), threading.Event()
+async def test_start_reading_rejects_unwired_acquisition_without_leaking_admission():
+    engine = NeuroEngineService(engine_factory=lambda _snapshot: MagicMock())
+    engine._running = engine._accepting_commands = True
+    engine._engine = MagicMock()
+    engine._engine_thread = MagicMock(is_alive=lambda: True)
+    engine._acquisition = None
 
-    def read(*args, **kwargs):
+    with pytest.raises(RuntimeError, match="Start the engine and connect the source before reading"):
+        await engine.start_reading(generation="generation", expected_revision="revision", connection_id="connection")
+
+    assert not engine.admission.owns("acquisition")
+    reservation = engine.admission.reserve_transition("acquisition")
+    engine.admission.release_reservation(reservation)
+
+
+@pytest.mark.asyncio
+async def test_reading_checks_identity_in_owned_task_and_does_not_merge_other_requests(reading_engine):
+    from omnibci.application.commands.acquisition_commands import StartStreamCommand
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    prepared_with_ownership = []
+
+    async def read(*args, **kwargs):
         assert reading_engine.admission.owns("acquisition")
         entered.set()
-        assert release.wait(3)
+        await asyncio.wait_for(release.wait(), timeout=3.0)
+
+    async def prepare():
+        prepared_with_ownership.append(reading_engine.admission.owns("acquisition"))
 
     reading_engine._acquisition.handle_start_stream.side_effect = read
+    reading_engine._acquisition.prepare_processing.side_effect = prepare
     request = asyncio.create_task(reading_engine.start_reading(
         generation="generation", expected_revision="revision", connection_id="connection"))
     try:
-        assert await asyncio.to_thread(entered.wait, 1)
+        await asyncio.wait_for(entered.wait(), timeout=1.0)
         with pytest.raises(ProfileRevisionConflict, match="in progress"):
             await reading_engine.start_reading(generation="stale", expected_revision="revision", connection_id="connection")
         request.cancel()
@@ -1284,8 +1311,11 @@ async def test_reading_checks_identity_in_owned_task_and_does_not_merge_other_re
     finally:
         release.set()
         await reading_engine._lifecycle_tasks[("read", "acquisition")]
-    reading_engine._acquisition.handle_start_stream.assert_called_once()
-    reading_engine._acquisition.prepare_processing.assert_called_once()
+    reading_engine._acquisition.handle_start_stream.assert_awaited_once_with(
+        StartStreamCommand(), prepare_processing=False,
+    )
+    reading_engine._acquisition.prepare_processing.assert_awaited_once_with()
+    assert prepared_with_ownership == [False]
 
 
 @pytest.mark.asyncio
@@ -1312,7 +1342,7 @@ async def test_stop_stream_serializes_concurrent_processing_stop_and_allows_acqu
     real_acquisition = AcquisitionAppService(executor, admission=engine.admission)
     engine._acquisition = real_acquisition
 
-    stream_stop = asyncio.create_task(asyncio.to_thread(real_acquisition.handle_stop_stream, StopStreamCommand()))
+    stream_stop = asyncio.create_task(real_acquisition.handle_stop_stream(StopStreamCommand()))
     assert await asyncio.to_thread(entered.wait, 1.0)
     processing_stop = asyncio.create_task(engine.stop_module("processing"))
     await asyncio.sleep(0.05)

@@ -680,8 +680,8 @@ async def test_asyncio_to_thread_executor_saturation_does_not_block_async_contro
 
         acq_engine.on_dispatch = acq_respond_pool
         acq = AcquisitionAppService(acq_broker)
-        await asyncio.wait_for(acq.handle_connect_async(ConnectDataProviderCommand()), timeout=0.5)
-        await asyncio.wait_for(acq.handle_stop_stream_async(StopStreamCommand()), timeout=0.5)
+        await asyncio.wait_for(acq.handle_connect(ConnectDataProviderCommand()), timeout=0.5)
+        await asyncio.wait_for(acq.handle_stop_stream(StopStreamCommand()), timeout=0.5)
 
         # 3. StimulationAppService async trial start completes without the threadpool.
         stim_host = MagicMock()

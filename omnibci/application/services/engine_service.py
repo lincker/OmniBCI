@@ -324,15 +324,10 @@ class NeuroEngineService(EnginePort):
                     or snapshot_module_revision(snapshot, "acquisition") != expected_revision
                     or not source.connected or source.connection_id != connection_id):
                 raise ProfileRevisionConflict("Source connection changed; refresh before reading")
-            await call_service_async(
-                self._acquisition, "handle_start_stream_async", "handle_start_stream",
-                StartStreamCommand(), prepare_processing=False,
-            )
+            await self._acquisition.handle_start_stream(StartStreamCommand(), prepare_processing=False)
         await self._owned_lifecycle(
             "read", "acquisition", start,
-            after_transition=lambda: call_service_async(
-                self._acquisition, "prepare_processing_async", "prepare_processing",
-            ),
+            after_transition=lambda: self._acquisition.prepare_processing(),
         )
 
     async def _owned_lifecycle(self, operation, scope, action, *, after_transition=None):
@@ -388,9 +383,7 @@ class NeuroEngineService(EnginePort):
                 if module == "processing" and self._signal_setup is not None:
                     await call_service_async(self._signal_setup, "detach_async", "detach")
                 if module == "acquisition" and self._acquisition is not None and self.is_module_running(module):
-                    await call_service_async(
-                        self._acquisition, "handle_stop_and_drain_async", "handle_stop_and_drain",
-                    )
+                    await self._acquisition.handle_stop_and_drain()
             except Exception as exc:
                 boundary_error = exc
                 self._admission.quarantine(str(exc), "processing")
@@ -469,9 +462,7 @@ class NeuroEngineService(EnginePort):
         if self._acquisition is not None and self.is_module_running("acquisition"):
             try:
                 if self._acquisition.is_streaming:
-                    await call_service_async(
-                        self._acquisition, "handle_stop_and_drain_async", "handle_stop_and_drain",
-                    )
+                    await self._acquisition.handle_stop_and_drain()
             except Exception:
                 logger.exception("Acquisition failed to drain before foundation shutdown")
         self._accepting_commands = False

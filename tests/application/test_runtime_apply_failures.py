@@ -114,7 +114,7 @@ class Acquisition:
     def handle_get_status(self, query):
         return AcquisitionStatusResult(self.connected, self.streaming)
 
-    def handle_stop_and_drain(self):
+    async def handle_stop_and_drain(self):
         self.log.append(("drain", self.engine.generation))
         self.streaming = False
         receipt = StreamDrainReceipt(self.engine.generation, self.engine.applied_revisions["acquisition"],
@@ -126,10 +126,10 @@ class Acquisition:
         self.connected = self.streaming = False
         self.cursor = 0
 
-    def handle_connect(self, command):
+    async def handle_connect(self, command, *, prepare_processing=True):
         self.connected = True
 
-    def handle_start_stream(self, command):
+    async def handle_start_stream(self, command, *, prepare_processing=True):
         self.starts.append((self.engine.applied_revisions["acquisition"], self.cursor))
         self.log.append(("start_stream", self.engine.applied_revisions["acquisition"], self.cursor))
         self.streaming = True

@@ -652,8 +652,8 @@ schema_version=1
             prepared = engine.prepare_plugins(engine.applied_snapshot, ("processing",))
             await engine.start_module_for_configuration("processing", prepared)
             engine.acknowledge_configuration(prepared, modules=("processing",))
-        await asyncio.to_thread(container.acquisition_service.handle_connect, ConnectDataProviderCommand())
-        await asyncio.to_thread(container.acquisition_service.handle_start_stream, StartStreamCommand())
+        await container.acquisition_service.handle_connect(ConnectDataProviderCommand())
+        await container.acquisition_service.handle_start_stream(StartStreamCommand())
         owner = container.actuation_service
         await owner.start(profiles.materialize(profiles.selected_configuration(("actuation",))))
         await asyncio.sleep(.08)

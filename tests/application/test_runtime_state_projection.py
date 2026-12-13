@@ -639,9 +639,9 @@ def test_projection_completes_while_acquisition_worker_command_is_blocked(blocke
     def run_command():
         try:
             if blocked_command == "ConnectDataProvider":
-                acquisition.handle_connect(ConnectDataProviderCommand(), prepare_processing=False)
+                asyncio.run(acquisition.handle_connect(ConnectDataProviderCommand(), prepare_processing=False))
             else:
-                acquisition.get_metadata(refresh=True)
+                asyncio.run(acquisition.get_metadata(refresh=True))
         except BaseException as exc:
             worker_errors.append(exc)
 

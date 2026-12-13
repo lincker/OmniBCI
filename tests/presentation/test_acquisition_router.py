@@ -85,7 +85,7 @@ class TestAcquisitionConnect:
         acquisition_service.on_acquisition_state(
             Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-fail"))
         )
-        acquisition_service.handle_disconnect = MagicMock(side_effect=_rejected("DisconnectDataProvider"))
+        acquisition_service.handle_disconnect = AsyncMock(side_effect=_rejected("DisconnectDataProvider"))
         response = api_client.post("/api/v1/acquisition/disconnect")
         assert response.status_code == 409
         mock_engine.stop_module.assert_awaited_once_with("acquisition")
@@ -126,7 +126,7 @@ class TestAcquisitionStream:
     def test_worker_rejection_returns_409_with_command_detail(
         self, api_client, acquisition_service
     ):
-        acquisition_service.handle_start_stream = MagicMock(
+        acquisition_service.handle_start_stream = AsyncMock(
             side_effect=_rejected()
         )
 
@@ -180,7 +180,7 @@ class TestAcquisitionStream:
     def test_missing_terminal_result_returns_504(
         self, api_client, acquisition_service
     ):
-        acquisition_service.handle_start_stream = MagicMock(side_effect=
+        acquisition_service.handle_start_stream = AsyncMock(side_effect=
             CommandTimeoutError("cmd-timeout", "StartStream", 0.25)
         )
 
@@ -193,7 +193,7 @@ class TestAcquisitionStream:
     def test_worker_execution_failure_returns_500_not_conflict(
         self, api_client, acquisition_service
     ):
-        acquisition_service.handle_start_stream = MagicMock(side_effect=
+        acquisition_service.handle_start_stream = AsyncMock(side_effect=
             CommandExecutionError(CommandResult(
                 command_id="cmd-failed",
                 command="StartStream",
@@ -213,7 +213,7 @@ class TestAcquisitionStream:
     def test_delivery_failure_returns_503_peer_delivery_failed(
         self, api_client, acquisition_service
     ):
-        acquisition_service.handle_start_stream = MagicMock(
+        acquisition_service.handle_start_stream = AsyncMock(
             side_effect=CommandDeliveryError(
                 "cmd-delivery", "StartStream", "acquisition worker disconnected",
                 execution_unknown=False,
@@ -329,7 +329,7 @@ class TestAcquisitionMetadata:
         from omnibci.domain.signal_info import SignalInfo, ChannelDescriptor
         descriptor = source_descriptor(SourceObservation(native_text="native", signal_info=SignalInfo(sample_rate=500, channels=(ChannelDescriptor("CH1", index=0, channel_id="channel-0"),)), native_event="final-row", provenance="protocol-defined"), source_id="test", connection_id="current")
         raw = '  Vendor reference: <unknown /> & value\r\n{"vendor_field": null}\n'
-        acquisition_service.get_metadata = MagicMock(return_value={
+        acquisition_service.get_metadata = AsyncMock(return_value={
             "source_id": "test", "connection_id": "current", "metadata": raw,
             "descriptor": deepcopy(descriptor),
             "comparison": {"status": "mismatched", "sample_rate": {"expected": 250, "actual": 500},
@@ -369,16 +369,16 @@ class TestAcquisitionMetadata:
     def test_read_and_explicit_refresh_use_service_metadata(self, api_client, acquisition_service):
         metadata = {"source_id": "test", "connection_id": "current", "descriptor": None,
                     "metadata": "Amplifier\nProtocol version: 1.2\nRecording enabled\n", "comparison": None}
-        acquisition_service.get_metadata = MagicMock(return_value=metadata)
+        acquisition_service.get_metadata = AsyncMock(return_value=metadata)
         response = api_client.get("/api/v1/acquisition/metadata")
         assert response.status_code == 200 and response.json()["data"] == metadata
-        acquisition_service.get_metadata.assert_called_once_with(refresh=False)
+        acquisition_service.get_metadata.assert_awaited_once_with(refresh=False)
         response = api_client.post("/api/v1/acquisition/metadata/refresh")
         assert response.status_code == 200
-        acquisition_service.get_metadata.assert_called_with(refresh=True)
+        acquisition_service.get_metadata.assert_awaited_with(refresh=True)
 
     def test_disconnected_metadata_returns_confirmed_rejection(self, api_client, acquisition_service):
-        acquisition_service.get_metadata = MagicMock(side_effect=_rejected("GetSourceMetadata"))
+        acquisition_service.get_metadata = AsyncMock(side_effect=_rejected("GetSourceMetadata"))
         response = api_client.get("/api/v1/acquisition/metadata")
         assert response.status_code == 409
         assert response.json()["detail"]["command"] == "GetSourceMetadata"
@@ -483,8 +483,8 @@ def preview_service(acquisition_service):
              "stream_chunk_count": 3, "stream_sample_count": 384, "last_sequence": 2,
              "available": True, "cache_errors": 0, "received": 0, "retained_bytes": 0, "chunks": []}
     for method in ("start_preview", "get_preview"):
-        setattr(acquisition_service, method, MagicMock(return_value=state))
-    acquisition_service.get_preview_chunk = MagicMock(return_value={
+        setattr(acquisition_service, method, AsyncMock(return_value=state))
+    acquisition_service.get_preview_chunk = AsyncMock(return_value={
         "capture_id": "capture", "generation": "generation", "acquisition_revision": "a" * 64, "engine_revision": "engine",
         "source_id": "source", "connection_id": "connection", "sequence_id": 7,
         "timestamp_ns": "1780000000000000001", "original_shape": [3, 5], "dtype": "float64",
@@ -501,7 +501,7 @@ def start_body(**changes):
 def test_start_uses_default_bounded_selection(api_client, preview_service):
     response = api_client.post("/api/v1/acquisition/preview/start", json=start_body())
     assert response.status_code == 200
-    preview_service.start_preview.assert_called_once_with(**start_body(), selection=PreviewSelection().to_dict(), continuous=False)
+    preview_service.start_preview.assert_awaited_once_with(**start_body(), selection=PreviewSelection().to_dict(), continuous=False)
     assert response.json()["data"]["limits"]["max_chunks"] == 32
 
 
@@ -510,7 +510,7 @@ def test_continuous_selection_is_passed_to_the_service(api_client, preview_servi
     response = api_client.post("/api/v1/acquisition/preview/start", json=start_body(continuous=True))
     assert response.status_code == 200
     assert response.json()["data"]["continuous"] is True
-    assert preview_service.start_preview.call_args.kwargs["continuous"] is True
+    assert preview_service.start_preview.await_args.kwargs["continuous"] is True
 
 
 @pytest.mark.parametrize("changes", [
@@ -534,7 +534,7 @@ def test_capture_timeout_is_data_not_http_timeout(api_client, preview_service):
     data = response.json()["data"]
     assert data["reason"] == "timeout" and data["received"] == 0 and data["enqueued"] == 1
     assert data["last_enqueued_sequence"] == 1
-    preview_service.get_preview.assert_called_once_with(generation="generation", capture_id=None)
+    preview_service.get_preview.assert_awaited_once_with(generation="generation", capture_id=None)
 
 
 def test_missing_generation_is_invalid(api_client, preview_service):
@@ -549,7 +549,7 @@ def test_detail_keeps_real_rows_samples_and_exact_value_strings(api_client, prev
     data = response.json()["data"]
     assert data == preview_service.get_preview_chunk.return_value
     assert data["values"][1][2] is True
-    preview_service.get_preview_chunk.assert_called_once_with(7, generation="generation", capture_id="capture")
+    preview_service.get_preview_chunk.assert_awaited_once_with(7, generation="generation", capture_id="capture")
 
 
 @pytest.mark.parametrize("path,params", [

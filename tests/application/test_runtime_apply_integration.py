@@ -247,8 +247,8 @@ async def test_live_source_parameter_change_resumes_checkpoint_and_failed_candid
             prepared = engine.prepare_plugins(engine.applied_snapshot, ("acquisition",))
             await engine.start_module_for_configuration("acquisition", prepared)
             engine.acknowledge_configuration(prepared, modules=("acquisition",))
-        await asyncio.to_thread(container.acquisition_service.handle_connect, ConnectDataProviderCommand())
-        await asyncio.to_thread(container.acquisition_service.handle_start_stream, StartStreamCommand())
+        await container.acquisition_service.handle_connect(ConnectDataProviderCommand())
+        await container.acquisition_service.handle_start_stream(StartStreamCommand())
         await asyncio.sleep(.08)
         previous_generation = engine.generation
         source = profiles.repository.get_profile(bindings[0]['profile_id'])

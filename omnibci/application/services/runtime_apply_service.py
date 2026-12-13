@@ -104,16 +104,13 @@ class RuntimeApplyCoordinator:
             await self.engine.start_module_for_configuration(module, snapshot)
         self.engine.acknowledge_configuration(snapshot, modules=(module,))
         if action == "connect":
-            await call_service_async(
-                self.acquisition, "handle_connect_async", "handle_connect",
-                ConnectDataProviderCommand(), prepare_processing=False,
-            )
+            await self.acquisition.handle_connect(ConnectDataProviderCommand(), prepare_processing=False)
             return "connected"
         return "started"
 
     async def prepare_processing(self):
         """Optional input attachment has its own scope after source ownership settles."""
-        await call_service_async(self.acquisition, "prepare_processing_async", "prepare_processing")
+        await self.acquisition.prepare_processing()
 
     async def execute(self, stored, progress, *, operation_id):
         plan = stored.plan
@@ -405,9 +402,7 @@ class RuntimeApplyCoordinator:
         receipt = None
         if self.engine.is_module_running("acquisition"):
             progress("draining")
-            receipt = await call_service_async(
-                self.acquisition, "handle_stop_and_drain_async", "handle_stop_and_drain",
-            )
+            receipt = await self.acquisition.handle_stop_and_drain()
         if receipt is not None and (receipt.generation != snapshot_generation(before)
                 or receipt.engine_revision != snapshot_engine_revision(before)
                 or receipt.acquisition_revision != snapshot_module_revision(before, "acquisition")
@@ -447,9 +442,7 @@ class RuntimeApplyCoordinator:
     async def _restore_source(self, running: RuntimeSnapshot, state, checkpoint, *, require_live_resume=False):
         resumed_checkpoint = False
         if state.connected:
-            await call_service_async(
-                self.acquisition, "handle_connect_async", "handle_connect", ConnectDataProviderCommand(),
-            )
+            await self.acquisition.handle_connect(ConnectDataProviderCommand())
             if checkpoint is not None or require_live_resume:
                 current = await self._request(EventType.GetSourceCheckpoint, self._identity(running))
                 self._receipt(current, running)
@@ -469,9 +462,7 @@ class RuntimeApplyCoordinator:
 
     async def _resume_stream(self, state):
         if state.streaming:
-            await call_service_async(
-                self.acquisition, "handle_start_stream_async", "handle_start_stream", StartStreamCommand(),
-            )
+            await self.acquisition.handle_start_stream(StartStreamCommand())
 
     async def _rebuild_acquisition(self, stored, previous, progress):
         module = "acquisition"

@@ -34,82 +34,93 @@ def test_command_executor_is_required():
 
 
 class TestAcquisitionConnect:
-    def test_connect_dispatches_event(self, acquisition_service, mock_engine):
-        acquisition_service.handle_connect(ConnectDataProviderCommand())
+    @pytest.mark.asyncio
+    async def test_connect_dispatches_event(self, acquisition_service, mock_engine):
+        await acquisition_service.handle_connect(ConnectDataProviderCommand())
         events = [call.args[0].type for call in mock_engine.dispatch.call_args_list]
         assert events == [EventType.ConnectDataProvider, EventType.GetSourceMetadata]
 
-    def test_connect_does_not_guess_state(self, acquisition_service):
+    @pytest.mark.asyncio
+    async def test_connect_does_not_guess_state(self, acquisition_service):
         # Projection semantics: commands dispatch intent; only worker-reported
         # AcquisitionState events (on_acquisition_state) move the flags.
-        acquisition_service.handle_connect(ConnectDataProviderCommand())
+        await acquisition_service.handle_connect(ConnectDataProviderCommand())
         assert acquisition_service.handle_get_status(GetAcquisitionStatusQuery()).connected is False
 
-    def test_disconnect_dispatches_event(self, acquisition_service, mock_engine):
-        acquisition_service.handle_disconnect(DisconnectDataProviderCommand())
+    @pytest.mark.asyncio
+    async def test_disconnect_dispatches_event(self, acquisition_service, mock_engine):
+        await acquisition_service.handle_disconnect(DisconnectDataProviderCommand())
         event = mock_engine.dispatch.call_args[0][0]
         assert event.type == EventType.DisconnectDataProvider
 
 
 class TestAcquisitionStream:
-    def test_start_stream_dispatches_event(self, acquisition_service, mock_engine):
-        acquisition_service.handle_start_stream(StartStreamCommand())
+    @pytest.mark.asyncio
+    async def test_start_stream_dispatches_event(self, acquisition_service, mock_engine):
+        await acquisition_service.handle_start_stream(StartStreamCommand())
         assert [item.args[0].type for item in mock_engine.dispatch.call_args_list] == [
             EventType.GetSourceMetadata, EventType.StartStream,
         ]
 
-    def test_start_stream_does_not_guess_state(self, acquisition_service):
-        acquisition_service.handle_start_stream(StartStreamCommand())
+    @pytest.mark.asyncio
+    async def test_start_stream_does_not_guess_state(self, acquisition_service):
+        await acquisition_service.handle_start_stream(StartStreamCommand())
         assert acquisition_service.handle_get_status(GetAcquisitionStatusQuery()).streaming is False
 
-    def test_stop_stream_waits_for_processing_drain(self):
+    @pytest.mark.asyncio
+    async def test_stop_stream_waits_for_processing_drain(self):
         executor = MagicMock()
         receipt = StreamDrainReceipt("generation", "revision", 3, 2, False)
         executor.request.return_value = CommandResult("stop", "StopAndDrain", True, data=receipt.to_dict())
         service = AcquisitionAppService(executor)
-        service.handle_stop_stream(StopStreamCommand())
+        await service.handle_stop_stream(StopStreamCommand())
         executor.request.assert_called_once_with(EventType.StopAndDrain, timeout_s=None)
 
-    def test_stop_stream_rejects_missing_drain_evidence(self):
+    @pytest.mark.asyncio
+    async def test_stop_stream_rejects_missing_drain_evidence(self):
         executor = MagicMock()
         executor.request.return_value = CommandResult("stop", "StopAndDrain", True)
         service = AcquisitionAppService(executor)
         with pytest.raises(RuntimeError, match="valid stream drain evidence"):
-            service.handle_stop_stream(StopStreamCommand())
+            await service.handle_stop_stream(StopStreamCommand())
 
-    def test_source_start_does_not_require_processing_receipt(self):
+    @pytest.mark.asyncio
+    async def test_source_start_does_not_require_processing_receipt(self):
         executor = MagicMock()
         executor.request.return_value = CommandResult("drain", "StopAndDrain", True,
             data=StreamDrainReceipt(None, None, -1, 0, False).to_dict())
         service = AcquisitionAppService(executor)
         receipt = {"connection_id": "connection"}
         service.set_signal_preparer(lambda: receipt)
-        service.handle_start_stream(StartStreamCommand())
+        await service.handle_start_stream(StartStreamCommand())
         assert executor.request.call_args_list == [
             call(EventType.GetSourceMetadata, {"refresh": True}, timeout_s=5.0), call(EventType.StartStream, None),
         ]
 
-    def test_start_during_streaming_keeps_the_current_epoch(self):
+    @pytest.mark.asyncio
+    async def test_start_during_streaming_keeps_the_current_epoch(self):
         executor = MagicMock()
         service = AcquisitionAppService(executor)
         service.on_acquisition_state(Event(EventType.AcquisitionState, AcquisitionSnapshot(True, True)))
-        service.handle_start_stream(StartStreamCommand())
+        await service.handle_start_stream(StartStreamCommand())
         assert executor.request.call_args_list[-1] == call(EventType.StartStream, None)
         assert all(item.args[0] != EventType.StopAndDrain for item in executor.request.call_args_list)
 
-    def test_source_read_failure_is_still_reported(self):
+    @pytest.mark.asyncio
+    async def test_source_read_failure_is_still_reported(self):
         executor = MagicMock()
         executor.request.side_effect = RuntimeError("source unavailable")
         service = AcquisitionAppService(executor)
         with pytest.raises(RuntimeError, match="source unavailable"):
-            service.handle_start_stream(StartStreamCommand())
+            await service.handle_start_stream(StartStreamCommand())
         assert executor.request.call_args_list[-1] == call(EventType.StartStream, None)
 
-    def test_failed_processing_preparation_does_not_block_source(self):
+    @pytest.mark.asyncio
+    async def test_failed_processing_preparation_does_not_block_source(self):
         executor = MagicMock()
         service = AcquisitionAppService(executor)
         service.set_signal_preparer(MagicMock(side_effect=ValueError("Missing C3")))
-        service.handle_start_stream(StartStreamCommand())
+        await service.handle_start_stream(StartStreamCommand())
         assert executor.request.call_args_list[-1] == call(EventType.StartStream, None)
         assert all(item.args[0] != EventType.StopAndDrain for item in executor.request.call_args_list)
 
@@ -159,13 +170,14 @@ class TestAcquisitionStatus:
         assert result.connected is False
         assert result.streaming is False
 
-    def test_metadata_is_confirmed_then_invalidated_on_disconnect(self):
+    @pytest.mark.asyncio
+    async def test_metadata_is_confirmed_then_invalidated_on_disconnect(self):
         from omnibci.domain.signal_info import ChannelDescriptor, SignalInfo
         metadata = source_descriptor(SourceObservation(native_text="native", signal_info=SignalInfo(sample_rate=250, channels=(ChannelDescriptor("C3", index=0, channel_id="channel-0"),)), native_event="final-row", provenance="device-reported"), source_id="test", connection_id="connection")
         executor = MagicMock()
         executor.request.return_value.data = _metadata_response(metadata)
         service = AcquisitionAppService(executor)
-        result = service.get_metadata(refresh=True)
+        result = await service.get_metadata(refresh=True)
         assert {key: result[key] for key in ("source_id", "connection_id", "metadata", "descriptor")} == {
             key: _metadata_response(metadata)[key]
             for key in ("source_id", "connection_id", "metadata", "descriptor")}
@@ -219,14 +231,15 @@ def _metadata_service():
     return service, executor, provider, binding, metadata, response
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("raw", [
     "", "Test amplifier\r\n  Vendor field: <unknown /> & value\n",
     '{"sample_rate": 999, "channel_count": 99, "provenance": "vendor-text"}',
 ])
-def test_metadata_preserves_opaque_plugin_text_and_exposes_acquisition_descriptor(raw):
+async def test_metadata_preserves_opaque_plugin_text_and_exposes_acquisition_descriptor(raw):
     service, executor, provider, _, metadata, response = _metadata_service()
     response["metadata"] = raw
-    value = service.get_metadata(refresh=True)
+    value = await service.get_metadata(refresh=True)
     assert value == {
         **{key: response[key] for key in ("source_id", "connection_id", "metadata", "descriptor")},
         "comparison": {"status": "matched", "sample_rate": {"expected": 250, "actual": 250},
@@ -246,10 +259,11 @@ def test_metadata_preserves_opaque_plugin_text_and_exposes_acquisition_descripto
     executor.request.assert_called_once_with(EventType.GetSourceMetadata, {"refresh": True}, timeout_s=5.0)
 
 
-def test_cached_signal_metadata_belongs_to_the_running_acquisition_binding():
+@pytest.mark.asyncio
+async def test_cached_signal_metadata_belongs_to_the_running_acquisition_binding():
     from dataclasses import replace
     service, _, _, binding, metadata, _ = _metadata_service()
-    service.get_metadata()
+    await service.get_metadata()
     assert service.cached_descriptor_for(binding.to_dict()) == deepcopy(metadata)
     other_profile = replace(binding, profile_id="00000000-0000-0000-0000-000000000002")
     assert service.cached_descriptor_for(other_profile.to_dict()) == deepcopy(metadata)
@@ -260,12 +274,13 @@ def test_cached_signal_metadata_belongs_to_the_running_acquisition_binding():
     assert service.cached_descriptor_for(replace(binding, profile_revision=2).to_dict()) == deepcopy(metadata)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("invalidation", ["disconnect", "reset", "worker-disconnect", "failed-read"])
-def test_raw_and_signal_metadata_are_cleared_with_the_connection(invalidation):
+async def test_raw_and_signal_metadata_are_cleared_with_the_connection(invalidation):
     service, executor, _, binding, _, _ = _metadata_service()
-    service.get_metadata()
+    await service.get_metadata()
     if invalidation == "disconnect":
-        service.handle_disconnect(DisconnectDataProviderCommand())
+        await service.handle_disconnect(DisconnectDataProviderCommand())
     elif invalidation == "reset":
         service.reset()
     elif invalidation == "worker-disconnect":
@@ -273,38 +288,45 @@ def test_raw_and_signal_metadata_are_cleared_with_the_connection(invalidation):
     else:
         executor.request.side_effect = RuntimeError("Metadata unavailable")
         with pytest.raises(RuntimeError, match="unavailable"):
-            service.get_metadata()
+            await service.get_metadata()
     assert service.cached_descriptor_for(binding.to_dict()) is None
     assert service.observe().raw_metadata is None
     assert service.handle_get_status(GetAcquisitionStatusQuery()).metadata_available is False
 
 
-def test_raw_metadata_remains_available_when_processing_cannot_normalize_it():
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_raw_metadata_remains_available_when_processing_cannot_normalize_it(mode):
+    import asyncio
     from omnibci.application.services.command_result_service import CommandRejectedError
     service, _, _, _, _, response = _metadata_service()
     response["descriptor"] = None
     response["descriptor_error"] = "Source does not report a sample rate"
-    result = service.get_metadata()
+    result = await service.get_metadata()
     assert result["metadata"] == response["metadata"]
     assert result["comparison"] is None
     assert service.handle_get_status(GetAcquisitionStatusQuery()).metadata_available is True
     with pytest.raises(CommandRejectedError, match="sample rate") as rejected:
-        service.get_descriptor()
+        if mode == "sync":
+            await asyncio.to_thread(service.get_descriptor)
+        else:
+            await service.get_descriptor_async()
     assert rejected.value.result.error_code == "INVALID_ACQUISITION_DESCRIPTOR"
     assert service.observe().raw_metadata["metadata"] == response["metadata"]
     assert service.cached_descriptor is None
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("raw", [
     "sample_rate: 1000\nchannel_count: 64\nprovenance: device-reported",
     '{"sample_rate": 1000, "channel_count": 64, "provenance": "device-reported"}',
 ])
-def test_status_does_not_extract_dimensions_or_provenance_from_metadata_text(raw):
+async def test_status_does_not_extract_dimensions_or_provenance_from_metadata_text(raw):
     service, _, _, _, _, response = _metadata_service()
     response["descriptor"] = None
     response["descriptor_error"] = "Source does not describe signal rows"
     response["metadata"] = raw
-    service.get_metadata()
+    await service.get_metadata()
     status = service.handle_get_status(GetAcquisitionStatusQuery())
     assert status.sample_rate is None
     assert status.channel_count is None
@@ -312,11 +334,12 @@ def test_status_does_not_extract_dimensions_or_provenance_from_metadata_text(raw
     assert status.metadata_available is True
 
 
-def test_status_does_not_present_configuration_metadata_as_device_dimensions():
+@pytest.mark.asyncio
+async def test_status_does_not_present_configuration_metadata_as_device_dimensions():
     service, _, _, _, _, response = _metadata_service()
     response["descriptor"]["provenance"] = "user-declared"
     response["metadata"] = "This source does not support querying metadata."
-    service.get_metadata()
+    await service.get_metadata()
     status = service.handle_get_status(GetAcquisitionStatusQuery())
     assert status.sample_rate is None
     assert status.channel_count is None
@@ -329,9 +352,10 @@ def test_processing_receives_only_normalized_signal_metadata():
     assert service.get_descriptor() == deepcopy(metadata)
 
 
-def test_reconnect_changes_status_identity_and_invalidates_previous_connection_metadata():
+@pytest.mark.asyncio
+async def test_reconnect_changes_status_identity_and_invalidates_previous_connection_metadata():
     service, _, _, binding, _, _ = _metadata_service()
-    service.get_metadata()
+    await service.get_metadata()
     assert service.handle_get_status(GetAcquisitionStatusQuery()).connection_id == "connection"
     service.on_acquisition_state(Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "connection")))
     assert service.cached_descriptor_for(binding.to_dict()) is not None
@@ -346,31 +370,34 @@ def test_reconnect_changes_status_identity_and_invalidates_previous_connection_m
     assert service.handle_get_status(GetAcquisitionStatusQuery()).connection_id is None
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", [
     {"metadata": []}, {"metadata": {"sample_rate": 250}}, {"metadata": None},
     {"connection_id": ""}, {"source_id": None}, {"descriptor_error": []},
     {"descriptor": {"invalid": True}},
 ])
-def test_invalid_worker_metadata_is_rejected(change):
+async def test_invalid_worker_metadata_is_rejected(change):
     service, _, _, _, _, response = _metadata_service()
     response.update(change)
     with pytest.raises(RuntimeError, match="invalid acquisition"):
-        service.get_metadata()
+        await service.get_metadata()
     assert service.cached_descriptor is None
     assert service.observe().raw_metadata is None
 
 
-def test_signal_metadata_must_match_the_raw_metadata_connection():
+@pytest.mark.asyncio
+async def test_signal_metadata_must_match_the_raw_metadata_connection():
     service, _, _, _, _, response = _metadata_service()
     response["descriptor"]["connection_id"] = "stale"
     with pytest.raises(RuntimeError, match="different source connection"):
-        service.get_metadata()
+        await service.get_metadata()
     assert service.cached_descriptor is None
 
 
-def test_connect_captures_metadata_for_later_processing_without_starting_stream():
+@pytest.mark.asyncio
+async def test_connect_captures_metadata_for_later_processing_without_starting_stream():
     service, executor, provider, *_ = _metadata_service()
-    service.handle_connect(ConnectDataProviderCommand())
+    await service.handle_connect(ConnectDataProviderCommand())
     assert executor.request.call_args_list == [
         call(EventType.ConnectDataProvider, None),
         call(EventType.GetSourceMetadata, {"refresh": True}, timeout_s=5.0),
@@ -380,13 +407,14 @@ def test_connect_captures_metadata_for_later_processing_without_starting_stream(
     assert not service.is_streaming
 
 
-def test_metadata_comparison_uses_the_pinned_profile_without_replacing_its_expectations():
+@pytest.mark.asyncio
+async def test_metadata_comparison_uses_the_pinned_profile_without_replacing_its_expectations():
     from dataclasses import replace
     service, _, provider, binding, _, response = _metadata_service()
     changed = replace(binding, parameters={"sample_rate": 1000, "channel_count": 65}).to_dict()
     provider.return_value = changed
     response["metadata"] = '{"sample_rate": 1000, "channel_count": 65}'
-    result = service.get_metadata()
+    result = await service.get_metadata()
     assert result["comparison"] == {
         "status": "mismatched",
         "sample_rate": {"expected": 1000, "actual": 250},
@@ -397,10 +425,11 @@ def test_metadata_comparison_uses_the_pinned_profile_without_replacing_its_expec
     assert service.observe().raw_metadata["comparison"]["sample_rate"]["expected"] == 1000
 
 
-def test_scan45_declared_dimensions_are_not_presented_as_a_verified_match():
+@pytest.mark.asyncio
+async def test_scan45_declared_dimensions_are_not_presented_as_a_verified_match():
     service, _, _, _, _, response = _metadata_service()
     response["descriptor"]["provenance"] = "user-declared"
-    assert service.get_metadata()["comparison"]["status"] == "unverified"
+    assert (await service.get_metadata())["comparison"]["status"] == "unverified"
 
 
 def _checkpoint(resource="input", revision="content-1", cursor=100):
@@ -681,7 +710,7 @@ async def test_async_connect_captures_descriptor_updates_status_and_prepares_pro
     executor.on_command = on_command
     service.set_signal_preparer(lambda: None, async_callback=prepare_async)
 
-    await service.handle_connect_async(ConnectDataProviderCommand())
+    await service.handle_connect(ConnectDataProviderCommand())
 
     assert [event for event, _, _ in calls] == [EventType.ConnectDataProvider, EventType.GetSourceMetadata]
     assert calls[1][1] == {"refresh": True}
@@ -699,7 +728,7 @@ async def test_async_connect_captures_descriptor_updates_status_and_prepares_pro
     assert notifications
 
     preparer_observations.clear()
-    await service.handle_connect_async(ConnectDataProviderCommand(), prepare_processing=False)
+    await service.handle_connect(ConnectDataProviderCommand(), prepare_processing=False)
     assert preparer_observations == []
 
 
@@ -723,7 +752,7 @@ async def test_async_descriptor_and_metadata_lookup_preserve_copies_and_reject_m
     assert service.cached_descriptor_for(binding.to_dict()) == deepcopy(metadata)
     assert notifications
 
-    raw = await service.get_metadata_async(refresh=True)
+    raw = await service.get_metadata(refresh=True)
     assert calls[-1] == (EventType.GetSourceMetadata, {"refresh": True}, 5.0)
     assert raw["connection_id"] == "conn-1"
     raw["descriptor"]["channels"][0]["name"] = "mutated-again"
@@ -791,7 +820,7 @@ async def test_async_disconnect_clears_metadata_before_dispatch_and_accepts_work
     executor.on_command = on_command
     notifications.clear()
 
-    await service.handle_disconnect_async(DisconnectDataProviderCommand())
+    await service.handle_disconnect(DisconnectDataProviderCommand())
 
     assert calls[-1][0] is EventType.DisconnectDataProvider
     assert observed_during_disconnect == {
@@ -876,7 +905,7 @@ async def test_stale_metadata_reply_never_restores_old_connection_async(interrup
         return CommandResult("meta-a", "GetSourceMetadata", True, data=deepcopy(response_a))
 
     executor.request_async = slow_request_async
-    task = asyncio.create_task(service.get_metadata_async(refresh=True))
+    task = asyncio.create_task(service.get_metadata(refresh=True))
     await asyncio.wait_for(entered.wait(), timeout=2.0)
 
     if interruption == "reconnect":
@@ -1069,7 +1098,7 @@ async def test_same_generation_engine_owner_guard_rejects_stale_metadata_and_kee
         return CommandResult("meta-a", "GetSourceMetadata", True, data=deepcopy(response_a))
 
     executor.request_async = slow_request_async
-    task = asyncio.create_task(service.get_metadata_async(refresh=True))
+    task = asyncio.create_task(service.get_metadata(refresh=True))
     await asyncio.wait_for(entered.wait(), timeout=2.0)
 
     # Same generation, new acquisition binding acknowledged under engine._configuration_lock.
@@ -1127,7 +1156,7 @@ async def test_same_generation_engine_owner_guard_rejects_stale_metadata_and_kee
 
     def run_pub():
         try:
-            service.get_metadata(refresh=True)
+            asyncio.run(service.get_metadata(refresh=True))
         except BaseException as exc:
             pub_errors.append(exc)
 
@@ -1162,7 +1191,7 @@ async def test_same_generation_engine_owner_guard_rejects_stale_metadata_and_kee
         return deepcopy(binding_a)
 
     slow_service.set_metadata_binding(blocking_provider)
-    worker = Thread(target=lambda: slow_service.get_metadata(refresh=True))
+    worker = Thread(target=lambda: asyncio.run(slow_service.get_metadata(refresh=True)))
     worker.start()
     try:
         assert provider_entered.wait(timeout=2.0)
