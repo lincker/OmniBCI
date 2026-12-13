@@ -1,6 +1,6 @@
 # OmniBCI System Architecture
 
-Updated: 2026-12-01.
+Updated: 2026-12-13.
 
 This document describes the **current implemented architecture** of OmniBCI across its Python backend, multi-process real-time runtime, IPC protocols, plugin system, React web console, and Electron desktop application.
 
@@ -184,6 +184,94 @@ OmniBCI isolates GIL-heavy numerical processing, native OpenGL windowing, blocki
   - `CommandDeliveryError(execution_unknown=False)` (unsent queued frame), and
   - `CommandDeliveryError(execution_unknown=True)` / `CommandTimeoutError` (triggers quarantine on output modules).
   - For dispatched stimulation trials, `StimulationAppService.request_async()` hands command admission and `_commands_lock` ownership to a shielded service-owned task so client HTTP cancellation cannot drop pending receipt tracking or admit a second `StartStimTrial` before the first command either completes or times out into quarantine.
+
+### 4.4 Lock Ownership, Acquisition Order, Callback Threads & Worker Waits
+
+This section records the implemented synchronization baseline across `omnibci/application/` and `omnibci/bootstrap.py` prior to Phase 1 async lock unification.
+
+#### Target Synchronization Rules vs. Implemented Baseline Exceptions
+
+1. **Logical reservations and async locks may span `await`:**
+   - `RuntimeAdmission.reserve_command()` and `reserve_transition()` register opaque owner tokens in `_owners` under `_lock`; entering the corresponding context managers (`command()`, `transition()`, `stop_transition()`, `stop_transition_sync()`) binds that owner token to the `ContextVar` for nested-scope enforcement without holding an OS thread mutex across an `await` or worker wait.
+   - `AsyncSyncRLock` uses an internal `RLock` + `Condition` for state transitions only, tracking logical task/thread or explicit `op_owner` ownership across `await` / worker waits.
+   - Plain `asyncio.Lock` serializes coroutines on one event loop without owner-token tracking or re-entrancy.
+2. **Thread mutexes should remain short and non-awaiting (with documented baseline exceptions):**
+   - Short `threading.Lock` / `threading.RLock` guards must never span an `await`, a `CommandResultBroker` worker wait, or an OS process join.
+   - **Implemented baseline exceptions (preserved in Step 1.1a):**
+     - `ConfigurationService._server_lock` spans synchronous repository reads and writes (`read_server()`, `save_server()`).
+     - `RuntimeConfigurationService._lock` (nested inside `package_references_lock`) spans plan resolution/validation, queuing, and `_notify_state_changed()` in `submit()`, and spans optional `profiles.get_engine()` lookup, queuing, and `_notify_state_changed()` in `execute_current()` (while `execute_current()` defers module validation and plan preparation until after releasing both locks).
+     - `ManagedOutputProcessManager._lifecycle_lock` (infrastructure, queried indirectly by `OutputSession.process_alive` / `current_paradigm` / `current_effector`) can span child process startup/stop joins.
+3. **Listeners should run outside state guards (with documented baseline exceptions):**
+   - `_notify_state_changed()` and `RuntimeStateProjection.request_refresh()` are intended to run after releasing short state locks and must never block the notifying thread.
+   - **Implemented baseline exceptions (preserved in Step 1.1a):**
+     - `AcquisitionAppService._apply_metadata_result()` calls `_notify_state_changed()` while holding `lifecycle_lock` and before assigning `_descriptor_owner` and `_connection_id`.
+     - `SignalSetupService.prepare*()` (success and failure paths) and `detach*()` (via `reset()`) call `_notify_state_changed()` while `_input_lock` remains held.
+     - `RuntimeConfigurationService.submit()` and `execute_current()` call `_notify_state_changed()` while holding `package_references_lock` and `_lock`.
+     - `ActuationAppService._clear()` holds `_state_lock` around `super()._clear()`, which calls `_notify_state_changed()`.
+     - `ActuationAppService.on_actuation_fault()` calls `self._admission.quarantine()` (which invokes admission state listeners) while holding `_state_lock`.
+
+#### Application & Bootstrap Lock Inventory
+
+| Owner & Lock | Primitive | Protected State & Scope | Spans Worker / I/O Wait? |
+| --- | --- | --- | --- |
+| `RuntimeAdmission._lock` ([runtime_admission.py](../omnibci/application/runtime_admission.py)) | `RLock` + `Condition` | `_owners`, `_stopping`, `_quarantine`, `_waiters`, `_state_listeners` | Mutex: **No** (short). Opaque owner reservations registered in `_owners` and bound to `ContextVar` on context entry span `await` / worker waits. |
+| `NeuroEngineService._lifecycle_lock` ([engine_service.py](../omnibci/application/services/engine_service.py)) | `asyncio.Lock` | Serializes **foundation** Engine start, stop, rebuild, and `runtime_transition()` only when admission owns the complete `"engine"` scope. Individual module starts/stops use scoped `RuntimeAdmission` plus infrastructure-level `NeuroEngine._module_locks[module]` ([engine.py](../omnibci/infrastructure/neuroengine/engine.py)). | **Yes** (foundation worker spawn/teardown). |
+| `NeuroEngineService._configuration_lock` ([engine_service.py](../omnibci/application/services/engine_service.py)) | `RLock` | `_applied_snapshot`, `_state_listeners`, and transition-fenced snapshot publication (initial `_graph_snapshot` assignment during startup occurs under `_lifecycle_lock` outside `_configuration_lock`). | **No**. |
+| `AcquisitionAppService.lifecycle_lock` ([acquisition_service.py](../omnibci/application/services/acquisition_service.py)) | `AsyncSyncRLock` (internal `RLock` + `Condition`, task/thread/token owner) | Serializes acquisition worker commands (`ConnectDataProvider`, `DisconnectDataProvider`, `StopAndDrain`, `GetSourceMetadata`, preview commands); currently also entered synchronously by `cached_descriptor_for()` and `SignalSetupService._detach_input()`, and asynchronously by `_detach_input_async()`. Currently `on_acquisition_state()`, `reset()`, and `handle_get_status()` bypass `lifecycle_lock`, and `_apply_metadata_result()` notifies listeners before setting `_descriptor_owner` and `_connection_id`. | **Yes** (worker command waits). |
+| `SignalSetupService._input_lock` ([signal_setup_service.py](../omnibci/application/services/signal_setup_service.py)) | `AsyncSyncRLock` | Serializes `prepare*` and `detach*`; currently relies on re-entrancy because `_prepare*()` invokes `detach*()` while holding `_input_lock`. | **Yes** (worker command waits). |
+| `OutputSession._state_lock` ([output_session.py](../omnibci/application/services/output_session.py)) | `RLock` | `_snapshot`, `_enabled`, `_state_listeners`, and `ActuationAppService` fault/state/telemetry fields; released before `process_alive` / `is_connected` checks (except nested listener paths in `ActuationAppService._clear()` and `on_actuation_fault()`). | **No**. |
+| `StimulationAppService._commands_lock` ([stimulation_service.py](../omnibci/application/services/stimulation_service.py)) | `AsyncSyncRLock` | Serializes dispatched stimulation commands (`StartStimTrial`, etc.); in `request_async()`, explicit `op_owner` ownership is handed off to a shielded task. | **Yes** (peer command waits). |
+| `CommandResultBroker._lock` ([command_result_service.py](../omnibci/application/services/command_result_service.py)) | `Lock` | `_pending` correlated waiter map. | **No** (never held while waiting or dispatching). |
+| `RuntimeConfigurationService._lock` ([runtime_configuration_service.py](../omnibci/application/services/runtime_configuration_service.py)) | `RLock` | Planned/active configuration operation records and listeners. `_plan()` stores plans under `_lock` alone; `submit()` nests `package_references_lock -> _lock` across plan resolution/validation, queuing, and `_notify_state_changed()`; `execute_current()` nests `package_references_lock -> _lock` across queuing, optional `get_engine()` check, and `_notify_state_changed()`, then validates and prepares plans after releasing both locks. | **Sync repository I/O** (in `submit()` plan resolution and `execute_current()` `get_engine()` check). |
+| `ConfigurationService._server_lock` ([service.py](../omnibci/application/configuration/service.py)) | `RLock` | Active startup server settings and `_change_listeners`. | **Sync repository I/O** (`read_server()` / `save_server()`). |
+| `ResultsService._lock` ([results_service.py](../omnibci/application/services/results_service.py)) | `RLock` | Bounded in-memory trials/epochs deques and generation watermark. | **No**. |
+| `ServerShutdownService._lock` ([shutdown_service.py](../omnibci/application/services/shutdown_service.py)) | `asyncio.Lock` | Single shutdown sequence coordination. | **Yes** (async service stops). |
+| `RuntimeStateProjection._refresh_lock` & `_signal_lock` ([runtime_state_projection.py](../omnibci/application/services/runtime_state_projection.py)) | `Lock`, `Lock` | `_refresh_lock` serializes `_collect_state()` and monotonic `_revision` updates across both `publish_loop()` (`asyncio.to_thread()`) and synchronous `GET /api/v1/runtime/snapshot` (FastAPI AnyIO worker pool). `_signal_lock` guards loop wakeup coalescing. | `_signal_lock`: **No**. `_refresh_lock`: reads TOML repositories and status slices, and can currently wait behind `AcquisitionAppService.lifecycle_lock` (worker commands) and `ManagedOutputProcessManager._lifecycle_lock` (child joins). |
+| `AppContainer._lifecycle_lock`, `_release_lock`, `_process_lock`, and `package_references_lock` ([bootstrap.py](../omnibci/bootstrap.py)) | `RLock`, `Lock`, `Lock`, `RLock` | `_lifecycle_lock` fences container startup/stop; `_release_lock` guards controller-lock teardown and encloses `_process_lock` (process-wide single-server slot); `package_references_lock` guards plugin package reference checks, preparation, and pinning. | `_process_lock`: **No** (in-memory only). `_release_lock`: **Sync file I/O** (controller lock-file unlocking and descriptor closure). `_lifecycle_lock`: sync I/O via `to_thread` in `start_async()`/`stop()`. `package_references_lock`: sync file I/O (can execute synchronously on async control paths such as `OutputSession._prepare_async()` and `RuntimeApplyCoordinator`). |
+
+#### Admission, Service Lock, and Worker Wait Paths
+
+Control operations do **not** share one uniform lock chain; each path follows its own verified sequence:
+
+1. **Acquisition connect vs. stream start (`AcquisitionAppService`):**
+   - `handle_connect*()`: enters local `"acquisition"` command admission -> `AcquisitionAppService.lifecycle_lock` -> `ConnectDataProvider` wait -> **releases both local guards** -> `_capture_descriptor*()` -> optional `prepare_processing*()` when `prepare_processing=True` (acquires `"processing"` admission and `SignalSetupService._input_lock`).
+   - `handle_start_stream*()`: runs `_capture_descriptor*()` **first** -> enters local `"acquisition"` command admission -> `AcquisitionAppService.lifecycle_lock` -> `StartStream` wait -> releases both local guards -> optional `prepare_processing*()` when `prepare_processing=True`.
+   - **Deferred REST paths vs. enclosing multi-module apply paths:** Because `RuntimeAdmission._nested()` rejects nested `"processing"` admission inside an `"acquisition"`-only transition, both production REST paths explicitly pass `prepare_processing=False` and run `prepare_processing*()` **after** releasing acquisition ownership:
+     - Connect (`POST /api/v1/acquisition/connect`): `RuntimeApplyCoordinator.execute_current_action()` invokes `handle_connect*(..., prepare_processing=False)` inside `RuntimeConfigurationService._execute_current()`'s `transition(scopes)` block, and `executor.prepare_processing()` runs only after exiting that transition ([runtime_apply_service.py](../omnibci/application/services/runtime_apply_service.py), [runtime_configuration_service.py](../omnibci/application/services/runtime_configuration_service.py)).
+     - Stream start (`POST /api/v1/acquisition/stream/start` -> `NeuroEngineService.start_reading()`): invokes `handle_start_stream*(..., prepare_processing=False)` inside `_owned_lifecycle("read", "acquisition", ...)` and defers `prepare_processing*()` to `after_transition`, after the `"acquisition"` transition reservation is released ([engine_service.py](../omnibci/application/services/engine_service.py)).
+   - By contrast, `RuntimeApplyCoordinator._restore_source()` and `_resume_stream()` call `handle_connect*()` / `handle_start_stream*()` with the default `prepare_processing=True` inside an enclosing multi-module transition (`"engine"` or `("acquisition", "processing")`) that already owns both scopes across the nested calls.
+2. **Acquisition disconnect, stream stop, and direct drain (`AcquisitionAppService`):**
+   - `handle_disconnect*()`: acquires `RuntimeAdmission.stop_transition_sync("acquisition")` (sync) / `stop_transition("acquisition")` (async) -> `AcquisitionAppService.lifecycle_lock` -> clears metadata before dispatch -> `DisconnectDataProvider` broker wait.
+   - `handle_stop_stream*()`: acquires `RuntimeAdmission.stop_transition_sync(("acquisition", "processing"))` (sync) / `stop_transition(("acquisition", "processing"))` (async) -> `handle_stop_and_drain*()` -> `AcquisitionAppService.lifecycle_lock` -> `StopAndDrain` broker wait.
+   - Direct `handle_stop_and_drain*()` callers enter `@admitted(scopes="acquisition", recovery=True)` -> `AcquisitionAppService.lifecycle_lock` -> `StopAndDrain` broker wait.
+3. **Descriptor lookup (`get_descriptor*` / `get_metadata*`):**
+   `@admitted(scopes=())` -> `AcquisitionAppService.lifecycle_lock` -> `GetSourceMetadata` broker wait (no `"acquisition"` or `"processing"` admission is acquired here unless inherited from an outer caller).
+4. **Signal detach (`SignalSetupService.detach*` / `_detach_input*`):**
+   `@admitted(scopes="processing", recovery=True)` -> `SignalSetupService._input_lock` -> `AcquisitionAppService.lifecycle_lock` (acquired synchronously in `_detach_input()`, asynchronously in `_detach_input_async()`) -> `DetachProcessingInput` or `ResetProcessingInput` broker wait.
+5. **Signal preparation & attachment (`SignalSetupService.prepare*`):**
+   `@admitted(scopes="processing")` -> `SignalSetupService._input_lock` -> acquires/releases `AcquisitionAppService.lifecycle_lock` during `get_descriptor*()` (and during optional `detach*()` re-entering `_input_lock`) -> runs `PrepareSignalProcessing` and `AttachProcessingInput` broker waits under `_input_lock` **alone** (without holding `AcquisitionAppService.lifecycle_lock`).
+6. **Acquisition preview (`start_preview*` vs. `get_preview*` / `get_preview_chunk*`):**
+   - `start_preview*()`: `@admitted(scopes="acquisition")` -> `AcquisitionAppService.lifecycle_lock` -> `StartAcquisitionPreview` broker wait.
+   - `get_preview*()` / `get_preview_chunk*()`: acquires `AcquisitionAppService.lifecycle_lock` directly (no `"acquisition"` scope wrapper) -> enters the broker's `@admitted(scopes=())` -> `GetAcquisitionPreview` broker wait.
+7. **Checkpoint commands (`RuntimeApplyCoordinator`):**
+   `GetSourceCheckpoint` and `RestoreSourceCheckpoint` dispatch directly through `RuntimeApplyCoordinator`'s `CommandResultBroker` under the enclosing apply transition without acquiring `AcquisitionAppService.lifecycle_lock`.
+8. **Documented exception — `StimulationAppService.request` / `request_async`:**
+   Acquires `StimulationAppService._commands_lock` **before** `RuntimeAdmission.command(STIMULATION_PEER)` / `reserve_command(STIMULATION_PEER)` -> `CommandResultBroker` peer wait.
+   - This does not deadlock with stop paths because synchronous `StimulationAppService.stop()` uses `RuntimeAdmission.stop_transition_sync(STIMULATION_PEER)` and asynchronous `stop_async()` uses `RuntimeAdmission.stop_transition(STIMULATION_PEER)`, neither of which acquires `_commands_lock`. Stop transitions close new admission and wait for active `"stimulation"` command reservations to drain while `_commands_lock` serializes competing `request*()` callers.
+   - In `request_async()`, both `_commands_lock` (`op_owner`) and the admission reservation are transferred to a shielded background task (`asyncio.shield(task)`), with an `entered` guard in the done callback ensuring zero leaked locks or reservations if cancelled before task entry. Concurrent `request_async` + `stop_async` and cancellation cleanup must be tested before altering this handoff or lock order.
+9. **Runtime projection (`RuntimeStateProjection.snapshot()` / `refresh()`):**
+   - Entered from two separate execution paths: `publish_loop()` via `asyncio.to_thread()`, and synchronous `GET /api/v1/runtime/snapshot` ([runtime_config.py](../omnibci/presentation/routers/runtime_config.py)) via FastAPI's AnyIO worker pool.
+   - Acquires `_refresh_lock` and reads status slices (`_configuration_lock`, `_state_lock`, `RuntimeConfigurationService._lock`, plus currently `AcquisitionAppService.lifecycle_lock` via `SignalSetupService.read() -> cached_descriptor_for()` and `ManagedOutputProcessManager._lifecycle_lock` via `OutputSession.process_alive` / `current_paradigm` / `current_effector`).
+   - Never enters blocking `RuntimeAdmission` transitions (output status queries perform only non-blocking `command` / `requires_recovery` probes), but `StimulationAppService.status()` and `ActuationAppService.status()` can observe an exited managed child via inherited `_observe_managed_exit()`, conditionally quarantining the module and scheduling a refresh notification.
+
+#### Callback Threads & Worker Wait Boundaries
+
+| Callback Thread | Entry Points Invoked | Concurrency Contract |
+| --- | --- | --- |
+| **`neuro-engine` thread** (`NeuroEngine` EventBus consumer & liveness monitor loop) | EventBus: `CommandResultBroker.on_result`, `ResultsService.on_trial_completed` / `on_epoch_processed`, `AcquisitionAppService.on_acquisition_state`, `SignalSetupService.on_input_fault`, `ActuationAppService.on_trial_completed`, `StimulationAppService.on_trial_completed`, `ResultsBroadcaster.on_trial_completed`. Liveness monitor loop (outside EventBus dispatch): `NeuroEngineService._on_unexpected_module_exit` | Strictly synchronous and non-blocking: update in-memory state under short locks, signal broker waiters, and call `RuntimeStateProjection.request_refresh()` (which wakes the main loop via `loop.call_soon_threadsafe`). Never await, wait on workers, or acquire `AsyncSyncRLock`. |
+| **`OmniBCI-IPC` thread** (`IpcRuntime` EventBus, `PeerGateway`, & scheduled `forward_to_peer` callbacks) | Output `CommandResultBroker.on_result` / `notify_state_changed`, `OutputSession.on_peer_delivery_fault`, `ActuationAppService.on_actuation_ack` / `on_actuation_fault` / `on_actuation_state`, `ResultsBroadcaster.on_stimulation_ack` / `on_actuation_telemetry`, deferred Actuation `eligible()` checks in `IpcRuntime.forward_to_peer()`, and `RuntimeStateProjection.request_refresh` | Same non-blocking contract as `neuro-engine` (note baseline nested lock exception in `ActuationAppService.on_actuation_fault()`). |
+| **Managed child exit watchers** (`ManagedOutputProcessManager`) | `OutputSession.on_managed_process_exit()` -> conditional `RuntimeAdmission.quarantine()` (only when managed, `_enabled`, and not already requiring recovery) -> `CommandResultBroker.notify_state_changed()` -> `RuntimeStateProjection.request_refresh()` | Short locks only; wakes broker waiters to re-evaluate dispatcher/module readiness (does not unconditionally cancel a waiter if the dispatcher/peer still reports ready) and notifies the projection loop without awaiting child cleanup. |
+| **Worker & blocking wait boundaries** | `CommandResultBroker.request_async()` (main event loop `asyncio.Event`, bounded timeout + `0.1 s` liveness check + readiness wakeup via `on_result` / `on_peer_delivery_fault` / `notify_state_changed`), legacy synchronous `CommandResultBroker.request()` (blocks its calling thread on `threading.Event`), and `asyncio.to_thread()` wrappers for managed OS process start/stop, container `flock` startup/stop, and `RuntimeStateProjection.publish_loop()` refreshes (while `GET /api/v1/runtime/snapshot` runs on FastAPI's AnyIO worker pool) | Keeps the main FastAPI event loop responsive for async control paths while preserving bounded wait deadlines and prompt stop/fault re-evaluation. |
 
 ---
 

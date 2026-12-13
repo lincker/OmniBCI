@@ -601,3 +601,246 @@ async def test_inherited_and_runtime_default_provenance_remain_unverified_when_e
         descriptor = events[-1].data.data["descriptor"]
         assert descriptor["provenance"] == "user-declared"
         assert compare_source_expectations(binding, descriptor)["status"] == "unverified"
+
+
+def _async_acquisition_harness(*, connection_id="conn-1"):
+    from omnibci.application.configuration.models import ProfileBinding
+    from omnibci.application.plugin_management.identity import PluginSelection
+    from omnibci.application.runtime_admission import RuntimeAdmission
+    from omnibci.domain.signal_info import ChannelDescriptor, SignalInfo
+
+    metadata = source_descriptor(
+        SourceObservation(
+            native_text="native",
+            signal_info=SignalInfo(
+                sample_rate=250,
+                channels=(ChannelDescriptor("C3", unit="uV", index=0, channel_id="channel-0"),),
+            ),
+            native_event="final-row",
+            provenance="device-reported",
+        ),
+        source_id="test.source/default@1",
+        connection_id=connection_id,
+    )
+    response = _metadata_response(metadata)
+    binding = ProfileBinding(
+        "acquisition.source",
+        "acquisition",
+        "00000000-0000-0000-0000-000000000001",
+        PluginSelection("test.source", "default", "1"),
+        {"sample_rate": 250, "channel_count": 2},
+        profile_revision=1,
+    )
+    admission = RuntimeAdmission()
+    calls = []
+
+    class _AsyncExecutor:
+        def __init__(self) -> None:
+            self.on_command = None
+
+        async def request_async(self, event_type, payload=None, *, timeout_s=None):
+            calls.append((event_type, deepcopy(payload), timeout_s))
+            if self.on_command is not None:
+                result = self.on_command(event_type, payload, timeout_s)
+                if result is not None:
+                    return result
+            if event_type is EventType.GetSourceMetadata:
+                return CommandResult("meta", "GetSourceMetadata", True, data=deepcopy(response))
+            return CommandResult("cmd", event_type.name, True)
+
+    executor = _AsyncExecutor()
+    service = AcquisitionAppService(executor, admission=admission)
+    service.set_metadata_binding(lambda: binding.to_dict())
+    return service, executor, admission, binding, metadata, response, calls
+
+
+@pytest.mark.asyncio
+async def test_async_connect_captures_descriptor_updates_status_and_prepares_processing():
+    from dataclasses import replace
+
+    service, executor, admission, binding, metadata, _, calls = _async_acquisition_harness()
+    notifications = []
+    preparer_observations = []
+    service.add_state_listener(lambda: notifications.append(service.handle_get_status(GetAcquisitionStatusQuery())))
+
+    def on_command(event_type, payload, timeout_s):
+        if event_type is EventType.ConnectDataProvider:
+            assert admission.owns("acquisition")
+            service.on_acquisition_state(
+                Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-1"))
+            )
+        return None
+
+    async def prepare_async():
+        preparer_observations.append({
+            "owns_acquisition": admission.owns("acquisition"),
+            "descriptor": service.cached_descriptor_for(binding.to_dict()),
+        })
+
+    executor.on_command = on_command
+    service.set_signal_preparer(lambda: None, async_callback=prepare_async)
+
+    await service.handle_connect_async(ConnectDataProviderCommand())
+
+    assert [event for event, _, _ in calls] == [EventType.ConnectDataProvider, EventType.GetSourceMetadata]
+    assert calls[1][1] == {"refresh": True}
+    assert preparer_observations == [{"owns_acquisition": False, "descriptor": deepcopy(metadata)}]
+    status = service.handle_get_status(GetAcquisitionStatusQuery())
+    assert status.connected is True
+    assert status.streaming is False
+    assert status.connection_id == "conn-1"
+    assert status.metadata_available is True
+    assert status.metadata_provenance == "device-reported"
+    assert status.sample_rate == 250
+    assert status.channel_count == 1
+    assert service.cached_descriptor_for(binding.to_dict()) == deepcopy(metadata)
+    assert service.cached_descriptor_for(replace(binding, parameters={"sample_rate": 500}).to_dict()) is None
+    assert notifications
+
+    preparer_observations.clear()
+    await service.handle_connect_async(ConnectDataProviderCommand(), prepare_processing=False)
+    assert preparer_observations == []
+
+
+@pytest.mark.asyncio
+async def test_async_descriptor_and_metadata_lookup_preserve_copies_and_reject_missing_descriptor():
+    from omnibci.application.services.command_result_service import CommandRejectedError
+
+    service, _, _, binding, metadata, response, calls = _async_acquisition_harness()
+    notifications = []
+    service.add_state_listener(lambda: notifications.append("changed"))
+    service.on_acquisition_state(
+        Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-1"))
+    )
+    notifications.clear()
+
+    descriptor = await service.get_descriptor_async(refresh=False)
+    assert calls[-1] == (EventType.GetSourceMetadata, {"refresh": False}, 5.0)
+    assert descriptor == deepcopy(metadata)
+    descriptor["channels"][0]["name"] = "mutated"
+    assert service.cached_descriptor == deepcopy(metadata)
+    assert service.cached_descriptor_for(binding.to_dict()) == deepcopy(metadata)
+    assert notifications
+
+    raw = await service.get_metadata_async(refresh=True)
+    assert calls[-1] == (EventType.GetSourceMetadata, {"refresh": True}, 5.0)
+    assert raw["connection_id"] == "conn-1"
+    raw["descriptor"]["channels"][0]["name"] = "mutated-again"
+    assert service.cached_descriptor_for(binding.to_dict()) == deepcopy(metadata)
+
+    response["descriptor"] = None
+    response["descriptor_error"] = "Source does not report a sample rate"
+    with pytest.raises(CommandRejectedError, match="sample rate") as exc_info:
+        await service.get_descriptor_async(refresh=True)
+    assert exc_info.value.result.error_code == "INVALID_ACQUISITION_DESCRIPTOR"
+    assert service.cached_descriptor is None
+    assert service.cached_descriptor_for(binding.to_dict()) is None
+    assert service.handle_get_status(GetAcquisitionStatusQuery()).metadata_available is True
+
+
+def test_sync_descriptor_lookup_returns_independent_copy_for_owning_binding():
+    from dataclasses import replace
+
+    service, _, _, binding, metadata, response = _metadata_service()
+    metadata["source_id"] = "test.source/default@1"
+    response["source_id"] = "test.source/default@1"
+    response["descriptor"]["source_id"] = "test.source/default@1"
+    service.on_acquisition_state(
+        Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "connection"))
+    )
+    descriptor = service.get_descriptor(refresh=False)
+    assert descriptor == deepcopy(metadata)
+    descriptor["channels"][0]["name"] = "mutated"
+    assert service.cached_descriptor == deepcopy(metadata)
+    assert service.cached_descriptor_for(binding.to_dict()) == deepcopy(metadata)
+    assert service.cached_descriptor_for(replace(binding, parameters={"sample_rate": 1000}).to_dict()) is None
+
+
+@pytest.mark.asyncio
+async def test_async_disconnect_clears_metadata_before_dispatch_and_accepts_worker_disconnect():
+    service, executor, admission, binding, _, _, calls = _async_acquisition_harness()
+    notifications = []
+    service.add_state_listener(lambda: notifications.append(service.handle_get_status(GetAcquisitionStatusQuery())))
+
+    service.on_acquisition_state(
+        Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-1"))
+    )
+    await service.get_descriptor_async(refresh=True)
+    assert service.cached_descriptor_for(binding.to_dict()) is not None
+    service.on_acquisition_state(
+        Event(EventType.AcquisitionState, AcquisitionSnapshot(True, True, "conn-1"))
+    )
+    assert service.cached_descriptor_for(binding.to_dict()) is not None
+
+    observed_during_disconnect = {}
+
+    def on_command(event_type, payload, timeout_s):
+        if event_type is EventType.DisconnectDataProvider:
+            observed_during_disconnect["transition_owner"] = admission.is_transition_owner
+            observed_during_disconnect["owns_acquisition"] = admission.owns("acquisition")
+            observed_during_disconnect["descriptor"] = service.cached_descriptor_for(binding.to_dict())
+            observed_during_disconnect["metadata_available"] = (
+                service.handle_get_status(GetAcquisitionStatusQuery()).metadata_available
+            )
+            service.on_acquisition_state(
+                Event(EventType.AcquisitionState, AcquisitionSnapshot(False, False))
+            )
+        return None
+
+    executor.on_command = on_command
+    notifications.clear()
+
+    await service.handle_disconnect_async(DisconnectDataProviderCommand())
+
+    assert calls[-1][0] is EventType.DisconnectDataProvider
+    assert observed_during_disconnect == {
+        "transition_owner": True,
+        "owns_acquisition": True,
+        "descriptor": None,
+        "metadata_available": False,
+    }
+    status = service.handle_get_status(GetAcquisitionStatusQuery())
+    assert status.connected is False
+    assert status.streaming is False
+    assert status.connection_id is None
+    assert status.metadata_available is False
+    assert service.cached_descriptor is None
+    assert service.cached_descriptor_for(binding.to_dict()) is None
+    assert notifications and notifications[-1].connected is False
+
+
+@pytest.mark.asyncio
+async def test_reset_clears_connection_and_metadata_while_isolating_listener_failures():
+    service, _, _, binding, _, _, _ = _async_acquisition_harness()
+    delivered = []
+
+    def broken_listener():
+        raise RuntimeError("listener failure")
+
+    service.on_acquisition_state(
+        Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-1"))
+    )
+    await service.get_descriptor_async(refresh=True)
+    assert service.cached_descriptor_for(binding.to_dict()) is not None
+    service.on_acquisition_state(
+        Event(EventType.AcquisitionState, AcquisitionSnapshot(True, True, "conn-1"))
+    )
+    assert service.cached_descriptor_for(binding.to_dict()) is not None
+
+    service.add_state_listener(broken_listener)
+    service.add_state_listener(lambda: delivered.append(service.handle_get_status(GetAcquisitionStatusQuery())))
+
+    service.reset()
+
+    status = service.handle_get_status(GetAcquisitionStatusQuery())
+    assert status.connected is False
+    assert status.streaming is False
+    assert status.connection_id is None
+    assert status.metadata_available is False
+    assert status.sample_rate is None
+    assert status.channel_count is None
+    assert status.metadata_provenance is None
+    assert service.cached_descriptor is None
+    assert service.cached_descriptor_for(binding.to_dict()) is None
+    assert len(delivered) == 1
+    assert delivered[0] == status
