@@ -24,6 +24,7 @@ from omnibci.infrastructure.stimulation.process_manager import (
     _run_stimulation,
 )
 from omnibci.application.commands.stimulation_commands import StartStimulationCommand
+from omnibci.application.configuration.definitions import PreparedModuleConfig
 
 
 def _paradigm_snapshot():
@@ -146,7 +147,7 @@ def test_ready_status_reports_paradigm_from_pinned_binding(
     engine_service._engine_thread = MagicMock()
     engine_service._engine_thread.is_alive.return_value = True
     import asyncio
-    engine_service._applied_snapshot = snapshot
+    engine_service._applied_config = PreparedModuleConfig.from_snapshot(snapshot)
     asyncio.run(stimulation_service.handle_start_stimulation(StartStimulationCommand(), settings_snapshot=snapshot))
 
     paradigm = "omnibci.classic40_ssvep/default@0.1.0"

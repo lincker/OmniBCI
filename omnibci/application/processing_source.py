@@ -1,6 +1,8 @@
 """Resolve processing input and source ownership from the pinned runtime bindings."""
+from collections.abc import Mapping
 from copy import deepcopy
 
+from omnibci.application.configuration.definitions import PreparedModuleConfig
 from omnibci.domain.channel_mapping import ProcessingInput
 from omnibci.application.source_metadata import descriptor_layout
 
@@ -8,15 +10,17 @@ from omnibci.application.source_metadata import descriptor_layout
 def binding_for(snapshot, slot):
     if snapshot is None:
         return None
+    if isinstance(snapshot, PreparedModuleConfig):
+        return snapshot.binding_for(slot)
     bindings = snapshot.get("PLUGINS.bindings", ())
     return next((item for item in bindings if item.get("slot") == slot), None)
 
 
 def binding_selection_id(binding) -> str | None:
-    if not isinstance(binding, dict):
+    if not isinstance(binding, Mapping):
         return None
     selection = binding.get("selection")
-    if isinstance(selection, dict):
+    if isinstance(selection, Mapping):
         package_id = selection.get("package_id")
         contribution_id = selection.get("contribution_id")
         version = selection.get("version")
@@ -65,10 +69,11 @@ def validate_source_binding(snapshot, metadata):
         raise ValueError("Source metadata belongs to a different acquisition source")
     if metadata["provenance"] in {"device-reported", "file-reported"}:
         return
-    expected_rate = snapshot.get("ACQUISITION.sample_rate")
+    source_settings = snapshot.settings if isinstance(snapshot, PreparedModuleConfig) else snapshot
+    expected_rate = source_settings.get("ACQUISITION.sample_rate")
     if expected_rate is not None and expected_rate != info.sample_rate:
         raise ValueError(f"Configured sample rate {expected_rate} differs from source rate {info.sample_rate}")
-    expected_rows = snapshot.get("ACQUISITION.channel_count")
+    expected_rows = source_settings.get("ACQUISITION.channel_count")
     if expected_rows is not None and expected_rows != info.signal_channel_count + 1:
         raise ValueError("Source channel count differs from the selected acquisition profile")
 

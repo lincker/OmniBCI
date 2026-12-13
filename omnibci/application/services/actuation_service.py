@@ -6,11 +6,8 @@ import logging
 
 from omnibci.application.commands.actuation_commands import intent_from_trial
 from omnibci.application.configuration.definitions import (
+    PreparedModuleConfig,
     RuntimeSnapshot,
-    snapshot_generation,
-    snapshot_is_auto_spawn,
-    snapshot_matches_receipt,
-    snapshot_operation_id,
 )
 from omnibci.application.configuration.errors import ConfigProfileConflictError, ProfileRevisionConflict
 from omnibci.application.ports.ipc_port import ACTUATION_PEER
@@ -73,18 +70,18 @@ class ActuationAppService(OutputSession[ActuationProcess]):
 
     def _accepts_intents(self):
         with self._state_lock:
-            if not self._enabled or self._snapshot is None:
+            if not self._enabled or self._config is None:
                 return False
-            managed = snapshot_is_auto_spawn(self._snapshot, self.role)
+            managed = self._config.is_auto_spawn(self.role)
             enabled_connection = self._enabled_connection
         return bool(self.is_connected and (managed or self._host.peer_connection_token(self.role) == enabled_connection))
 
     @property
     def is_active(self):
         with self._state_lock:
-            if not self._enabled or self._snapshot is None:
+            if not self._enabled or self._config is None:
                 return False
-            managed = snapshot_is_auto_spawn(self._snapshot, self.role)
+            managed = self._config.is_auto_spawn(self.role)
         if managed:
             alive = self.process_alive
             if not alive:
@@ -98,11 +95,11 @@ class ActuationAppService(OutputSession[ActuationProcess]):
         process_alive = self.process_alive
         effector = self.current_effector
         with self._state_lock:
-            snapshot = self._snapshot
+            config = self._config
             enabled = self._enabled
             last_fault = deepcopy(self._last_fault)
             last_state = deepcopy(self._last_state)
-        managed = snapshot is not None and snapshot_is_auto_spawn(snapshot, self.role)
+        managed = config is not None and config.is_auto_spawn(self.role)
         if managed and enabled and not process_alive:
             self._observe_managed_exit(process_alive=False)
         connected = self.is_connected
@@ -125,7 +122,7 @@ class ActuationAppService(OutputSession[ActuationProcess]):
                 if not self._accepts_intents() or not engine_current():
                     return
                 with self._state_lock:
-                    session = snapshot_generation(self._snapshot)
+                    session = self._config.generation if self._config is not None else None
                     activation = self._activation
                 connection = self._host.peer_connection_token(self.role)
                 intent = intent_from_trial(event.data)
@@ -140,12 +137,12 @@ class ActuationAppService(OutputSession[ActuationProcess]):
         except (ValueError, RuntimeError) as exc:
             logger.warning("Actuation trial forwarding failed: %s", exc)
 
-    async def start(self, selected: RuntimeSnapshot):
+    async def start(self, selected: PreparedModuleConfig | RuntimeSnapshot):
         with self._admission.transition(self.role):
-            snapshot = await self._prepare(selected)
+            config = await self._prepare(selected)
             if self.is_active:
                 return "started"
-            managed = snapshot_is_auto_spawn(snapshot, self.role)
+            managed = config.is_auto_spawn(self.role)
             connection = None if managed else self._host.peer_connection_token(self.role)
             if not managed and not connection:
                 return "prepared"
@@ -157,7 +154,7 @@ class ActuationAppService(OutputSession[ActuationProcess]):
                 try:
                     if self._process_manager is None:
                         raise RuntimeError("No managed Actuation process is available")
-                    await asyncio.to_thread(self._process_manager.start, settings_snapshot=dict(snapshot))
+                    await asyncio.to_thread(self._process_manager.start, settings_snapshot=config.to_dict())
                 except BaseException as exc:
                     try:
                         await self._release_session()
@@ -166,7 +163,7 @@ class ActuationAppService(OutputSession[ActuationProcess]):
                     raise
             else:
                 try:
-                    await self._control(EventType.ResumeActuation, snapshot, "resumed")
+                    await self._control(EventType.ResumeActuation, config, "resumed")
                     if self._host.peer_connection_token(self.role) != connection:
                         raise RuntimeError("Actuation connection changed during activation")
                 except Exception as exc:
@@ -181,15 +178,15 @@ class ActuationAppService(OutputSession[ActuationProcess]):
             self._notify_state_changed()
             return "started"
 
-    def _verify_control_receipt(self, data, snapshot: RuntimeSnapshot, *flags: str) -> None:
-        if not snapshot_matches_receipt(data, snapshot, *flags, module=self.role):
+    def _verify_control_receipt(self, data, config: PreparedModuleConfig, *flags: str) -> None:
+        if not config.identity.matches_receipt(data, *flags, module=self.role):
             raise RuntimeError("Actuation did not confirm the requested boundary")
 
-    async def _control(self, command, snapshot: RuntimeSnapshot, *flags: str) -> None:
+    async def _control(self, command, config: PreparedModuleConfig, *flags: str) -> None:
         if self._command_results is None:
             raise RuntimeError("No Actuation command broker is configured")
         result = await self._command_results.request(command)
-        self._verify_control_receipt(result.data, snapshot, *flags)
+        self._verify_control_receipt(result.data, config, *flags)
 
     async def stop(self):
         await self._stop(release=False)
@@ -229,13 +226,13 @@ class ActuationAppService(OutputSession[ActuationProcess]):
         execution = fault.get("execution")
         emitted = None
         with self._state_lock:
-            snapshot = self._snapshot
-            if snapshot is None or not self._host.is_current_peer_channel(self.role, fault.get("channel_id")):
+            config = self._config
+            if config is None or not self._host.is_current_peer_channel(self.role, fault.get("channel_id")):
                 return
-            session = snapshot_generation(snapshot)
+            session = config.generation
             if isinstance(execution, dict) and (
                 execution.get("generation") != session
-                or execution.get("operation_id") != snapshot_operation_id(snapshot)
+                or execution.get("operation_id") != config.operation_id
             ):
                 return
             # Only validation failures are known to precede the device call.
@@ -271,8 +268,8 @@ class ActuationAppService(OutputSession[ActuationProcess]):
             return
         emitted = None
         with self._state_lock:
-            snapshot = self._snapshot
-            if snapshot is None or not self._host.is_current_peer_channel(self.role, state.get("channel_id")):
+            config = self._config
+            if config is None or not self._host.is_current_peer_channel(self.role, state.get("channel_id")):
                 return
             cleaned = {
                 key: deepcopy(value)
@@ -287,7 +284,7 @@ class ActuationAppService(OutputSession[ActuationProcess]):
             self._last_state = cleaned
             emitted = Event(EventType.ActuationState, {
                 "state": deepcopy(cleaned),
-                "session": snapshot_generation(snapshot),
+                "session": config.generation,
                 "received_at": datetime.now(timezone.utc).isoformat(),
             })
         if emitted is not None:
@@ -331,11 +328,11 @@ class ActuationAppService(OutputSession[ActuationProcess]):
 
     async def _stop(self, *, release: bool):
         async with self._admission.stop_transition(self.role):
-            snapshot = self.applied_snapshot
-            if snapshot is None:
+            config = self.applied_config
+            if config is None:
                 self._clear()
                 return
-            managed = snapshot_is_auto_spawn(snapshot, self.role)
+            managed = config.is_auto_spawn(self.role)
             if release and not managed and self.is_connected:
                 raise ConfigProfileConflictError("Disconnect the settled external Actuation node before replacement")
             with self._state_lock:
@@ -347,7 +344,7 @@ class ActuationAppService(OutputSession[ActuationProcess]):
                     settle_error = None
                     try:
                         if self.process_alive and self.is_connected:
-                            await self._settle(snapshot)
+                            await self._settle(config)
                     except BaseException as exc:
                         settle_error = exc
                     try:
@@ -361,7 +358,7 @@ class ActuationAppService(OutputSession[ActuationProcess]):
                     if settle_error is not None:
                         raise settle_error
                     await self._host.close_peer(self.role)
-                elif await self._keep_external_online(snapshot, release):
+                elif await self._keep_external_online(config, release):
                     with self._state_lock:
                         if self._last_fault is not None and self._last_fault.get("quarantined"):
                             self._last_fault = None
@@ -373,10 +370,10 @@ class ActuationAppService(OutputSession[ActuationProcess]):
                 raise
             self._clear()
 
-    async def _settle(self, snapshot: RuntimeSnapshot):
-        await self._control(EventType.SettleActuation, snapshot, "paused", "execution_complete", "outputs_settled")
+    async def _settle(self, config: PreparedModuleConfig):
+        await self._control(EventType.SettleActuation, config, "paused", "execution_complete", "outputs_settled")
 
-    async def _keep_external_online(self, snapshot: RuntimeSnapshot, release: bool):
+    async def _keep_external_online(self, config: PreparedModuleConfig, release: bool):
         if await self._host.cancel_unaccepted_peer(self.role):
             return False
         connection = self._host.peer_connection_token(self.role)
@@ -388,7 +385,7 @@ class ActuationAppService(OutputSession[ActuationProcess]):
             raise ConfigProfileConflictError("Disconnect the external Actuation node before replacement")
         if not self._stop_confirmed or self._settled_connection != connection:
             self._stop_confirmed = False
-            await self._settle(snapshot)
+            await self._settle(config)
             if self._host.peer_connection_token(self.role) != connection:
                 raise RuntimeError("Actuation connection changed during settlement")
             with self._state_lock:

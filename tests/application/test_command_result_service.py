@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from omnibci.application.configuration.definitions import PreparedModuleConfig
 from omnibci.application.events import (
     CommandFailureKind,
     CommandRequest,
@@ -719,7 +720,9 @@ async def test_asyncio_to_thread_executor_saturation_does_not_block_async_contro
             target=lambda: stim_broker.on_result(_result(event, ok=True)), daemon=True,
         ).start()
         stim = StimulationAppService(stim_host, command_results=stim_broker)
-        stim._snapshot = {"CONFIG.module_revisions": {"stimulation": "rev-1"}, "STIMULATION.auto_spawn": False}
+        stim._config = PreparedModuleConfig.from_snapshot(
+            {"CONFIG.module_revisions": {"stimulation": "rev-1"}, "STIMULATION.auto_spawn": False}
+        )
         stim._enabled = True
         await asyncio.wait_for(
             stim.handle_start_trial(StartStimTrialCommand(n_trials=1, trial_params=[{"target": 1}])),
@@ -851,7 +854,9 @@ async def test_anyio_sync_route_limiter_saturation_does_not_block_async_control_
         target=lambda: stim_broker.on_result(_result(event, ok=True)), daemon=True,
     ).start()
     stim = StimulationAppService(stim_host, command_results=stim_broker)
-    stim._snapshot = {"CONFIG.module_revisions": {"stimulation": "rev-1"}, "STIMULATION.auto_spawn": False}
+    stim._config = PreparedModuleConfig.from_snapshot(
+        {"CONFIG.module_revisions": {"stimulation": "rev-1"}, "STIMULATION.auto_spawn": False}
+    )
     stim._enabled = True
 
     act_host = MagicMock()
@@ -860,7 +865,9 @@ async def test_anyio_sync_route_limiter_saturation_does_not_block_async_control_
     act_host.close_peer = AsyncMock()
     act_host.cancel_unaccepted_peer = AsyncMock(return_value=True)
     act = ActuationAppService(act_host, command_results=stim_broker)
-    act._snapshot = {"CONFIG.module_revisions": {"actuation": "act-1"}, "ACTUATION.auto_spawn": False}
+    act._config = PreparedModuleConfig.from_snapshot(
+        {"CONFIG.module_revisions": {"actuation": "act-1"}, "ACTUATION.auto_spawn": False}
+    )
 
     # Wire via app.state so FastAPI exercises the real presentation/dependencies.py providers.
     app.state.acquisition_service = acq

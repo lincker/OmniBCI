@@ -9,6 +9,7 @@ from omnibci.application.acquisition_preview import PreviewSelection, limits
 from omnibci.application.command_contracts import command_contract
 from omnibci.application.commands.acquisition_commands import StopStreamCommand
 from omnibci.application.events import CommandResult, StreamDrainReceipt
+from omnibci.application.configuration.definitions import PreparedModuleConfig
 from omnibci.application.configuration.errors import ProfileRevisionConflict
 from omnibci.application.services.acquisition_service import AcquisitionAppService
 from omnibci.application.services.command_result_service import CommandExecutionError, CommandRejectedError
@@ -202,9 +203,9 @@ async def test_inflight_preview_read_does_not_reject_source_controls(harness, en
     engine_service._running = engine_service._accepting_commands = True
     engine_service._engine_thread = MagicMock()
     engine_service._engine_thread.is_alive.return_value = True
-    engine_service._applied_snapshot = {
+    engine_service._applied_config = PreparedModuleConfig.from_snapshot({
         "CONFIG.generation": "generation", "CONFIG.module_revisions": {"acquisition": "a" * 64},
-    }
+    })
     cache.return_value["chunk"] = {**state, "sequence_id": 5}
     entered, released = asyncio.Event(), asyncio.Event()
     events = []

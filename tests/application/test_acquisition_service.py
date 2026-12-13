@@ -13,6 +13,7 @@ from omnibci.application.commands.acquisition_commands import (
     StartStreamCommand,
     StopStreamCommand,
 )
+from omnibci.application.configuration.definitions import PreparedModuleConfig
 from omnibci.application.events import AcquisitionSnapshot, CommandResult, StreamDrainReceipt
 from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
 from omnibci.shared.events import Event, EventType
@@ -1063,12 +1064,12 @@ async def test_same_generation_engine_owner_guard_rejects_stale_metadata_and_kee
         "parameters": {"sample_rate": 250, "channel_count": 2},
     }
     binding_b = {**binding_a, "parameters": {"sample_rate": 500, "channel_count": 2}}
-    engine._applied_snapshot = {
+    engine._applied_config = PreparedModuleConfig.from_snapshot({
         "CONFIG.generation": "gen-1",
         "CONFIG.engine_revision": "e" * 64,
         "CONFIG.module_revisions": {"acquisition": "a" * 64},
         "PLUGINS.bindings": [binding_a],
-    }
+    })
 
     service, executor, _, _, _, response_a, _ = _async_acquisition_harness(connection_id="conn-A")
     service.set_metadata_binding(

@@ -6,7 +6,7 @@ Manages stimulation paradigm lifecycle through domain events.
 import asyncio
 
 from omnibci.application.commands.stimulation_commands import StartStimulationCommand, StopStimulationCommand, StartStimTrialCommand
-from omnibci.application.configuration.definitions import RuntimeSnapshot, snapshot_is_auto_spawn
+from omnibci.application.configuration.definitions import PreparedModuleConfig, RuntimeSnapshot
 from omnibci.application.ports.ipc_port import STIMULATION_PEER
 from omnibci.application.ports.output_process import StimulationProcess
 from omnibci.application.services.command_result_service import (
@@ -36,9 +36,9 @@ class StimulationAppService(OutputSession[StimulationProcess]):
         process_alive = self.process_alive
         paradigm = self.current_paradigm
         with self._state_lock:
-            snapshot = self._snapshot
+            config = self._config
             enabled = self._enabled
-        managed = snapshot is not None and snapshot_is_auto_spawn(snapshot, self.role)
+        managed = config is not None and config.is_auto_spawn(self.role)
         if managed and enabled and not process_alive:
             self._observe_managed_exit(process_alive=False)
         connected = self.is_connected
@@ -47,16 +47,18 @@ class StimulationAppService(OutputSession[StimulationProcess]):
                 "engine_linked": bool(engine_ready and active and connected and self._admitted_for_feedback()),
                 "paradigm": paradigm}
 
-    async def handle_start_stimulation(self, cmd: StartStimulationCommand, *, settings_snapshot: RuntimeSnapshot):
+    async def handle_start_stimulation(
+        self, cmd: StartStimulationCommand, *, settings_snapshot: PreparedModuleConfig | RuntimeSnapshot,
+    ):
         with self._admission.transition(STIMULATION_PEER):
-            snapshot = await self._prepare(settings_snapshot)
+            config = await self._prepare(settings_snapshot)
             if self.is_active:
                 return "started"
-            if snapshot_is_auto_spawn(snapshot, self.role):
+            if config.is_auto_spawn(self.role):
                 try:
                     if self._process_manager is None:
                         raise RuntimeError("No managed Stimulation process is configured")
-                    await asyncio.to_thread(self._process_manager.start, settings_snapshot=dict(snapshot))
+                    await asyncio.to_thread(self._process_manager.start, settings_snapshot=config.to_dict())
                 except BaseException as exc:
                     try:
                         await self.stop()
@@ -75,14 +77,14 @@ class StimulationAppService(OutputSession[StimulationProcess]):
 
     async def stop(self):
         async with self._admission.stop_transition(STIMULATION_PEER):
-            snapshot = self.applied_snapshot
-            if snapshot is None:
+            config = self.applied_config
+            if config is None:
                 self._clear()
                 return
             with self._state_lock:
                 self._enabled = False
             try:
-                if snapshot_is_auto_spawn(snapshot, self.role):
+                if config.is_auto_spawn(self.role):
                     dispatch_error = None
                     try:
                         if self.is_connected:
@@ -104,7 +106,7 @@ class StimulationAppService(OutputSession[StimulationProcess]):
                         self._clear()
                         return
                     if not self._host.is_peer_ready(STIMULATION_PEER):
-                        await self._host.ensure_peer_ready(STIMULATION_PEER, snapshot)
+                        await self._host.ensure_peer_ready(STIMULATION_PEER, config.to_dict())
                     await self._command_results.request(EventType.StopStimulation)
                     self._stop_confirmed = True
                 await self._host.close_peer(STIMULATION_PEER)

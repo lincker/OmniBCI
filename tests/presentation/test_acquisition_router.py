@@ -7,6 +7,7 @@ from omnibci.domain.ports.acquisition import SourceObservation
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 
+from omnibci.application.configuration.definitions import PreparedModuleConfig
 from omnibci.application.events import CommandFailureKind, CommandResult
 from omnibci.application.services.command_result_service import (
     CommandDeliveryError,
@@ -96,10 +97,10 @@ class TestAcquisitionStream:
     @pytest.fixture(autouse=True)
     def connected_source(self, engine_service, acquisition_service):
         engine_service._acquisition = acquisition_service
-        engine_service._applied_snapshot = {
+        engine_service._applied_config = PreparedModuleConfig.from_snapshot({
             "CONFIG.generation": READ_IDENTITY["generation"],
             "CONFIG.module_revisions": {"acquisition": READ_IDENTITY["expected_revision"]},
-        }
+        })
         from omnibci.application.events import AcquisitionSnapshot
         from omnibci.shared.events import Event, EventType
 

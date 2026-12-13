@@ -77,7 +77,8 @@ def narrow(rebuild_harness):
 
         async def start_module_observed(module, snapshot):
             if module == "actuation":
-                h.output_restarts.append(snapshot["CONFIG.module_revisions"]["actuation"])
+                from omnibci.application.configuration.definitions import snapshot_module_revision
+                h.output_restarts.append(snapshot_module_revision(snapshot, "actuation"))
             await start_module(module, snapshot)
 
         h.runtime.executor.signal_preparer = prepare
@@ -207,7 +208,8 @@ async def test_pipeline_engine_acknowledgement_failure_requires_recovery(narrow,
     h = narrow(strategy)
 
     def fail_acknowledgement(snapshot, *, modules=None):
-        assert h.commands.processing_revision == snapshot["CONFIG.module_revisions"]["processing"]
+        from omnibci.application.configuration.definitions import snapshot_module_revision
+        assert h.commands.processing_revision == snapshot_module_revision(snapshot, "processing")
         h.engine.is_engine_ready = False
         raise RuntimeError("Engine lost readiness after Processing applied")
 

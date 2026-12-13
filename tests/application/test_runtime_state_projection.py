@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from omnibci.application.configuration.definitions import PreparedModuleConfig
 from omnibci.application.services.actuation_service import ActuationAppService
 from omnibci.application.services.engine_service import NeuroEngineService
 from omnibci.application.services.runtime_state_projection import RuntimeStateProjection
@@ -93,13 +94,13 @@ async def test_autonomous_managed_child_exit_quarantines_and_pushes_projection_w
         manager._state = ChildProcessState.READY
         manager._start_exit_watcher_locked(proc)
     with actuation._state_lock:
-        actuation._snapshot = {
+        actuation._config = PreparedModuleConfig.from_snapshot({
             "CONFIG.generation": "gen-act-1",
             "CONFIG.operation_id": "op-1",
             "CONFIG.engine_revision": None,
             "CONFIG.module_revisions": {"actuation": "a" * 64},
             "ACTUATION.auto_spawn": True,
-        }
+        })
         actuation._enabled = True
 
     projection = RuntimeStateProjection(
@@ -262,11 +263,11 @@ async def test_idle_external_peer_connect_and_disconnect_push_projection_without
     host.peer_connection_token.side_effect = lambda role: transport.connection_token if channel.is_connected else None
 
     stimulation = StimulationAppService(host, MagicMock(is_alive=False, current_paradigm=None), MagicMock(), engine_service.admission)
-    stimulation._snapshot = {
+    stimulation._config = PreparedModuleConfig.from_snapshot({
         "CONFIG.generation": "gen-ext-1",
         "CONFIG.module_revisions": {"stimulation": "b" * 64},
         "STIMULATION.auto_spawn": False,
-    }
+    })
     engine_service.bind_output_peers(stimulation=stimulation, actuation=actuation_service)
 
     projection = RuntimeStateProjection(
@@ -439,7 +440,10 @@ def _projection_signal_harness():
         if event_type is EventType.PrepareSignalProcessing:
             return CommandResult("prep", "PrepareSignalProcessing", True, data=deepcopy(payload["receipt"]))
         if event_type is EventType.AttachProcessingInput:
-            return CommandResult("attach", "AttachProcessingInput", True, data={**deepcopy(payload), "attached": True})
+            return CommandResult(
+                "attach", "AttachProcessingInput", True,
+                data={**deepcopy(payload), "attached": True, "last_sequence": 0},
+            )
         if event_type is EventType.DetachProcessingInput:
             return CommandResult(
                 "detach",

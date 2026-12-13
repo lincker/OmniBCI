@@ -10,7 +10,7 @@ from uuid import uuid4
 import pytest
 
 from omnibci.application.events import CommandResult, StreamDrainReceipt
-from omnibci.application.configuration.definitions import merge_module_settings
+from omnibci.application.configuration.definitions import PreparedModuleConfig, merge_module_settings
 from omnibci.application.configuration.models import ActivationSet, ModuleActivation
 from omnibci.application.configuration.errors import ProfileRevisionConflict
 from tests.plugin_configuration_helpers import accept_profiles
@@ -46,11 +46,13 @@ class Engine:
         return self.is_engine_ready and self.modules.get(module, False)
 
     def acknowledge_configuration(self, snapshot, *, modules=None):
-        self.applied_snapshot = (deepcopy(snapshot) if modules is None else
-                                 merge_module_settings(self.applied_snapshot, snapshot, modules))
+        incoming = snapshot.to_dict() if isinstance(snapshot, PreparedModuleConfig) else snapshot
+        self.applied_snapshot = (deepcopy(incoming) if modules is None else
+                                 merge_module_settings(self.applied_snapshot, incoming, modules))
 
     async def start_module_for_configuration(self, module, snapshot):
-        revision = snapshot["CONFIG.module_revisions"][module]
+        incoming = snapshot.to_dict() if isinstance(snapshot, PreparedModuleConfig) else snapshot
+        revision = incoming["CONFIG.module_revisions"][module]
         self.log.append(("start_module", module, revision))
         self.starts.append(revision)
         if revision == self.start_failure:
@@ -88,13 +90,14 @@ class Engine:
             yield
 
     async def start_for_configuration(self, snapshot):
-        revision = snapshot["CONFIG.module_revisions"]["acquisition"]
+        incoming = snapshot.to_dict() if isinstance(snapshot, PreparedModuleConfig) else snapshot
+        revision = incoming["CONFIG.module_revisions"]["acquisition"]
         self.log.append(("start_graph", revision))
         self.starts.append(revision)
         if revision == self.start_failure:
             self.is_engine_ready = False
             raise RuntimeError("candidate startup failed")
-        self.applied_snapshot = {**deepcopy(snapshot), "CONFIG.generation": f"generation-{len(self.starts)}"}
+        self.applied_snapshot = {**deepcopy(incoming), "CONFIG.generation": f"generation-{len(self.starts)}"}
         self.is_engine_ready = True
 
     async def stop_for_configuration(self):
@@ -389,8 +392,9 @@ async def test_inactive_selection_acknowledgement_failure_restores_or_quarantine
     before = deepcopy(h.engine.applied_snapshot)
 
     def acknowledge(snapshot, *, modules=None):
-        h.engine.applied_snapshot = merge_module_settings(h.engine.applied_snapshot, snapshot, modules)
-        if restoration_fails or snapshot["CONFIG.module_revisions"]["acquisition"] == h.plan.target_revisions["acquisition"]:
+        incoming = snapshot.to_dict() if isinstance(snapshot, PreparedModuleConfig) else snapshot
+        h.engine.applied_snapshot = merge_module_settings(h.engine.applied_snapshot, incoming, modules)
+        if restoration_fails or incoming["CONFIG.module_revisions"]["acquisition"] == h.plan.target_revisions["acquisition"]:
             raise RuntimeError("Runtime configuration acknowledgement failed")
 
     h.engine.acknowledge_configuration = acknowledge

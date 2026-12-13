@@ -5,7 +5,12 @@ from dataclasses import dataclass, field
 import json
 from omnibci.application.plugin_management.identity import is_valid_sha256, valid_engine_revision
 
-from omnibci.application.configuration.definitions import SECTION_SETTING_KEYS, validate_module_settings
+from omnibci.application.configuration.definitions import (
+    PreparedModuleConfig,
+    RuntimeIdentity,
+    SECTION_SETTING_KEYS,
+    validate_module_settings,
+)
 from omnibci.application.configuration.errors import PluginProfileValidationError
 from omnibci.application.configuration.models import ProfileBinding
 from omnibci.application.plugin_management.schema import PluginSchemaError, validate_parameters
@@ -165,9 +170,11 @@ class NodeConfiguration:
         return cls(**{**data, "bindings": tuple(ProfileBinding.from_dict(item) for item in data["bindings"])})
 
 
-def project_node_configuration(runtime_snapshot: dict, role: str) -> NodeConfiguration:
+def project_node_configuration(runtime_snapshot: PreparedModuleConfig | dict, role: str) -> NodeConfiguration:
     """Project a server-owned snapshot without looking up any installed packages."""
     _validate_role(role)
+    if isinstance(runtime_snapshot, PreparedModuleConfig):
+        runtime_snapshot = runtime_snapshot.to_dict()
     if not isinstance(runtime_snapshot, dict) or not isinstance(runtime_snapshot.get("PLUGINS.bindings"), list):
         raise PluginSchemaError("Node projection requires pinned runtime bindings")
     bindings = tuple(ProfileBinding.from_dict(item) for item in runtime_snapshot["PLUGINS.bindings"]
@@ -187,12 +194,21 @@ def project_node_configuration(runtime_snapshot: dict, role: str) -> NodeConfigu
         if role_expected:
             expected_content_sha256 = role_expected
     settings = {key: value for key, value in runtime_snapshot.items() if key in _ROLE_SETTING_KEYS[role]}
+    try:
+        identity = RuntimeIdentity.from_snapshot(runtime_snapshot)
+    except TypeError as exc:
+        raise PluginSchemaError(str(exc)) from exc
+    module_revisions: dict[str, str] = {}
+    for module in _ROLE_MODULES[role]:
+        revision = identity.module_revision(module)
+        if not isinstance(revision, str):
+            raise PluginSchemaError("Node configuration requires valid module and engine revisions")
+        module_revisions[module] = revision
     return NodeConfiguration(
-        role=role, module_revisions={module: runtime_snapshot.get("CONFIG.module_revisions", {}).get(module)
-                                     for module in _ROLE_MODULES[role]},
-        engine_revision=runtime_snapshot.get("CONFIG.engine_revision"),
-        generation=runtime_snapshot.get("CONFIG.generation"), settings=settings,
-        operation_id=runtime_snapshot.get("CONFIG.operation_id"),
+        role=role, module_revisions=module_revisions,
+        engine_revision=identity.engine_revision,
+        generation=identity.generation, settings=settings,
+        operation_id=identity.operation_id,
         bindings=bindings,
         expected_content_sha256=expected_content_sha256,
     )

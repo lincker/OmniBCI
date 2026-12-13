@@ -6,15 +6,9 @@ from omnibci.application.commands.stimulation_commands import StartStimulationCo
 from omnibci.application.configuration.definitions import (
     ENGINE_MODULES,
     OUTPUT_MODULES,
+    PreparedModuleConfig,
+    RuntimeIdentity,
     RuntimeSnapshot,
-    merge_module_settings,
-    module_runtime_settings,
-    snapshot_engine_revision,
-    snapshot_generation,
-    snapshot_identity,
-    snapshot_is_auto_spawn,
-    snapshot_matches_receipt,
-    snapshot_module_revision,
 )
 from omnibci.application.events import StreamDrainReceipt
 from omnibci.application.configuration.models import ActivationSet
@@ -77,27 +71,60 @@ class RuntimeApplyCoordinator:
             kinds.update(("decoder", "epoch_detector", "filter"))
         return kinds
 
+    def _applied_config(self) -> PreparedModuleConfig | None:
+        config = getattr(self.engine, "applied_config", None)
+        if isinstance(config, PreparedModuleConfig):
+            return config
+        snapshot = self.engine.applied_snapshot
+        return PreparedModuleConfig.from_snapshot(snapshot) if snapshot is not None else None
+
+    @staticmethod
+    def _output_config(owner) -> PreparedModuleConfig | None:
+        config = getattr(owner, "applied_config", None)
+        if isinstance(config, PreparedModuleConfig):
+            return config
+        snapshot = owner.applied_snapshot
+        return PreparedModuleConfig.from_snapshot(snapshot) if snapshot is not None else None
+
+    def _prepare_config(
+        self,
+        config: PreparedModuleConfig,
+        modules: tuple[str, ...],
+    ) -> PreparedModuleConfig:
+        prepare = getattr(self.engine, "prepare_module_config", None)
+        if callable(prepare):
+            return prepare(config, modules)
+        return PreparedModuleConfig.from_snapshot(
+            self.engine.prepare_plugins(config.to_runtime_snapshot(), modules)
+        )
+
     async def execute_current_action(self, stored, action):
         """Finish the user action while its configuration reservation is held."""
         module = stored.plan.module
         if module in OUTPUT_MODULES:
-            snapshot = self.profiles.materialize(ActivationSet(stored.candidates, None))
+            config = PreparedModuleConfig.from_snapshot(
+                self.profiles.materialize(ActivationSet(stored.candidates, None))
+            )
             if module == "actuation":
-                return await self.actuation.start(snapshot)
+                return await self.actuation.start(config)
             return await self.stimulation.handle_start_stimulation(
-                StartStimulationCommand(), settings_snapshot=snapshot,
+                StartStimulationCommand(), settings_snapshot=config,
             )
         engine_settings = self.repository.get_engine()
         if not self.engine.is_engine_ready:
-            foundation = self.profiles.materialize(ActivationSet({}, engine_settings))
+            foundation = PreparedModuleConfig.from_snapshot(
+                self.profiles.materialize(ActivationSet({}, engine_settings))
+            )
             async with self.engine.runtime_transition("engine"):
                 await self.engine.start_for_configuration(foundation)
-        selected = self.profiles.materialize(ActivationSet(stored.candidates, engine_settings), self.engine.generation)
-        snapshot = merge_module_settings(self.engine.applied_snapshot or {}, selected, (module,))
-        snapshot = self.engine.prepare_plugins(snapshot, (module,))
+        selected = PreparedModuleConfig.from_snapshot(
+            self.profiles.materialize(ActivationSet(stored.candidates, engine_settings), self.engine.generation)
+        )
+        config = (self._applied_config() or PreparedModuleConfig()).merge_modules(selected, (module,))
+        config = self._prepare_config(config, (module,))
         if not self.engine.is_module_running(module):
-            await self.engine.start_module_for_configuration(module, snapshot)
-        self.engine.acknowledge_configuration(snapshot, modules=(module,))
+            await self.engine.start_module_for_configuration(module, config)
+        self.engine.acknowledge_configuration(config, modules=(module,))
         if action == "connect":
             await self.acquisition.handle_connect(ConnectDataProviderCommand(), prepare_processing=False)
             return "connected"
@@ -127,7 +154,7 @@ class RuntimeApplyCoordinator:
                     self.profiles.validate_module(candidate, active_kinds=self.active_kinds(combined))
             if plan.strategy in ("select_on_start", "no_change"):
                 progress("persisting")
-                before = self.engine.applied_snapshot if plan.running and plan.strategy == "select_on_start" else None
+                before = self._applied_config() if plan.running and plan.strategy == "select_on_start" else None
                 target = self._runtime_target(stored) if plan.running and plan.strategy == "select_on_start" else None
                 written = self._persist(stored, previous)
                 if plan.running and plan.strategy == "select_on_start":
@@ -204,16 +231,19 @@ class RuntimeApplyCoordinator:
         if any(revisions[key] != previous.revisions()[key] for key in keys):
             raise ProfileRevisionConflict("Selected module configuration was changed by another writer")
 
-    def _runtime_target(self, stored):
-        before = self.engine.applied_snapshot
-        selected = self.profiles.materialize(ActivationSet(stored.candidates, stored.engine), self.engine.generation)
-        return merge_module_settings(before, selected, stored.candidates)
+    def _runtime_target(self, stored) -> PreparedModuleConfig:
+        before = self._applied_config() or PreparedModuleConfig()
+        selected = PreparedModuleConfig.from_snapshot(
+            self.profiles.materialize(ActivationSet(stored.candidates, stored.engine), self.engine.generation)
+        )
+        return before.merge_modules(selected, stored.candidates)
 
-    async def _stage_pipeline(self, snapshot: RuntimeSnapshot, expected_revision, *, boundary="trial"):
-        identity = snapshot_identity(snapshot)
+    async def _stage_pipeline(self, snapshot: PreparedModuleConfig | RuntimeSnapshot, expected_revision, *, boundary="trial"):
+        config = PreparedModuleConfig.from_snapshot(snapshot)
+        identity = config.identity.wire_identity()
         try:
             data = await self._request(EventType.StageProcessingConfiguration, {
-                "settings_snapshot": module_runtime_settings(snapshot, "processing"), "expected_revision": expected_revision,
+                "settings_snapshot": config.for_module("processing").to_dict(), "expected_revision": expected_revision,
                 "boundary": boundary, **identity,
             })
         except CommandTimeoutError as exc:
@@ -233,14 +263,14 @@ class RuntimeApplyCoordinator:
         return data
 
     @staticmethod
-    def _pipeline_receipt(data, snapshot: RuntimeSnapshot):
-        if (not snapshot_matches_receipt(data, snapshot, module="processing", revision_key="applied_revision")
+    def _pipeline_receipt(data, snapshot: PreparedModuleConfig | RuntimeSnapshot):
+        if (not RuntimeIdentity.from_snapshot(snapshot).matches_receipt(data, module="processing", revision_key="applied_revision")
                 or data.get("status") != "applied"):
             raise RuntimeApplyFailure("Signal Processing revision was not acknowledged", recovery_required=True)
 
     async def _apply_pipeline(self, stored, previous, progress):
-        before = self.engine.applied_snapshot
-        target = self.engine.prepare_plugins(self._runtime_target(stored), ('processing',))
+        before = self._applied_config() or PreparedModuleConfig()
+        target = self._prepare_config(self._runtime_target(stored), ('processing',))
         boundary = "module" if stored.plan.strategy == "module" else "trial"
         if boundary == "module":
             progress("detaching_processing")
@@ -251,7 +281,7 @@ class RuntimeApplyCoordinator:
                                           recovery_required=True) from exc
         progress("waiting_for_trial_boundary" if boundary == "trial" else "replacing_processing")
         try:
-            await self._stage_pipeline(target, snapshot_module_revision(before, "processing"), boundary=boundary)
+            await self._stage_pipeline(target, before.module_revision("processing"), boundary=boundary)
         except Exception as exc:
             if boundary == "trial":
                 raise
@@ -286,7 +316,7 @@ class RuntimeApplyCoordinator:
             try:
                 self._rollback_saved(stored, previous, written)
                 self._check_selected(previous, stored.plan.expected_revisions)
-                await self._stage_pipeline(before, snapshot_module_revision(target, "processing"), boundary=boundary)
+                await self._stage_pipeline(before, target.module_revision("processing"), boundary=boundary)
                 self.engine.acknowledge_configuration(before, modules=("processing",))
                 if boundary == "module":
                     await self._prepare_pipeline()
@@ -296,7 +326,7 @@ class RuntimeApplyCoordinator:
             raise RuntimeApplyFailure(f"Apply failed; previous pipeline restored: {exc}", rolled_back=True) from exc
         return {"outcome": "applied", "boundary": boundary}
 
-    async def _detach_pipeline(self, snapshot: RuntimeSnapshot):
+    async def _detach_pipeline(self, config: PreparedModuleConfig):
         if self.signal_detacher is not None:
             receipt = await self.signal_detacher()
             if receipt is None:
@@ -304,12 +334,12 @@ class RuntimeApplyCoordinator:
         else:
             if not self.engine.is_module_running("acquisition"):
                 return None
-            data = await self._request(EventType.DetachProcessingInput, self._identity(snapshot))
+            data = await self._request(EventType.DetachProcessingInput, self._identity(config))
             receipt = StreamDrainReceipt.from_value(data)
-        if (receipt.generation != snapshot_generation(snapshot)
-                or receipt.engine_revision != snapshot_engine_revision(snapshot)
-                or receipt.acquisition_revision != snapshot_module_revision(snapshot, "acquisition")
-                or receipt.processing_revision not in (None, snapshot_module_revision(snapshot, "processing"))):
+        if (receipt.generation != config.generation
+                or receipt.engine_revision != config.engine_revision
+                or receipt.acquisition_revision != config.module_revision("acquisition")
+                or receipt.processing_revision not in (None, config.module_revision("processing"))):
             raise RuntimeError("Processing detach receipt belongs to a different configuration")
         return receipt
 
@@ -320,20 +350,24 @@ class RuntimeApplyCoordinator:
     async def _apply_output(self, stored, previous, progress):
         role = stored.plan.module
         owner = self.stimulation if role == "stimulation" else self.actuation
-        before = owner.applied_snapshot
-        target = self.profiles.materialize(ActivationSet(stored.candidates, None))
+        before = self._output_config(owner)
+        target = PreparedModuleConfig.from_snapshot(
+            self.profiles.materialize(ActivationSet(stored.candidates, None))
+        )
         active = owner.is_active
         written = []
 
-        async def restore(snapshot):
-            if not snapshot_is_auto_spawn(snapshot, role):
-                await owner.prepare_external(snapshot)
+        async def restore(config: PreparedModuleConfig | None):
+            if config is None:
+                return
+            if not config.is_auto_spawn(role):
+                await owner.prepare_external(config)
             elif active:
                 if role == "actuation":
-                    await owner.start(snapshot)
+                    await owner.start(config)
                 else:
                     await owner.handle_start_stimulation(
-                        StartStimulationCommand(), settings_snapshot=snapshot,
+                        StartStimulationCommand(), settings_snapshot=config,
                     )
 
         async def release():
@@ -378,29 +412,29 @@ class RuntimeApplyCoordinator:
         return result.data
 
     @staticmethod
-    def _identity(snapshot: RuntimeSnapshot):
-        return snapshot_identity(snapshot, "acquisition")
+    def _identity(config: PreparedModuleConfig):
+        return config.identity.wire_identity("acquisition")
 
     @staticmethod
-    def _receipt(data, snapshot: RuntimeSnapshot, *flags, module=None):
-        if not snapshot_matches_receipt(data, snapshot, *flags, module=module):
+    def _receipt(data, config: PreparedModuleConfig | None, *flags, module=None):
+        if config is None or not config.identity.matches_receipt(data, *flags, module=module):
             raise RuntimeError("Worker did not acknowledge the requested safe boundary")
         return data
 
-    async def _quiesce(self, before: RuntimeSnapshot, state, progress):
+    async def _quiesce(self, before: PreparedModuleConfig, state, progress):
         receipt = None
         if self.engine.is_module_running("acquisition"):
             progress("draining")
             receipt = await self.acquisition.handle_stop_and_drain()
-        if receipt is not None and (receipt.generation != snapshot_generation(before)
-                or receipt.engine_revision != snapshot_engine_revision(before)
-                or receipt.acquisition_revision != snapshot_module_revision(before, "acquisition")
+        if receipt is not None and (receipt.generation != before.generation
+                or receipt.engine_revision != before.engine_revision
+                or receipt.acquisition_revision != before.module_revision("acquisition")
                 or self.engine.is_module_running("processing")
-                and receipt.processing_revision != snapshot_module_revision(before, "processing")):
+                and receipt.processing_revision != before.module_revision("processing")):
             raise RuntimeError("Drain receipt belongs to a different configuration")
         if state.connected:
             data = await self._request(EventType.GetSourceCheckpoint, self._identity(before))
-            if not snapshot_matches_receipt(data, before, module="acquisition", revision_key="acquisition_revision"):
+            if not before.identity.matches_receipt(data, module="acquisition", revision_key="acquisition_revision"):
                 raise RuntimeError("Source checkpoint belongs to a different configuration")
             state.checkpoint = checkpoint_from_receipt(data)
             if state.streaming and data["resume_mode"] == "restart-only":
@@ -414,10 +448,10 @@ class RuntimeApplyCoordinator:
                 )
         return receipt
 
-    async def _restore_ready(self, snapshot: RuntimeSnapshot, state, checkpoint,
+    async def _restore_ready(self, config: PreparedModuleConfig, state, checkpoint,
                              *, require_live_resume=False):
-        await self.engine.start_for_configuration(snapshot)
-        running = self.engine.applied_snapshot
+        await self.engine.start_for_configuration(config)
+        running = self._applied_config() or PreparedModuleConfig()
         if state.acquisition:
             await self.engine.start_module_for_configuration("acquisition", running)
         if state.processing:
@@ -428,14 +462,14 @@ class RuntimeApplyCoordinator:
             await self._prepare_pipeline()
         return resumed_checkpoint
 
-    async def _restore_source(self, running: RuntimeSnapshot, state, checkpoint, *, require_live_resume=False):
+    async def _restore_source(self, running: PreparedModuleConfig, state, checkpoint, *, require_live_resume=False):
         resumed_checkpoint = False
         if state.connected:
             await self.acquisition.handle_connect(ConnectDataProviderCommand())
             if checkpoint is not None or require_live_resume:
                 current = await self._request(EventType.GetSourceCheckpoint, self._identity(running))
                 self._receipt(current, running)
-                if current.get("acquisition_revision") != snapshot_module_revision(running, "acquisition"):
+                if current.get("acquisition_revision") != running.module_revision("acquisition"):
                     raise RuntimeError("Source resume receipt belongs to a different configuration")
                 current_checkpoint = checkpoint_from_receipt(current)
                 if require_live_resume and current["resume_mode"] != "live-current":
@@ -455,8 +489,8 @@ class RuntimeApplyCoordinator:
 
     async def _rebuild_acquisition(self, stored, previous, progress):
         module = "acquisition"
-        before = self.engine.applied_snapshot
-        target = self.engine.prepare_plugins(self._runtime_target(stored), (module,))
+        before = self._applied_config() or PreparedModuleConfig()
+        target = self._prepare_config(self._runtime_target(stored), (module,))
         source = self.acquisition.handle_get_status(GetAcquisitionStatusQuery())
         state = _RestoreState(source.connected, source.streaming)
         stopped = resumed = False
@@ -506,8 +540,8 @@ class RuntimeApplyCoordinator:
             raise RuntimeApplyFailure(f"Module update failed; previous module restored: {exc}", rolled_back=True) from exc
 
     async def _rebuild_processing(self, stored, previous, progress):
-        before = self.engine.applied_snapshot
-        target = self.engine.prepare_plugins(self._runtime_target(stored), ('processing',))
+        before = self._applied_config() or PreparedModuleConfig()
+        target = self._prepare_config(self._runtime_target(stored), ('processing',))
         stopped = attaching = False
         written = []
         try:
@@ -547,13 +581,15 @@ class RuntimeApplyCoordinator:
     async def _rebuild(self, stored, previous, progress):
         plan = stored.plan
         candidate = stored.activation_set(previous)
-        before = self.engine.applied_snapshot
-        target = self.profiles.materialize(candidate)
+        before = self._applied_config() or PreparedModuleConfig()
+        target = PreparedModuleConfig.from_snapshot(self.profiles.materialize(candidate))
         source = self.acquisition.handle_get_status(GetAcquisitionStatusQuery())
         state = _RestoreState(source.connected, source.streaming,
                               acquisition=self.engine.is_module_running("acquisition"),
                               processing=self.engine.is_module_running("processing"))
-        target = self.engine.prepare_plugins(target, tuple(module for module in ENGINE_MODULES if getattr(state, module)))
+        target = self._prepare_config(
+            target, tuple(module for module in ENGINE_MODULES if getattr(state, module)),
+        )
         stopped = False
         resumed = False
         written = []

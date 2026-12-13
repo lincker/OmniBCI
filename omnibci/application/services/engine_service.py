@@ -10,25 +10,19 @@ import inspect
 import logging
 from concurrent.futures import Future
 from contextlib import asynccontextmanager, contextmanager
-from copy import deepcopy
 from threading import RLock, Thread
 from typing import Callable, Optional
 from uuid import uuid4
 
 from omnibci.application.runtime_admission import RuntimeAdmission
 from omnibci.application.configuration.definitions import (
+    PreparedModuleConfig,
+    RuntimeIdentity,
     RuntimeSnapshot,
-    merge_module_settings,
-    snapshot_engine_revision,
-    snapshot_generation,
-    snapshot_is_auto_spawn,
-    snapshot_module_revision,
-    snapshot_module_revisions,
 )
 from omnibci.application.configuration.errors import ProfileRevisionConflict
 from omnibci.application.command_contracts import command_contract, command_event
 from omnibci.application.commands.acquisition_commands import StartStreamCommand
-from omnibci.application.processing_source import binding_for
 from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
 
 from omnibci.shared.events import Event, EventType
@@ -76,8 +70,8 @@ class NeuroEngineService(EnginePort):
         self._admission = admission or RuntimeAdmission()
         self._snapshot_provider = snapshot_provider
         self._plugin_preparer = plugin_preparer
-        self._graph_snapshot: RuntimeSnapshot | None = None
-        self._applied_snapshot: RuntimeSnapshot | None = None
+        self._graph_config: PreparedModuleConfig | None = None
+        self._applied_config: PreparedModuleConfig | None = None
         self._actuation = None
         self._stimulation = None
         self._acquisition = None
@@ -85,7 +79,7 @@ class NeuroEngineService(EnginePort):
         self._signal_setup = None
         self._module_snapshot_provider = None
         self._lifecycle_tasks: dict[tuple[str, str], asyncio.Task] = {}
-        self._recovery_snapshots: dict[str, RuntimeSnapshot] = {}
+        self._recovery_configs: dict[str, PreparedModuleConfig] = {}
         self._engine: Optional[EngineHandle] = None
         self._initialized = False
         self._engine_thread: Optional[Thread] = None
@@ -172,7 +166,7 @@ class NeuroEngineService(EnginePort):
         await self._owned_lifecycle("start", "engine", lambda: self._start_engine_locked(cmd))
 
     async def _start_engine_locked(
-        self, cmd: StartEngineCommand, *, settings_snapshot: RuntimeSnapshot | None = None,
+        self, cmd: StartEngineCommand, *, settings_snapshot: PreparedModuleConfig | RuntimeSnapshot | None = None,
     ) -> None:
         if self._running:
             logger.warning("Engine already running — ignoring StartEngineCommand")
@@ -189,22 +183,21 @@ class NeuroEngineService(EnginePort):
             # Rebuild the engine graph (fresh workers, queues, bus, gateway),
             # then replay result listeners and the WS broadcaster onto
             # the new EventBus — they were registered on the discarded one.
-            snapshot = settings_snapshot
+            snapshot: PreparedModuleConfig | RuntimeSnapshot | None = settings_snapshot
             if snapshot is None and self._snapshot_provider is not None:
                 snapshot = self._snapshot_provider()
             if snapshot is None:
                 if self._snapshot_provider is not None:
                     raise ValueError("snapshot_provider must return a configuration dictionary")
                 snapshot = {"PLUGINS.bindings": []}
-            if not isinstance(snapshot, dict):
+            if not isinstance(snapshot, (dict, PreparedModuleConfig)):
                 raise ValueError("settings_snapshot must be a configuration dictionary")
-            snapshot = deepcopy(snapshot)
-            snapshot["CONFIG.generation"] = str(uuid4())
-            self._engine = self._engine_factory(dict(deepcopy(snapshot)))
+            config = PreparedModuleConfig.from_snapshot(snapshot).with_identity(generation=str(uuid4()))
+            self._engine = self._engine_factory(config.to_dict())
             set_exit = getattr(self._engine, "set_module_exit_listener", None)
             if callable(set_exit):
                 set_exit(self._on_unexpected_module_exit)
-            self._graph_snapshot = snapshot
+            self._graph_config = config
             for event_type, handler in self._subscriptions:
                 self._engine.subscribe(event_type, handler)
             self._needs_rebuild = False
@@ -247,7 +240,7 @@ class NeuroEngineService(EnginePort):
 
         self._running = True
         with self._configuration_lock:
-            self._applied_snapshot = deepcopy(self._graph_snapshot)
+            self._applied_config = self._graph_config
             self._accepting_commands = True
         self._notify_state_changed(None)
         logger.info("NeuroEngine started")
@@ -289,26 +282,36 @@ class NeuroEngineService(EnginePort):
         if callable(notify):
             notify(scope)
 
-    def selected_module_snapshot(self, module) -> RuntimeSnapshot:
-        snapshot: RuntimeSnapshot = self.applied_snapshot or {}
+    def selected_module_config(self, module) -> PreparedModuleConfig:
+        config = self.applied_config or PreparedModuleConfig()
         if self._module_snapshot_provider is not None:
-            selected = self._module_snapshot_provider(module)
-            if snapshot_engine_revision(selected) != snapshot_engine_revision(snapshot):
+            selected = PreparedModuleConfig.from_snapshot(self._module_snapshot_provider(module))
+            if selected.engine_revision != config.engine_revision:
                 raise RuntimeError("Apply the current Engine settings before starting a module")
-            snapshot = merge_module_settings(snapshot, selected, (module,))
-        return self.prepare_plugins(snapshot, (module,))
+            config = config.merge_modules(selected, (module,))
+        return self.prepare_module_config(config, (module,))
 
-    def prepare_plugins(self, snapshot: RuntimeSnapshot, modules) -> RuntimeSnapshot:
+    def selected_module_snapshot(self, module) -> RuntimeSnapshot:
+        return self.selected_module_config(module).to_runtime_snapshot()
+
+    def prepare_module_config(
+        self, snapshot: PreparedModuleConfig | RuntimeSnapshot, modules,
+    ) -> PreparedModuleConfig:
         """Prepare only modules executed locally; external nodes resolve their own files."""
+        config = PreparedModuleConfig.from_snapshot(snapshot)
         local = tuple(module for module in modules if module not in ('stimulation', 'actuation')
-                      or snapshot_is_auto_spawn(snapshot, module))
-        snapshot = deepcopy(snapshot)
+                      or config.is_auto_spawn(module))
         if self._plugin_preparer is None:
             if any(binding.get('slot', '').split('.', 1)[0] in local
-                   for binding in snapshot.get('PLUGINS.bindings', ())):
+                   for binding in config.bindings):
                 raise RuntimeError('Plugin artifact preparation is not configured')
-            return snapshot
-        return self._plugin_preparer(snapshot, local)
+            return config
+        return PreparedModuleConfig.from_snapshot(
+            self._plugin_preparer(config.to_runtime_snapshot(), local)
+        )
+
+    def prepare_plugins(self, snapshot: PreparedModuleConfig | RuntimeSnapshot, modules) -> RuntimeSnapshot:
+        return self.prepare_module_config(snapshot, modules).to_runtime_snapshot()
 
     async def start_reading(self, *, expected_revision, generation, connection_id):
         """Validate the connection inside the same ownership interval as Start."""
@@ -318,10 +321,10 @@ class NeuroEngineService(EnginePort):
         async def start():
             if not self.is_engine_ready or self._acquisition is None:
                 raise RuntimeError("Start the engine and connect the source before reading")
-            snapshot = self.applied_snapshot or {}
+            identity = self.runtime_identity or RuntimeIdentity()
             source = self._acquisition.handle_get_status(GetAcquisitionStatusQuery())
-            if (snapshot_generation(snapshot) != generation
-                    or snapshot_module_revision(snapshot, "acquisition") != expected_revision
+            if (identity.generation != generation
+                    or identity.module_revision("acquisition") != expected_revision
                     or not source.connected or source.connection_id != connection_id):
                 raise ProfileRevisionConflict("Source connection changed; refresh before reading")
             await self._acquisition.handle_start_stream(StartStreamCommand(), prepare_processing=False)
@@ -352,7 +355,7 @@ class NeuroEngineService(EnginePort):
                                 self._admission.clear_quarantine("engine")
                             raise
                         self._admission.clear_quarantine(scope)
-                        self._recovery_snapshots.pop(scope, None)
+                        self._recovery_configs.pop(scope, None)
                 else:
                     async with self.runtime_transition(scope, reservation=reservation):
                         await action()
@@ -415,7 +418,8 @@ class NeuroEngineService(EnginePort):
         if (not self._admission.is_transition_owner or not self._admission.owns(module)
                 or not self.is_engine_ready):
             raise RuntimeError("A running transition must own module startup")
-        await self._engine.start_module(module, dict(deepcopy(snapshot)))
+        config = PreparedModuleConfig.from_snapshot(snapshot)
+        await self._engine.start_module(module, config.to_dict())
         if module == "processing" and self._signal_setup is not None:
             self._signal_setup.reset()
         self._notify_state_changed(module)
@@ -569,21 +573,23 @@ class NeuroEngineService(EnginePort):
             raise RuntimeError("A runtime configuration transition must own this operation")
         await self._stop_engine_locked(StopEngineCommand())
 
-    async def start_for_configuration(self, snapshot: RuntimeSnapshot):
+    async def start_for_configuration(self, snapshot: PreparedModuleConfig | RuntimeSnapshot):
         if not self._admission.is_transition_owner or not self._admission.owns("engine"):
             raise RuntimeError("A runtime configuration transition must own this operation")
         await self._start_engine_locked(StartEngineCommand(), settings_snapshot=snapshot)
 
-    def acknowledge_configuration(self, snapshot: RuntimeSnapshot, *, modules=None):
+    def acknowledge_configuration(self, snapshot: PreparedModuleConfig | RuntimeSnapshot, *, modules=None):
         scopes = "engine" if modules is None else modules
         if not self._admission.is_transition_owner or not self._admission.owns(scopes) or not self.is_engine_ready:
             raise RuntimeError("A running configuration transition must own this operation")
         with self._configuration_lock:
-            updated: RuntimeSnapshot = (deepcopy(snapshot) if modules is None else
-                                        merge_module_settings(self._applied_snapshot or {}, snapshot, modules))
-            updated["CONFIG.generation"] = self.generation
-            self._applied_snapshot = updated
-            self._graph_snapshot = deepcopy(updated)
+            incoming = PreparedModuleConfig.from_snapshot(snapshot)
+            base = self._applied_config or PreparedModuleConfig()
+            updated = (
+                incoming if modules is None else base.merge_modules(incoming, modules)
+            ).with_identity(generation=self.generation)
+            self._applied_config = updated
+            self._graph_config = updated
         self._notify_state_changed(None)
 
     @property
@@ -609,10 +615,22 @@ class NeuroEngineService(EnginePort):
         return bool(self._actuation and self._actuation.process_alive)
 
     @property
+    def applied_config(self) -> PreparedModuleConfig | None:
+        """Return the immutable acknowledged foundation and module configuration."""
+        with self._configuration_lock:
+            return self._applied_config
+
+    @property
+    def runtime_identity(self) -> RuntimeIdentity | None:
+        """Return the immutable identity of the acknowledged Engine configuration."""
+        with self._configuration_lock:
+            return self._applied_config.identity if self._applied_config is not None else None
+
+    @property
     def applied_snapshot(self) -> RuntimeSnapshot | None:
         """Return a detached copy; saved edits cannot mutate a running graph."""
         with self._configuration_lock:
-            return deepcopy(self._applied_snapshot)
+            return self._applied_config.to_runtime_snapshot() if self._applied_config is not None else None
 
     @property
     def foundation_requires_cleanup(self) -> bool:
@@ -625,34 +643,34 @@ class NeuroEngineService(EnginePort):
     def runtime_package_snapshots(self) -> tuple[RuntimeSnapshot, ...]:
         """Retain both acknowledged and attempted graph packages until ownership ends."""
         with self._configuration_lock:
-            snapshots = [snapshot for module, snapshot in self._recovery_snapshots.items()
-                         if module in self._admission.recovery_status]
+            configs = [config for module, config in self._recovery_configs.items()
+                       if module in self._admission.recovery_status]
             if self.foundation_requires_cleanup:
-                snapshots.extend(snapshot for snapshot in (self._applied_snapshot, self._graph_snapshot)
-                                 if snapshot is not None)
-            return tuple(deepcopy(snapshot) for snapshot in snapshots)
+                configs.extend(config for config in (self._applied_config, self._graph_config)
+                               if config is not None)
+            return tuple(config.to_runtime_snapshot() for config in configs)
 
     @property
     def applied_revisions(self) -> dict[str, str | None] | None:
         with self._configuration_lock:
-            if self._applied_snapshot is None:
+            if self._applied_config is None:
                 return None
-            return {**snapshot_module_revisions(self._applied_snapshot),
-                    "engine": snapshot_engine_revision(self._applied_snapshot)}
+            return {**self._applied_config.identity.revisions_dict(),
+                    "engine": self._applied_config.engine_revision}
 
     @property
     def generation(self) -> str | None:
         with self._configuration_lock:
-            return snapshot_generation(self._applied_snapshot)
+            return self._applied_config.generation if self._applied_config is not None else None
 
     @contextmanager
     def acquisition_owner_guard(self):
         """Hold the configuration guard while capturing or validating acquisition ownership."""
         with self._configuration_lock:
-            snapshot = self._applied_snapshot
+            config = self._applied_config
             yield (
-                deepcopy(binding_for(snapshot, "acquisition.source")),
-                snapshot_generation(snapshot),
+                config.binding_for("acquisition.source") if config is not None else None,
+                config.generation if config is not None else None,
             )
 
     def is_peer_connected(self, peer_name: str) -> bool:

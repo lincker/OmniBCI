@@ -17,6 +17,7 @@ from omnibci.application.commands.engine_commands import (
 from omnibci.application.queries.engine_queries import GetEngineStatusQuery
 from omnibci.application.services.engine_service import NeuroEngineService
 from omnibci.application.events import CommandResult
+from omnibci.application.configuration.definitions import PreparedModuleConfig
 from omnibci.application.configuration.errors import ProfileRevisionConflict
 from omnibci.application.services.command_result_service import CommandExecutionError, CommandResultBroker, CommandTimeoutError
 from omnibci.shared.events import Event, EventType
@@ -390,7 +391,7 @@ class TestNeuroEngineServiceStart:
         manager = MagicMock(is_alive=False)
         manager.start.side_effect = RuntimeError("effector unavailable")
         actuation_service._process_manager = manager
-        engine_service._graph_snapshot = {"ACTUATION.auto_spawn": True}
+        engine_service._graph_config = PreparedModuleConfig.from_snapshot({"ACTUATION.auto_spawn": True})
         thread = MagicMock()
         thread.is_alive.return_value = True
 
@@ -445,14 +446,14 @@ def running_modules(engine_service, mock_engine):
     engine_service._running = engine_service._accepting_commands = True
     engine_service._engine_thread = MagicMock()
     engine_service._engine_thread.is_alive.return_value = True
-    engine_service._applied_snapshot = {
+    engine_service._applied_config = PreparedModuleConfig.from_snapshot({
         "CONFIG.generation": "foundation",
         "CONFIG.engine_revision": "engine",
         "CONFIG.module_revisions": {module: module for module in (
             "acquisition", "processing", "stimulation", "actuation",
         )},
         "PLUGINS.bindings": [],
-    }
+    })
     mock_engine.is_peer_connected.return_value = False
     acquisition, commands, signal = MagicMock(), MagicMock(), MagicMock()
     signal.detach = AsyncMock()
@@ -1134,8 +1135,8 @@ def test_paused_or_unresolved_graph_retains_acknowledged_and_attempted_packages(
     from unittest.mock import Mock
 
     service = NeuroEngineService(Mock())
-    service._applied_snapshot = _pkg_snapshot("1.0.0")
-    service._graph_snapshot = _pkg_snapshot("2.0.0")
+    service._applied_config = PreparedModuleConfig.from_snapshot(_pkg_snapshot("1.0.0"))
+    service._graph_config = PreparedModuleConfig.from_snapshot(_pkg_snapshot("2.0.0"))
     service._running = running
     service._restart_blocked = blocked
     service._engine_thread = Mock(is_alive=Mock(return_value=alive))
@@ -1146,8 +1147,8 @@ def test_paused_or_unresolved_graph_retains_acknowledged_and_attempted_packages(
     assert references == (_pkg_snapshot("1.0.0"), _pkg_snapshot("2.0.0"))
     references[0]["PLUGINS.bindings"][0]["selection"]["version"] = "changed"
     references[1]["PLUGINS.bindings"][0]["parameters"]["gain"] = 99
-    assert service._applied_snapshot == _pkg_snapshot("1.0.0")
-    assert service._graph_snapshot == _pkg_snapshot("2.0.0")
+    assert service._applied_config.to_dict() == _pkg_snapshot("1.0.0")
+    assert service._graph_config.to_dict() == _pkg_snapshot("2.0.0")
     assert not service.is_engine_ready
 
 
@@ -1155,8 +1156,8 @@ def test_clean_stopped_engine_does_not_retain_historical_package_snapshots():
     from unittest.mock import Mock
 
     service = NeuroEngineService(Mock())
-    service._applied_snapshot = _pkg_snapshot("1.0.0")
-    service._graph_snapshot = _pkg_snapshot("2.0.0")
+    service._applied_config = PreparedModuleConfig.from_snapshot(_pkg_snapshot("1.0.0"))
+    service._graph_config = PreparedModuleConfig.from_snapshot(_pkg_snapshot("2.0.0"))
     service._engine_thread = Mock(is_alive=Mock(return_value=False))
     assert service.runtime_package_snapshots == ()
     assert service.applied_snapshot == _pkg_snapshot("1.0.0")
@@ -1221,15 +1222,17 @@ def test_preparation_copies_inputs_and_excludes_externally_owned_outputs():
 def test_module_snapshot_is_prepared_before_returning_it_to_a_host():
     from unittest.mock import Mock
 
-    callback = Mock(side_effect=lambda snapshot, modules: {**snapshot, "PLUGINS.artifacts": {"slot": "checked"}})
+    callback = Mock(side_effect=lambda snapshot, modules: {**snapshot, "PLUGINS.artifacts": {"slot": {"pin": "checked"}}})
     engine = NeuroEngineService(Mock(), plugin_preparer=callback)
-    engine._applied_snapshot = {"PLUGINS.bindings": [], "CONFIG.engine_revision": "engine"}
+    engine._applied_config = PreparedModuleConfig.from_snapshot(
+        {"PLUGINS.bindings": [], "CONFIG.engine_revision": "engine"}
+    )
     engine._module_snapshot_provider = lambda module: {
         "PLUGINS.bindings": [], "CONFIG.engine_revision": "engine",
         "CONFIG.module_revisions": {module: "revision"},
     }
     selected = engine.selected_module_snapshot("acquisition")
-    assert selected["PLUGINS.artifacts"] == {"slot": "checked"}
+    assert selected["PLUGINS.artifacts"] == {"slot": {"pin": "checked"}}
     assert callback.call_args.args[1] == ("acquisition",)
     assert "PLUGINS.artifacts" not in engine.applied_snapshot
 
@@ -1259,7 +1262,7 @@ async def test_module_acknowledgement_and_rollback_preserve_concurrent_output_up
             {"slot": "actuation.effector", "parameters": {"value": 0}},
         ],
     }
-    service._applied_snapshot = deepcopy(original)
+    service._applied_config = PreparedModuleConfig.from_snapshot(deepcopy(original))
     first, second = deepcopy(original), deepcopy(original)
     first["CONFIG.module_revisions"]["stimulation"] = "s1"
     first["STIMULATION.renderer"] = "new"
@@ -1289,7 +1292,9 @@ def reading_engine():
     engine._running = engine._accepting_commands = True
     engine._engine = Mock()
     engine._engine_thread = Mock(is_alive=lambda: True)
-    engine._applied_snapshot = {"CONFIG.generation": "generation", "CONFIG.module_revisions": {"acquisition": "revision"}}
+    engine._applied_config = PreparedModuleConfig.from_snapshot(
+        {"CONFIG.generation": "generation", "CONFIG.module_revisions": {"acquisition": "revision"}}
+    )
     engine._acquisition = Mock(
         handle_get_status=lambda _: SimpleNamespace(connected=True, connection_id="connection"),
         handle_start_stream=AsyncMock(),

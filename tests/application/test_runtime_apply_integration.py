@@ -10,6 +10,7 @@ import pytest
 from omnibci.application.commands.acquisition_commands import ConnectDataProviderCommand, StartStreamCommand
 from omnibci.application.commands.engine_commands import StartEngineCommand, StopEngineCommand
 from omnibci.application.services.engine_service import NeuroEngineService
+from omnibci.application.configuration.definitions import PreparedModuleConfig
 from omnibci.application.configuration.service import ConfigurationService
 from omnibci.application.services.runtime_apply_service import RuntimeApplyCoordinator
 from omnibci.application.services.runtime_configuration_service import RuntimeConfigurationService
@@ -158,11 +159,11 @@ async def test_current_actions_connect_and_start_processing_with_real_workers(tm
 
     try:
         engine.admission.quarantine("External output stop is unconfirmed", "stimulation")
-        engine._recovery_snapshots["stimulation"] = {
+        engine._recovery_configs["stimulation"] = PreparedModuleConfig.from_snapshot({
             "STIMULATION.auto_spawn": False,
             "CONFIG.module_revisions": {"stimulation": "unconfirmed"},
             "PLUGINS.bindings": [{"slot": "stimulation.paradigm", "plugin_id": "retained.external"}],
-        }
+        })
         assert engine.runtime_package_snapshots
         assert not engine.foundation_requires_cleanup
         source = current("acquisition")
