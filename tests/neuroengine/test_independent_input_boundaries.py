@@ -193,7 +193,7 @@ async def test_processing_readiness_wait_does_not_block_acquisition_stop():
     async def wait_ready(channels):
         entered.set()
         await release.wait()
-    engine._wait_for_workers = wait_ready
+    engine._workers._wait_for_workers = wait_ready
     starting = asyncio.create_task(engine.start_module("processing", {}))
     try:
         await entered.wait()

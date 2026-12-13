@@ -1471,6 +1471,7 @@ async def test_processing_stop_drains_abandoned_queue_and_blocks_dirty_restart(r
     eng.acquisition_worker.is_alive.return_value = True
     eng.signal_processing_worker.is_alive.return_value = False
     eng._ready_modules.add("acquisition")
+    eng._loop = asyncio.get_running_loop()
     eng._started = True
     from omnibci.domain.ports.acquisition import SourceChunk
     data.put_data(SignalChunk(0, 0, SourceChunk(samples=np.zeros((1, 2)), events=np.zeros(2, dtype=np.int64))))
@@ -1479,7 +1480,7 @@ async def test_processing_stop_drains_abandoned_queue_and_blocks_dirty_restart(r
     assert await eng._drain_abandoned_processing_queue(timeout_s=0.1) is False
     assert eng.processing_queue_dirty is True
     with pytest.raises(RuntimeError, match="cleanup was not confirmed"):
-        await eng._start_module("processing", {})
+        await eng.start_module("processing", {})
 
     # Discard earlier unconsumed flush command and respond to the next flush request.
     while not cmd_queue.empty():

@@ -170,7 +170,7 @@ async def test_autonomous_engine_worker_exit_pushes_projection_without_client_co
         if module == "acquisition":
             engine._acquisition_started = False
 
-    engine._stop_module = fake_stop_module  # type: ignore[method-assign]
+    engine._workers.stop_module_locked = fake_stop_module  # type: ignore[method-assign]
 
     service = NeuroEngineService(engine_factory=lambda _snap: engine)
     service._engine = engine
