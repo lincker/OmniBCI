@@ -60,7 +60,12 @@ def test_runtime_snapshot_endpoint_returns_instance_scoped_monotonic_revisions(
     assert second == data1
 
     # State transition advances revision monotonically.
-    acquisition_service._connected = True
+    from omnibci.application.events import AcquisitionSnapshot
+    from omnibci.shared.events import Event, EventType
+
+    acquisition_service.on_acquisition_state(
+        Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-1"))
+    )
     third = api_client.get("/api/v1/runtime/snapshot").json()["data"]
     assert third["revision"] == 2
     assert third["acquisition"]["connected"] is True
@@ -335,3 +340,336 @@ def test_request_refresh_inside_collect_state_does_not_deadlock(
     snap = projection.snapshot()
     assert snap["instance_id"] == "inst-reentrant"
     assert snap["revision"] == 1
+
+
+def _assert_projection_signal_invariant(snapshot: dict) -> None:
+    acq = snapshot["acquisition"]
+    sig = snapshot["signal"]
+    if sig is None:
+        return
+    descriptor = sig.get("acquisition_descriptor")
+    readiness = sig.get("readiness") or {}
+    receipt = readiness.get("receipt")
+    if descriptor is not None:
+        assert acq["connected"] is True
+        assert isinstance(acq["connection_id"], str) and acq["connection_id"]
+        assert descriptor.get("connection_id") == acq["connection_id"]
+    if readiness.get("ready") is True:
+        assert acq["connected"] is True
+        assert isinstance(acq["connection_id"], str) and acq["connection_id"]
+        assert isinstance(descriptor, dict) and descriptor.get("connection_id") == acq["connection_id"]
+        assert isinstance(receipt, dict) and receipt.get("connection_id") == acq["connection_id"]
+    else:
+        assert receipt is None
+
+
+def _projection_signal_harness():
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from omnibci.application.configuration.models import ActivationSet
+    from omnibci.application.events import AcquisitionSnapshot, CommandResult, StreamDrainReceipt
+    from omnibci.application.queries.engine_queries import EngineStatusResult
+    from omnibci.application.runtime_admission import RuntimeAdmission
+    from omnibci.application.services.acquisition_service import AcquisitionAppService
+    from omnibci.application.services.signal_setup_service import SignalSetupService
+    from omnibci.application.source_metadata import source_descriptor
+    from omnibci.domain.channel_mapping import ChannelBinding, ProcessingInput
+    from omnibci.domain.ports.acquisition import SourceObservation
+    from omnibci.domain.signal_info import ChannelDescriptor, SignalInfo
+    from omnibci.shared.events import Event, EventType
+
+    source_binding = {
+        "slot": "acquisition.source",
+        "kind": "acquisition",
+        "selection": {"package_id": "test.source", "contribution_id": "default", "version": "1"},
+        "parameters": {"sample_rate": 500},
+    }
+    setup = ProcessingInput(outputs=(ChannelBinding("O1", "channel-0"),)).to_dict()
+    snapshot = {
+        "CONFIG.module_revisions": {"acquisition": "a" * 64, "processing": "p" * 64},
+        "CONFIG.engine_revision": "s" * 64,
+        "CONFIG.generation": "gen-1",
+        "ACQUISITION.sample_rate": 500,
+        "PLUGINS.bindings": [
+            {
+                "slot": "processing.decoder",
+                "processing_input": setup,
+                "selection": {"package_id": "test.decoder", "contribution_id": "default", "version": "1"},
+            },
+            {
+                "slot": "processing.epoch_detector",
+                "selection": {"package_id": "test.detector", "contribution_id": "default", "version": "1"},
+            },
+            source_binding,
+        ],
+    }
+
+    def make_metadata(connection_id: str) -> dict:
+        descriptor = source_descriptor(
+            SourceObservation(
+                native_text="native",
+                signal_info=SignalInfo(
+                    sample_rate=500,
+                    channels=(
+                        ChannelDescriptor("O1", signal_type="unknown", unit="uV", index=0, channel_id="channel-0"),
+                    ),
+                ),
+                native_event="final-row",
+                provenance="device-reported",
+            ),
+            source_id="test.source/default@1",
+            connection_id=connection_id,
+        )
+        return {
+            "source_id": "test.source/default@1",
+            "connection_id": connection_id,
+            "metadata": f"connection {connection_id}",
+            "descriptor": descriptor,
+            "descriptor_error": None,
+        }
+
+    state = {"connection_id": "conn-A"}
+    admission = RuntimeAdmission()
+
+    def handle_command(event_type, payload=None, *, timeout_s=None):
+        if event_type is EventType.ConnectDataProvider:
+            return CommandResult("connect", "ConnectDataProvider", True)
+        if event_type is EventType.GetSourceMetadata:
+            return CommandResult("meta", "GetSourceMetadata", True, data=make_metadata(state["connection_id"]))
+        if event_type is EventType.PrepareSignalProcessing:
+            return CommandResult("prep", "PrepareSignalProcessing", True, data=deepcopy(payload["receipt"]))
+        if event_type is EventType.AttachProcessingInput:
+            return CommandResult("attach", "AttachProcessingInput", True, data={**deepcopy(payload), "attached": True})
+        if event_type is EventType.DetachProcessingInput:
+            return CommandResult(
+                "detach",
+                "DetachProcessingInput",
+                True,
+                data=StreamDrainReceipt(
+                    snapshot["CONFIG.generation"],
+                    snapshot["CONFIG.module_revisions"]["acquisition"],
+                    0,
+                    0,
+                    False,
+                    engine_revision=snapshot["CONFIG.engine_revision"],
+                    processing_revision=snapshot["CONFIG.module_revisions"]["processing"],
+                ).to_dict(),
+            )
+        raise AssertionError(f"Unexpected command: {event_type}")
+
+    executor = MagicMock()
+    executor.request.side_effect = handle_command
+
+    engine = SimpleNamespace(
+        admission=admission,
+        is_engine_ready=True,
+        applied_snapshot=snapshot,
+        generation=snapshot["CONFIG.generation"],
+        is_module_running=lambda module: module in ("acquisition", "processing"),
+        handle_get_status=lambda _q: EngineStatusResult(
+            running=True,
+            acquisition_alive=True,
+            processor_alive=True,
+            stimulation_connected=False,
+            actuation_connected=False,
+        ),
+    )
+    profiles = SimpleNamespace(
+        selected_configuration=lambda modules: ActivationSet({}, None),
+        materialize=lambda activation: {},
+        get_plugin_configuration=lambda *args: SimpleNamespace(channel_requirements=None),
+    )
+    acquisition = AcquisitionAppService(
+        executor,
+        admission=admission,
+        generation_provider=lambda: engine.generation,
+    )
+    acquisition.set_metadata_binding(lambda: deepcopy(source_binding))
+    signal_setup = SignalSetupService(profiles, engine, acquisition, executor)
+    idle_output = SimpleNamespace(status=lambda _ready: {"active": False, "connected": False})
+    projection = RuntimeStateProjection(
+        instance_id="inst-consistency",
+        engine=engine,
+        acquisition=acquisition,
+        stimulation=idle_output,
+        actuation=idle_output,
+        signal_setup=signal_setup,
+    )
+
+    def connect_and_prepare(connection_id: str) -> None:
+        state["connection_id"] = connection_id
+        acquisition.on_acquisition_state(
+            Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, connection_id))
+        )
+        acquisition.get_descriptor(refresh=True)
+        signal_setup.prepare()
+
+    return projection, acquisition, signal_setup, executor, state, connect_and_prepare
+
+
+def test_projection_stays_consistent_across_reconnect_and_reaches_ready_b():
+    from threading import Event as ThreadEvent, Thread
+
+    projection, acquisition, signal_setup, _, _, connect_and_prepare = _projection_signal_harness()
+    connect_and_prepare("conn-A")
+
+    entered, release = ThreadEvent(), ThreadEvent()
+    original_read = signal_setup.read
+    pause_once = [True]
+
+    def interleaved_read(*args, **kwargs):
+        if pause_once[0]:
+            pause_once[0] = False
+            entered.set()
+            assert release.wait(timeout=2.0)
+        return original_read(*args, **kwargs)
+
+    signal_setup.read = interleaved_read
+    collected = []
+    thread = Thread(target=lambda: collected.append(projection.snapshot()))
+    thread.start()
+    assert entered.wait(timeout=2.0)
+
+    connect_and_prepare("conn-B")
+    release.set()
+    thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    assert len(collected) == 1
+
+    first_snap = collected[0]
+    _assert_projection_signal_invariant(first_snap)
+
+    stable_snap = projection.snapshot()
+    _assert_projection_signal_invariant(stable_snap)
+    assert stable_snap["acquisition"]["connected"] is True
+    assert stable_snap["acquisition"]["connection_id"] == "conn-B"
+    assert stable_snap["signal"]["acquisition_descriptor"]["connection_id"] == "conn-B"
+    assert stable_snap["signal"]["readiness"]["ready"] is True
+    assert stable_snap["signal"]["readiness"]["receipt"]["connection_id"] == "conn-B"
+
+
+def test_projection_publishes_not_ready_without_conflicting_metadata_on_repeated_churn():
+    from threading import Event as ThreadEvent, Thread
+    from omnibci.application.events import AcquisitionSnapshot
+    from omnibci.shared.events import Event, EventType
+
+    projection, acquisition, signal_setup, _, _, connect_and_prepare = _projection_signal_harness()
+    connect_and_prepare("conn-A")
+
+    call_count = [0]
+    attempt2_raw_ready = []
+    entered_1, release_1 = ThreadEvent(), ThreadEvent()
+    entered_2, release_2 = ThreadEvent(), ThreadEvent()
+    original_read = signal_setup.read
+
+    def churning_read(*args, **kwargs):
+        call_count[0] += 1
+        if call_count[0] == 1:
+            entered_1.set()
+            assert release_1.wait(timeout=2.0)
+            return original_read(*args, **kwargs)
+        result = original_read(*args, **kwargs)
+        if call_count[0] == 2:
+            # Compute a ready B result first, then invalidate B -> C before returning it
+            # so only the final reconciliation safeguard can clear readiness.
+            attempt2_raw_ready.append(result["readiness"]["ready"])
+            entered_2.set()
+            assert release_2.wait(timeout=2.0)
+        return result
+
+    signal_setup.read = churning_read
+    collected = []
+    thread = Thread(target=lambda: collected.append(projection.snapshot()))
+    thread.start()
+
+    assert entered_1.wait(timeout=2.0)
+    connect_and_prepare("conn-B")
+    release_1.set()
+
+    assert entered_2.wait(timeout=2.0)
+    acquisition.on_acquisition_state(
+        Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-C"))
+    )
+    release_2.set()
+
+    thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    assert len(collected) == 1
+    assert call_count[0] == 2
+    assert attempt2_raw_ready == [True]
+
+    churn_snap = collected[0]
+    _assert_projection_signal_invariant(churn_snap)
+    assert churn_snap["signal"]["readiness"]["ready"] is False
+    assert churn_snap["signal"]["readiness"]["receipt"] is None
+
+    connect_and_prepare("conn-C")
+    stable_snap = projection.snapshot()
+    _assert_projection_signal_invariant(stable_snap)
+    assert stable_snap["acquisition"]["connection_id"] == "conn-C"
+    assert stable_snap["signal"]["readiness"]["ready"] is True
+    assert stable_snap["signal"]["readiness"]["receipt"]["connection_id"] == "conn-C"
+
+
+@pytest.mark.parametrize("blocked_command", ["ConnectDataProvider", "GetSourceMetadata"])
+def test_projection_completes_while_acquisition_worker_command_is_blocked(blocked_command):
+    from threading import Event as ThreadEvent, Thread
+    from omnibci.application.commands.acquisition_commands import ConnectDataProviderCommand
+    from omnibci.shared.events import EventType
+
+    projection, acquisition, _, executor, _, connect_and_prepare = _projection_signal_harness()
+    connect_and_prepare("conn-A")
+
+    command_entered, release_command = ThreadEvent(), ThreadEvent()
+    original_request = executor.request.side_effect
+    target_event = (
+        EventType.ConnectDataProvider if blocked_command == "ConnectDataProvider" else EventType.GetSourceMetadata
+    )
+
+    def blocking_request(event_type, payload=None, *, timeout_s=None):
+        if event_type is target_event:
+            command_entered.set()
+            assert release_command.wait(timeout=3.0)
+        return original_request(event_type, payload, timeout_s=timeout_s)
+
+    executor.request.side_effect = blocking_request
+
+    worker_errors = []
+
+    def run_command():
+        try:
+            if blocked_command == "ConnectDataProvider":
+                acquisition.handle_connect(ConnectDataProviderCommand(), prepare_processing=False)
+            else:
+                acquisition.get_metadata(refresh=True)
+        except BaseException as exc:
+            worker_errors.append(exc)
+
+    cmd_thread = Thread(target=run_command)
+    cmd_thread.start()
+    try:
+        assert command_entered.wait(timeout=2.0)
+
+        snap_result = []
+        proj_done = ThreadEvent()
+
+        def run_projection():
+            snap_result.append(projection.snapshot())
+            proj_done.set()
+
+        proj_thread = Thread(target=run_projection)
+        proj_thread.start()
+        try:
+            assert proj_done.wait(timeout=1.5), (
+                f"Projection blocked behind in-flight {blocked_command}"
+            )
+            _assert_projection_signal_invariant(snap_result[0])
+        finally:
+            release_command.set()
+            proj_thread.join(timeout=2.0)
+            assert not proj_thread.is_alive()
+    finally:
+        release_command.set()
+        cmd_thread.join(timeout=2.0)
+        assert not cmd_thread.is_alive()
+    assert worker_errors == []

@@ -22,6 +22,7 @@ from omnibci.application.processing_source import (
 )
 from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
 from omnibci.application.runtime_admission import AsyncSyncRLock, admitted
+from omnibci.application.services.acquisition_service import AcquisitionObservation
 from omnibci.application.services.command_result_service import (
     CommandTimeoutError,
     call_service_async,
@@ -91,7 +92,7 @@ class SignalSetupService:
             self._admission.quarantine(self._preparation_error, "processing")
         self._notify_state_changed()
 
-    def read(self):
+    def read(self, *, acquisition_observation=None):
         accepted = self.profiles.selected_configuration(("acquisition", "processing"))
         source_error = self._preparation_error
         try:
@@ -112,7 +113,37 @@ class SignalSetupService:
         selected_input = accepted_input if accepted_settings else active_input
         decoder = binding_for(selected, "processing.decoder") or {}
         source_binding = binding_for(selected, "acquisition.source")
-        metadata = self.acquisition.cached_descriptor_for(source_binding) if active else None
+        observation = acquisition_observation
+        if observation is None:
+            observe = getattr(self.acquisition, "observe", None)
+            if callable(observe):
+                candidate = observe()
+                if isinstance(candidate, AcquisitionObservation):
+                    observation = candidate
+        if observation is not None:
+            acq_connected = bool(observation.connected)
+            acq_connection_id = observation.connection_id
+            has_connection_id = True
+            metadata = observation.descriptor_for(source_binding) if active else None
+        else:
+            metadata = self.acquisition.cached_descriptor_for(source_binding) if active else None
+            get_status = getattr(self.acquisition, "handle_get_status", None)
+            if callable(get_status):
+                status = get_status(GetAcquisitionStatusQuery())
+                acq_connected = bool(getattr(status, "connected", True))
+                has_connection_id = hasattr(status, "connection_id")
+                acq_connection_id = getattr(status, "connection_id", None) if has_connection_id else None
+            else:
+                acq_connected = True
+                has_connection_id = False
+                acq_connection_id = None
+        if metadata is not None:
+            if not acq_connected or (
+                has_connection_id
+                and (not isinstance(acq_connection_id, str) or not acq_connection_id
+                     or metadata.get("connection_id") != acq_connection_id)
+            ):
+                metadata = None
         if metadata is not None:
             try:
                 validate_source_binding(selected, metadata)
@@ -128,8 +159,11 @@ class SignalSetupService:
             receipt = replace(receipt, processing_revision=active["CONFIG.module_revisions"]["processing"])
         ready = bool(self.engine.is_module_running("processing")
                      and self.engine.is_module_running("acquisition")
+                     and acq_connected
                      and (self._admission is None or not self._admission.requires_recovery("processing"))
                      and not source_error and active and metadata and receipt
+                     and isinstance(receipt.connection_id, str) and bool(receipt.connection_id)
+                     and (not has_connection_id or receipt.connection_id == acq_connection_id)
                      and self._bound_key == processing_binding_key(selected)
                      and self._bound_key == processing_binding_key(active)
                      and receipt.generation == active.get("CONFIG.generation")

@@ -357,7 +357,10 @@ async def _build_container_services(host_settings, allow_process_termination, pa
                          actuation_snapshot=lambda: configuration.materialize(configuration.selected_configuration(("actuation",))),
                          admission=engine_service.admission)
     container.configuration_service = configuration
-    container.acquisition_service.set_metadata_binding(lambda: _acquisition_binding(engine_service))
+    container.acquisition_service.set_metadata_binding(
+        lambda: _acquisition_binding(engine_service),
+        owner_guard=engine_service.acquisition_owner_guard,
+    )
     container.signal_setup_service = SignalSetupService(
         configuration, engine_service, container.acquisition_service,
         container.command_results,

@@ -106,9 +106,12 @@ def test_read_does_not_query_metadata_or_hide_pending_delivery(harness):
 
 def test_read_keeps_independent_counter_snapshots_and_capture_time_identity(harness):
     service, _, cache, _, state = harness
+    from omnibci.application.events import AcquisitionSnapshot
+    from omnibci.shared.events import Event as BusEvent
+
     state.update(status="capturing", connection_id="old-connection", acquisition_revision="b" * 64)
     cache.return_value["received"] = 3
-    service._connection_id = "new-connection"
+    service.on_acquisition_state(BusEvent(EventType.AcquisitionState, AcquisitionSnapshot(True, True, "new-connection")))
     result = service.get_preview(generation="generation", capture_id="capture")
     assert result["received"] == 3 and result["enqueued"] == 2
     assert result["connection_id"] == "old-connection" and result["acquisition_revision"] == "b" * 64
@@ -170,10 +173,20 @@ def test_cache_cannot_return_a_chunk_from_another_capture(harness):
 @pytest.mark.parametrize("action", ["start", "stop"])
 async def test_inflight_preview_read_does_not_reject_source_controls(harness, engine_service, detail, action):
     service, executor, cache, _, state = harness
+    from omnibci.application.services.acquisition_service import AcquisitionObservation
+    from omnibci.domain.signal_info import ChannelDescriptor, SignalInfo
+
     service._admission = engine_service.admission
-    service._connected, service._connection_id = True, "connection"
-    service._descriptor = MagicMock(sample_rate=250, signal_channel_count=1)
-    service._raw_metadata = {"source_id": "source", "descriptor": {"provenance": "protocol-defined"}}
+    service._observation = AcquisitionObservation(
+        connected=True,
+        connection_id="connection",
+        source_id="source",
+        descriptor=SignalInfo(
+            sample_rate=250,
+            channels=(ChannelDescriptor("C3", index=0, channel_id="channel-0"),),
+        ),
+        raw_metadata={"source_id": "source", "descriptor": {"provenance": "protocol-defined"}},
+    )
     engine_service._acquisition = service
     engine_service._running = engine_service._accepting_commands = True
     engine_service._engine_thread = MagicMock()

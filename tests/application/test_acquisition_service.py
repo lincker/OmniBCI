@@ -43,7 +43,7 @@ class TestAcquisitionConnect:
         # Projection semantics: commands dispatch intent; only worker-reported
         # AcquisitionState events (on_acquisition_state) move the flags.
         acquisition_service.handle_connect(ConnectDataProviderCommand())
-        assert acquisition_service._connected is False
+        assert acquisition_service.handle_get_status(GetAcquisitionStatusQuery()).connected is False
 
     def test_disconnect_dispatches_event(self, acquisition_service, mock_engine):
         acquisition_service.handle_disconnect(DisconnectDataProviderCommand())
@@ -60,7 +60,7 @@ class TestAcquisitionStream:
 
     def test_start_stream_does_not_guess_state(self, acquisition_service):
         acquisition_service.handle_start_stream(StartStreamCommand())
-        assert acquisition_service._streaming is False
+        assert acquisition_service.handle_get_status(GetAcquisitionStatusQuery()).streaming is False
 
     def test_stop_stream_waits_for_processing_drain(self):
         executor = MagicMock()
@@ -235,13 +235,14 @@ def test_metadata_preserves_opaque_plugin_text_and_exposes_acquisition_descripto
     assert value["metadata"] == raw
     value["metadata"] = "changed by caller"
     value["descriptor"]["channels"][0]["name"] = "changed by caller"
-    assert service._raw_metadata["metadata"] == raw
-    assert service._raw_metadata["descriptor"]["channels"][0]["name"] == "C3"
+    assert service.observe().raw_metadata["metadata"] == raw
+    assert service.observe().raw_metadata["descriptor"]["channels"][0]["name"] == "C3"
     assert service.cached_descriptor == deepcopy(metadata)
     status = service.handle_get_status(GetAcquisitionStatusQuery())
     assert status.sample_rate == 250 and status.channel_count == 1
     assert status.metadata_provenance == "device-reported"
-    provider.assert_called_once_with()
+    # Consulted at metadata read start and again in the publication guard; not re-read by status.
+    assert provider.call_args_list == [call(), call()]
     executor.request.assert_called_once_with(EventType.GetSourceMetadata, {"refresh": True}, timeout_s=5.0)
 
 
@@ -274,7 +275,7 @@ def test_raw_and_signal_metadata_are_cleared_with_the_connection(invalidation):
         with pytest.raises(RuntimeError, match="unavailable"):
             service.get_metadata()
     assert service.cached_descriptor_for(binding.to_dict()) is None
-    assert service._raw_metadata is None
+    assert service.observe().raw_metadata is None
     assert service.handle_get_status(GetAcquisitionStatusQuery()).metadata_available is False
 
 
@@ -290,7 +291,7 @@ def test_raw_metadata_remains_available_when_processing_cannot_normalize_it():
     with pytest.raises(CommandRejectedError, match="sample rate") as rejected:
         service.get_descriptor()
     assert rejected.value.result.error_code == "INVALID_ACQUISITION_DESCRIPTOR"
-    assert service._raw_metadata["metadata"] == response["metadata"]
+    assert service.observe().raw_metadata["metadata"] == response["metadata"]
     assert service.cached_descriptor is None
 
 
@@ -340,7 +341,7 @@ def test_reconnect_changes_status_identity_and_invalidates_previous_connection_m
     assert status.connection_id == "reconnected"
     assert status.metadata_available is False
     assert service.cached_descriptor_for(binding.to_dict()) is None
-    assert service._raw_metadata is None
+    assert service.observe().raw_metadata is None
     service.on_acquisition_state(Event(EventType.AcquisitionState, AcquisitionSnapshot(False, False)))
     assert service.handle_get_status(GetAcquisitionStatusQuery()).connection_id is None
 
@@ -356,7 +357,7 @@ def test_invalid_worker_metadata_is_rejected(change):
     with pytest.raises(RuntimeError, match="invalid acquisition"):
         service.get_metadata()
     assert service.cached_descriptor is None
-    assert service._raw_metadata is None
+    assert service.observe().raw_metadata is None
 
 
 def test_signal_metadata_must_match_the_raw_metadata_connection():
@@ -374,7 +375,7 @@ def test_connect_captures_metadata_for_later_processing_without_starting_stream(
         call(EventType.ConnectDataProvider, None),
         call(EventType.GetSourceMetadata, {"refresh": True}, timeout_s=5.0),
     ]
-    provider.assert_called_once()
+    assert provider.call_args_list == [call(), call()]
     assert service.cached_descriptor is not None
     assert not service.is_streaming
 
@@ -393,7 +394,7 @@ def test_metadata_comparison_uses_the_pinned_profile_without_replacing_its_expec
     }
     result["comparison"]["sample_rate"]["expected"] = 250
     assert changed["parameters"] == {"sample_rate": 1000, "channel_count": 65}
-    assert service._raw_metadata["comparison"]["sample_rate"]["expected"] == 1000
+    assert service.observe().raw_metadata["comparison"]["sample_rate"]["expected"] == 1000
 
 
 def test_scan45_declared_dimensions_are_not_presented_as_a_verified_match():
@@ -844,3 +845,384 @@ async def test_reset_clears_connection_and_metadata_while_isolating_listener_fai
     assert service.cached_descriptor_for(binding.to_dict()) is None
     assert len(delivered) == 1
     assert delivered[0] == status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "interruption",
+    ["reconnect", "disconnect", "reset", "binding-change", "generation-change"],
+)
+async def test_stale_metadata_reply_never_restores_old_connection_async(interruption):
+    import asyncio
+    from dataclasses import replace
+    from omnibci.application.configuration.errors import ProfileRevisionConflict
+
+    service, executor, _, binding, _, response_a, _ = _async_acquisition_harness(connection_id="conn-A")
+    current_binding = binding.to_dict()
+    current_generation = "gen-1"
+    service._generation_provider = lambda: current_generation
+    service.set_metadata_binding(lambda: current_binding)
+    service.on_acquisition_state(
+        Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-A"))
+    )
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_request_async(event_type, payload=None, *, timeout_s=None):
+        assert event_type is EventType.GetSourceMetadata
+        entered.set()
+        await release.wait()
+        return CommandResult("meta-a", "GetSourceMetadata", True, data=deepcopy(response_a))
+
+    executor.request_async = slow_request_async
+    task = asyncio.create_task(service.get_metadata_async(refresh=True))
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+    if interruption == "reconnect":
+        service.on_acquisition_state(
+            Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-B"))
+        )
+    elif interruption == "disconnect":
+        service.on_acquisition_state(
+            Event(EventType.AcquisitionState, AcquisitionSnapshot(False, False))
+        )
+    elif interruption == "reset":
+        service.reset()
+    elif interruption == "binding-change":
+        current_binding = replace(binding, parameters={"sample_rate": 500}).to_dict()
+    elif interruption == "generation-change":
+        current_generation = "gen-2"
+
+    release.set()
+    with pytest.raises(ProfileRevisionConflict):
+        await asyncio.wait_for(task, timeout=2.0)
+
+    status = service.handle_get_status(GetAcquisitionStatusQuery())
+    assert service.cached_descriptor is None
+    assert service.cached_descriptor_for(binding.to_dict()) is None
+    assert status.metadata_available is False
+    if interruption == "reconnect":
+        assert status.connected is True
+        assert status.connection_id == "conn-B"
+    elif interruption in ("disconnect", "reset"):
+        assert status.connected is False
+        assert status.connection_id is None
+    else:
+        assert status.connected is True
+        assert status.connection_id == "conn-A"
+
+
+@pytest.mark.parametrize("interruption", ["reconnect", "disconnect", "reset"])
+def test_stale_metadata_reply_never_restores_old_connection_sync(interruption):
+    from threading import Event as ThreadEvent, Thread
+    from omnibci.application.configuration.errors import ProfileRevisionConflict
+
+    service, executor, _, binding, _, response_a = _metadata_service()
+    response_a["connection_id"] = "conn-A"
+    response_a["descriptor"]["connection_id"] = "conn-A"
+    service.on_acquisition_state(
+        Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-A"))
+    )
+
+    entered, release = ThreadEvent(), ThreadEvent()
+
+    def slow_request(event_type, payload=None, *, timeout_s=None):
+        assert event_type is EventType.GetSourceMetadata
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return CommandResult("meta-a", "GetSourceMetadata", True, data=deepcopy(response_a))
+
+    executor.request.side_effect = slow_request
+    outcome = []
+
+    def worker():
+        try:
+            outcome.append(("ok", service.get_descriptor(refresh=True)))
+        except BaseException as exc:
+            outcome.append(("err", exc))
+
+    thread = Thread(target=worker)
+    thread.start()
+    assert entered.wait(timeout=2.0)
+
+    if interruption == "reconnect":
+        service.on_acquisition_state(
+            Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-B"))
+        )
+    elif interruption == "disconnect":
+        service.on_acquisition_state(
+            Event(EventType.AcquisitionState, AcquisitionSnapshot(False, False))
+        )
+    else:
+        service.reset()
+
+    release.set()
+    thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    assert len(outcome) == 1 and outcome[0][0] == "err"
+    assert isinstance(outcome[0][1], ProfileRevisionConflict)
+
+    status = service.handle_get_status(GetAcquisitionStatusQuery())
+    assert service.cached_descriptor is None
+    assert service.cached_descriptor_for(binding.to_dict()) is None
+    assert status.metadata_available is False
+    if interruption == "reconnect":
+        assert status.connected is True
+        assert status.connection_id == "conn-B"
+    else:
+        assert status.connected is False
+        assert status.connection_id is None
+
+
+@pytest.mark.asyncio
+async def test_metadata_publication_notifies_listeners_with_atomic_immutable_observation():
+    from dataclasses import replace
+
+    service, _, _, binding, metadata, _, _ = _async_acquisition_harness(connection_id="conn-1")
+    nested_binding = replace(
+        binding,
+        parameters={"sample_rate": 250, "channel_count": 2, "tags": ["a", "b"]},
+    )
+    service.set_metadata_binding(lambda: nested_binding.to_dict())
+    service.on_acquisition_state(
+        Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-1"))
+    )
+    observed_in_listener = []
+
+    def listener():
+        observed_in_listener.append((
+            service.handle_get_status(GetAcquisitionStatusQuery()),
+            service.cached_descriptor_for(nested_binding.to_dict()),
+        ))
+
+    service.add_state_listener(listener)
+    await service.get_descriptor_async(refresh=True)
+
+    assert len(observed_in_listener) == 1
+    status, descriptor = observed_in_listener[0]
+    assert status.connected is True
+    assert status.connection_id == "conn-1"
+    assert status.metadata_available is True
+    assert descriptor == deepcopy(metadata)
+
+    observation = service.observe()
+    with pytest.raises(TypeError):
+        observation.raw_metadata["metadata"] = "mutated"
+    with pytest.raises(TypeError):
+        observation.raw_metadata["descriptor"]["channels"][0]["name"] = "mutated"
+    with pytest.raises(TypeError):
+        observation.descriptor_owner["parameters"]["sample_rate"] = 999
+    assert isinstance(observation.descriptor_owner["parameters"]["tags"], tuple)
+    assert service.cached_descriptor_for(nested_binding.to_dict()) == deepcopy(metadata)
+    assert service.cached_descriptor_for(
+        replace(nested_binding, parameters={"sample_rate": 250, "channel_count": 2, "tags": ["a", "c"]}).to_dict()
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_same_generation_engine_owner_guard_rejects_stale_metadata_and_keeps_observe_unblocked():
+    import asyncio
+    from threading import Event as ThreadEvent, Thread
+    from omnibci.application.configuration.errors import ProfileRevisionConflict
+    from omnibci.application.services.engine_service import NeuroEngineService
+
+    engine = NeuroEngineService(engine_factory=lambda _snap: MagicMock())
+    engine._engine = MagicMock()
+    engine._running = True
+    engine._accepting_commands = True
+    engine._engine_thread = MagicMock(is_alive=lambda: True)
+    binding_a = {
+        "slot": "acquisition.source",
+        "kind": "acquisition",
+        "selection": {"package_id": "test.source", "contribution_id": "default", "version": "1"},
+        "parameters": {"sample_rate": 250, "channel_count": 2},
+    }
+    binding_b = {**binding_a, "parameters": {"sample_rate": 500, "channel_count": 2}}
+    engine._applied_snapshot = {
+        "CONFIG.generation": "gen-1",
+        "CONFIG.engine_revision": "e" * 64,
+        "CONFIG.module_revisions": {"acquisition": "a" * 64},
+        "PLUGINS.bindings": [binding_a],
+    }
+
+    service, executor, _, _, _, response_a, _ = _async_acquisition_harness(connection_id="conn-A")
+    service.set_metadata_binding(
+        lambda: next(
+            (item for item in (engine.applied_snapshot or {}).get("PLUGINS.bindings", ())
+             if item.get("slot") == "acquisition.source"),
+            None,
+        ),
+        owner_guard=engine.acquisition_owner_guard,
+    )
+    service.on_acquisition_state(
+        Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-A"))
+    )
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_request_async(event_type, payload=None, *, timeout_s=None):
+        assert event_type is EventType.GetSourceMetadata
+        entered.set()
+        await release.wait()
+        return CommandResult("meta-a", "GetSourceMetadata", True, data=deepcopy(response_a))
+
+    executor.request_async = slow_request_async
+    task = asyncio.create_task(service.get_metadata_async(refresh=True))
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+    # Same generation, new acquisition binding acknowledged under engine._configuration_lock.
+    with engine.admission.transition("acquisition"):
+        engine.acknowledge_configuration(
+            {
+                "CONFIG.module_revisions": {"acquisition": "b" * 64},
+                "PLUGINS.bindings": [binding_b],
+            },
+            modules=("acquisition",),
+        )
+
+    release.set()
+    with pytest.raises(ProfileRevisionConflict):
+        await asyncio.wait_for(task, timeout=2.0)
+    assert service.cached_descriptor is None
+    assert service.cached_descriptor_for(binding_a) is None
+    assert service.cached_descriptor_for(binding_b) is None
+
+    # Confirm engine._configuration_lock stays held across final owner validation and publication.
+    pub_entered, release_pub = ThreadEvent(), ThreadEvent()
+    lock_contended = []
+    real_state_lock = service._state_lock
+
+    class _PausingStateLock:
+        def __init__(self):
+            self.pause_next = False
+
+        def __enter__(self):
+            real_state_lock.__enter__()
+            if self.pause_next:
+                self.pause_next = False
+                pub_entered.set()
+                assert release_pub.wait(timeout=2.0)
+            return self
+
+        def __exit__(self, *args):
+            return real_state_lock.__exit__(*args)
+
+    pausing_lock = _PausingStateLock()
+    service._state_lock = pausing_lock
+    response_b = deepcopy(response_a)
+    response_b["connection_id"] = "conn-B"
+    response_b["descriptor"]["connection_id"] = "conn-B"
+    service.on_acquisition_state(
+        Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-B"))
+    )
+
+    def reply_b_sync(event_type, payload=None, *, timeout_s=None):
+        pausing_lock.pause_next = True
+        return CommandResult("meta-b", "GetSourceMetadata", True, data=deepcopy(response_b))
+
+    executor.request = reply_b_sync
+    pub_errors = []
+
+    def run_pub():
+        try:
+            service.get_metadata(refresh=True)
+        except BaseException as exc:
+            pub_errors.append(exc)
+
+    pub_thread = Thread(target=run_pub)
+    pub_thread.start()
+    try:
+        assert pub_entered.wait(timeout=2.0)
+
+        acquired = engine._configuration_lock.acquire(blocking=False)
+        lock_contended.append(not acquired)
+        if acquired:
+            engine._configuration_lock.release()
+        assert lock_contended == [True]
+    finally:
+        release_pub.set()
+        pub_thread.join(timeout=2.0)
+        service._state_lock = real_state_lock
+    assert not pub_thread.is_alive()
+    assert pub_errors == []
+    assert service.cached_descriptor_for(binding_b) == deepcopy(response_b["descriptor"])
+
+    # A slow binding provider must never block observe().
+    provider_entered, release_provider = ThreadEvent(), ThreadEvent()
+    slow_service, slow_exec, _, _, _, slow_resp, _ = _async_acquisition_harness(connection_id="conn-S")
+    slow_exec.request = MagicMock(
+        return_value=CommandResult("meta-s", "GetSourceMetadata", True, data=deepcopy(slow_resp))
+    )
+
+    def blocking_provider():
+        provider_entered.set()
+        assert release_provider.wait(timeout=2.0)
+        return deepcopy(binding_a)
+
+    slow_service.set_metadata_binding(blocking_provider)
+    worker = Thread(target=lambda: slow_service.get_metadata(refresh=True))
+    worker.start()
+    try:
+        assert provider_entered.wait(timeout=2.0)
+        obs_done = ThreadEvent()
+        obs_thread = Thread(target=lambda: (slow_service.observe(), obs_done.set()))
+        obs_thread.start()
+        assert obs_done.wait(timeout=1.0), "observe() blocked behind metadata binding provider"
+        obs_thread.join(timeout=1.0)
+    finally:
+        release_provider.set()
+        worker.join(timeout=2.0)
+        assert not worker.is_alive()
+
+
+def test_status_from_observation_preserves_connected_source_identity_across_binding_change():
+    binding_a = {
+        "slot": "acquisition.source",
+        "kind": "acquisition",
+        "selection": {"package_id": "source.a", "contribution_id": "default", "version": "1.0.0"},
+        "parameters": {},
+    }
+    binding_b = {
+        "slot": "acquisition.source",
+        "kind": "acquisition",
+        "selection": {"package_id": "source.b", "contribution_id": "default", "version": "1.0.0"},
+        "parameters": {},
+    }
+    current = [binding_a]
+    service = AcquisitionAppService(MagicMock())
+    service.set_metadata_binding(lambda: deepcopy(current[0]))
+
+    # Disconnected status uses configured source fallback.
+    disconnected_status = service.handle_get_status(GetAcquisitionStatusQuery())
+    assert disconnected_status.connected is False
+    assert disconnected_status.source == "source.a/default@1.0.0"
+
+    # Connected observation captures source A even before metadata is queried.
+    service.on_acquisition_state(
+        Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-A"))
+    )
+    obs_a = service.observe()
+
+    # Switch live configuration to source B and reconnect.
+    current[0] = binding_b
+    service.on_acquisition_state(
+        Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-B"))
+    )
+
+    status_a = service.status_from_observation(obs_a)
+    assert status_a.connected is True
+    assert status_a.connection_id == "conn-A"
+    assert status_a.source == "source.a/default@1.0.0"
+
+    status_b = service.handle_get_status(GetAcquisitionStatusQuery())
+    assert status_b.connected is True
+    assert status_b.connection_id == "conn-B"
+    assert status_b.source == "source.b/default@1.0.0"
+
+    # After disconnect, status falls back to the currently configured source B.
+    service.on_acquisition_state(
+        Event(EventType.AcquisitionState, AcquisitionSnapshot(False, False))
+    )
+    assert service.handle_get_status(GetAcquisitionStatusQuery()).source == "source.b/default@1.0.0"

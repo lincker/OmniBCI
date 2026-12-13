@@ -28,6 +28,7 @@ from omnibci.application.configuration.definitions import (
 from omnibci.application.configuration.errors import ProfileRevisionConflict
 from omnibci.application.command_contracts import command_contract, command_event
 from omnibci.application.commands.acquisition_commands import StartStreamCommand
+from omnibci.application.processing_source import binding_for
 from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
 from omnibci.application.services.command_result_service import call_service_async
 
@@ -651,6 +652,16 @@ class NeuroEngineService(EnginePort):
     def generation(self) -> str | None:
         with self._configuration_lock:
             return snapshot_generation(self._applied_snapshot)
+
+    @contextmanager
+    def acquisition_owner_guard(self):
+        """Hold the configuration guard while capturing or validating acquisition ownership."""
+        with self._configuration_lock:
+            snapshot = self._applied_snapshot
+            yield (
+                deepcopy(binding_for(snapshot, "acquisition.source")),
+                snapshot_generation(snapshot),
+            )
 
     def is_peer_connected(self, peer_name: str) -> bool:
         owner = {"stimulation": self._stimulation, "actuation": self._actuation}.get(peer_name)

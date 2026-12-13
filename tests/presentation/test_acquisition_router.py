@@ -49,13 +49,19 @@ class TestAcquisitionConnect:
     def test_disconnect_stops_only_acquisition_and_clears_its_projection(
         self, api_client, mock_engine, acquisition_service,
     ):
+        from omnibci.application.events import AcquisitionSnapshot
+        from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
+        from omnibci.shared.events import Event, EventType
+
         mock_engine.acquisition_worker.is_alive.return_value = True
         mock_engine.signal_processing_worker.is_alive.return_value = True
-        acquisition_service._connected = True
+        acquisition_service.on_acquisition_state(
+            Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-disconnect"))
+        )
         response = api_client.post("/api/v1/acquisition/disconnect")
         assert response.status_code == 200
         mock_engine.stop_module.assert_awaited_once_with("acquisition")
-        assert not acquisition_service._connected
+        assert not acquisition_service.handle_get_status(GetAcquisitionStatusQuery()).connected
         assert mock_engine.signal_processing_worker.is_alive()
 
     def test_disconnect_recovers_an_already_exited_acquisition(
@@ -71,13 +77,19 @@ class TestAcquisitionConnect:
     def test_disconnect_failure_still_releases_acquisition_worker(
         self, api_client, acquisition_service, mock_engine,
     ):
+        from omnibci.application.events import AcquisitionSnapshot
+        from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
+        from omnibci.shared.events import Event, EventType
+
         mock_engine.acquisition_worker.is_alive.return_value = True
-        acquisition_service._connected = True
+        acquisition_service.on_acquisition_state(
+            Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-fail"))
+        )
         acquisition_service.handle_disconnect = MagicMock(side_effect=_rejected("DisconnectDataProvider"))
         response = api_client.post("/api/v1/acquisition/disconnect")
         assert response.status_code == 409
         mock_engine.stop_module.assert_awaited_once_with("acquisition")
-        assert not acquisition_service._connected
+        assert not acquisition_service.handle_get_status(GetAcquisitionStatusQuery()).connected
 
 
 class TestAcquisitionStream:
@@ -88,8 +100,12 @@ class TestAcquisitionStream:
             "CONFIG.generation": READ_IDENTITY["generation"],
             "CONFIG.module_revisions": {"acquisition": READ_IDENTITY["expected_revision"]},
         }
-        acquisition_service._connected = True
-        acquisition_service._connection_id = READ_IDENTITY["connection_id"]
+        from omnibci.application.events import AcquisitionSnapshot
+        from omnibci.shared.events import Event, EventType
+
+        acquisition_service.on_acquisition_state(
+            Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, READ_IDENTITY["connection_id"]))
+        )
 
     def test_start_stream_returns_confirmed_success(self, api_client, mock_engine):
         resp = api_client.post("/api/v1/acquisition/stream/start", json=READ_IDENTITY)
