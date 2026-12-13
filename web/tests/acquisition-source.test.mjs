@@ -4,7 +4,7 @@ import { after, afterEach, test } from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
-import { elements, text } from "./module-fixtures.mjs";
+import { elements, projectedRuntimeFixture, text } from "./module-fixtures.mjs";
 
 const server = await createServer({ server: { middlewareMode: true, hmr: false, ws: false, watch: null } });
 after(() => server.close());
@@ -44,7 +44,11 @@ function sourceFixture(error) {
 function controllerHarness(runtimeActions = {}) {
   const values = [], refs = [];
   let language = "en";
-  const runtime = { refresh: async () => {}, execute: async (module, configuration, send, onApplied) => {
+  const fixture = projectedRuntimeFixture({
+    acquisition: null,
+    onRefresh: async () => ({ acquisition: await api.acquisitionStatus() }),
+  });
+  const runtime = { refresh: async () => fixture.refreshSnapshot(), execute: async (module, configuration, send, onApplied) => {
     const result = await send({ operation_id: crypto.randomUUID(), configuration });
     if (result.result?.configuration_applied) onApplied?.(result);
     return result;
@@ -66,7 +70,7 @@ function controllerHarness(runtimeActions = {}) {
         useCallback: (callback) => callback,
         useEffect: () => {},
       };
-      try { return useAcquisition(runtime, async () => {}, { acknowledge() {} }); }
+      try { return useAcquisition(runtime, { acknowledge() {} }, fixture.view().acquisition); }
       finally { internals.current = previous; }
     },
   };

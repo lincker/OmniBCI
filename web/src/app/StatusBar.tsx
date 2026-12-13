@@ -1,7 +1,7 @@
 /** Compact persistent bottom status bar showing feed, engine, and stream dimensions. */
 import type { EngineStatus } from "../api/client";
 import type { AcquisitionController } from "../hooks/useAcquisition";
-import type { usePoll } from "../hooks/usePoll";
+import type { ProjectedStatusController } from "../hooks/usePoll";
 import type { ResultsFeed } from "../hooks/useResultsFeed";
 import { useI18n, type TranslationKey } from "../i18n";
 
@@ -14,7 +14,7 @@ export function StatusBar({
   spaceLabel,
 }: {
   feed: ResultsFeed;
-  engine: ReturnType<typeof usePoll<EngineStatus>>;
+  engine: ProjectedStatusController<EngineStatus>;
   acquisition: AcquisitionController;
   busy: boolean;
   dirty: boolean;

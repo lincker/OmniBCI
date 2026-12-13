@@ -158,6 +158,11 @@ function feedHarness() {
         if (!(index in values)) values[index] = typeof initial === "function" ? initial() : initial;
         return [values[index], (value) => { values[index] = typeof value === "function" ? value(values[index]) : value; }];
       },
+      useRef(initial) {
+        const index = cursor++;
+        if (!(index in values)) values[index] = { current: initial };
+        return values[index];
+      },
       useEffect(effect) { if (!cleanup) effects.push(effect); },
     };
     try { return useResultsFeed(); }
@@ -322,7 +327,7 @@ test("retired status hooks schedule zero background polling timers", () => {
     useEffect(fn) { effects.push(fn); },
   };
   try {
-    useProjectedStatus(async () => ({}), { data: {}, error: null, revision: 1, refresh: async () => ({}) });
+    useProjectedStatus({ data: {}, error: null, revision: 1, refresh: async () => ({}) });
     useRuntimeConfiguration({ status: null, error: null, refresh: async () => null });
     for (const effect of effects) effect();
     assert.equal(timers, 0);

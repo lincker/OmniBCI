@@ -12,8 +12,8 @@ const { derivePreflightReport } = await server.ssrLoadModule("/src/domain/prefli
 const { useSessionRunner } = await server.ssrLoadModule("/src/features/session/useSessionRunner.ts");
 const { useRuntimeControls } = await server.ssrLoadModule("/src/hooks/useRuntimeControls.ts");
 const { TopBar } = await server.ssrLoadModule("/src/app/TopBar.tsx");
+import { projectedRuntimeFixture } from "./module-fixtures.mjs";
 const { api } = await server.ssrLoadModule("/src/api/client.ts");
-const { signalConfigApi } = await server.ssrLoadModule("/src/api/signal-config.ts");
 const { translate } = await server.ssrLoadModule("/src/i18n.tsx");
 const english = { language: "en", t: (key, params) => translate("en", key, params) };
 
@@ -55,7 +55,7 @@ function createMockDriver(overrides = {}) {
     onProgress: (p) => progressLog.push({ ...p }),
     startEngine: async () => { log.push("engine"); state.engineRunning = true; },
     connectAcquisition: async () => { log.push("connect"); state.sourceConnected = true; },
-    startReading: async () => { log.push("read"); state.sourceReading = true; },
+    startReading: async (requireProcessing) => { log.push(requireProcessing ? "read:joint" : "read"); state.sourceReading = true; },
     startProcessing: async () => { log.push("processing"); state.processingActive = true; },
     startStimulation: async () => { log.push("stimulation"); state.stimulationActive = true; },
     startActuation: async () => { log.push("actuation"); state.actuationActive = true; },
@@ -124,7 +124,7 @@ test("one-click start waits for Processing after Engine and before connecting, w
   assert.equal(driver.state.sourceConnected, true);
   assert.equal(driver.state.sourceReading, true);
   assert.equal(driver.state.processingActive, true);
-  assert.deepEqual(driver.log, ["connect", "read"]);
+  assert.deepEqual(driver.log, ["connect", "read:joint"]);
   assert.equal(driver.progressLog.at(-1).done, 6);
 });
 
@@ -153,7 +153,7 @@ test("engine failure skips acquisition and processing while keeping independent 
   failEngine = false;
   const retry = await executeSessionStart(driver);
   assert.equal(retry.ok, true);
-  assert.deepEqual(driver.log, ["stimulation", "engine:retry", "processing", "connect", "read"], "Retry does not relaunch stimulation");
+  assert.deepEqual(driver.log, ["stimulation", "engine:retry", "processing", "connect", "read:joint"], "Retry does not relaunch stimulation");
 });
 
 test("a failed or blocked decoder leaves the source unread until retry succeeds", async () => {
@@ -172,7 +172,7 @@ test("a failed or blocked decoder leaves the source unread until retry succeeds"
     driver.startProcessing = startProcessing;
     const retry = await executeSessionStart(driver);
     assert.equal(retry.ok, true);
-    assert.deepEqual(driver.log, ["engine", "stimulation", "connect", "processing", "read"]);
+    assert.deepEqual(driver.log, ["engine", "stimulation", "connect", "processing", "read:joint"]);
   }
 });
 
@@ -198,7 +198,7 @@ test("cancellation mid-start prevents subsequent sequential steps, and stopSessi
 
   const outcome = await executeSessionStart(driver);
   assert.equal(outcome.ok, false);
-  assert.equal(driver.log.includes("read"), false);
+  assert.equal(driver.log.includes("read:joint"), false);
   assert.equal(driver.state.processingActive, true);
 
   const stopFailures = await executeSessionStop(driver);
@@ -206,6 +206,34 @@ test("cancellation mid-start prevents subsequent sequential steps, and stopSessi
   assert.equal(driver.state.engineRunning, false);
   assert.equal(driver.state.processingActive, false);
   assert.equal(driver.state.stimulationActive, false);
+});
+
+test("cancelling during startEngine with blocked processing records zero failures, and connect failure marks read as skipped", async () => {
+  const cancelledDriver = createMockDriver({
+    initial: { blocked: { processing: "Processing conflict" }, stimulationConfigured: false },
+    handlers: {
+      startEngine: async () => {
+        cancelledDriver.state.engineRunning = true;
+        cancelledDriver.cancel();
+      },
+    },
+  });
+  const cancelledOutcome = await executeSessionStart(cancelledDriver);
+  assert.equal(cancelledOutcome.ok, false);
+  assert.deepEqual(cancelledOutcome.failures, []);
+
+  const connectFailDriver = createMockDriver({
+    initial: { processingConfigured: false, stimulationConfigured: false },
+    handlers: {
+      connectAcquisition: async () => { throw new Error("Device unreachable"); },
+    },
+  });
+  const connectFailOutcome = await executeSessionStart(connectFailDriver);
+  assert.equal(connectFailOutcome.ok, false);
+  assert.deepEqual(connectFailOutcome.failures.map((item) => item.id), ["connect"]);
+  assert.deepEqual(connectFailOutcome.skipped.map((item) => item.id), ["read"]);
+  assert.equal(connectFailDriver.log.includes("read"), false);
+  assert.equal(connectFailDriver.log.includes("read:joint"), false);
 });
 
 function renderRunnerHook(getCtx, locale = english) {
@@ -243,6 +271,7 @@ function makeRunnerContext(overrides = {}) {
     acquisition: { connected: false, streaming: false, connection_id: null },
     stimulation: { active: false, process_alive: false, connected: false, engine_linked: false },
     actuation: { active: false, process_alive: false, connected: false, engine_linked: false },
+    signal: null,
     ...overrides.state,
   };
   const modules = {
@@ -262,6 +291,22 @@ function makeRunnerContext(overrides = {}) {
     errors: {},
     ...overrides.runtimeStatus,
   };
+  const fixture = projectedRuntimeFixture({
+    engine: state.engine,
+    acquisition: state.acquisition,
+    stimulation: state.stimulation,
+    actuation: state.actuation,
+    runtime: rtStatus,
+    signal: state.signal,
+    onRefresh: overrides.onRefresh ?? (async () => ({
+      engine: { ...state.engine },
+      runtime: { ...ctx.runtime.status },
+      acquisition: { ...state.acquisition },
+      stimulation: { ...state.stimulation },
+      actuation: { ...state.actuation },
+      signal: state.signal,
+    })),
+  });
   const wrap = (fn, getRefreshed) => ({
     pending: false,
     error: null,
@@ -276,12 +321,13 @@ function makeRunnerContext(overrides = {}) {
   });
   const ctx = {
     state,
+    fixture,
     connected: true,
-    engine: { get data() { return state.engine; }, error: null, refresh: async () => ({ ...state.engine }) },
-    acquisition: { get data() { return state.acquisition; }, error: null, refresh: async () => ({ ...state.acquisition }) },
+    engine: { get data() { return state.engine; }, error: null, refresh: async () => (await fixture.refreshSnapshot())?.engine ?? null },
+    acquisition: { get data() { return state.acquisition; }, error: null, refresh: async () => (await fixture.refreshSnapshot())?.acquisition ?? null },
     runtime: {
       status: rtStatus,
-      refresh: async () => ({ ...rtStatus }),
+      refresh: async () => (await fixture.refreshSnapshot())?.runtime ?? null,
       execute: async (mod, config, send, onAck) => {
         const op = await send({ operation_id: `op-${mod}`, configuration: config });
         if (op.status === "succeeded") onAck?.(op);
@@ -300,6 +346,7 @@ function makeRunnerContext(overrides = {}) {
         bindings: [],
       }),
     },
+    feed: fixture.view().feed,
     runtimeControls: null,
   };
   const refreshedAll = () => ({
@@ -308,6 +355,7 @@ function makeRunnerContext(overrides = {}) {
     acquisition: { ...state.acquisition },
     stimulation: { ...state.stimulation },
     actuation: { ...state.actuation },
+    signal: state.signal,
   });
   const runStartModule = async (mod) => {
     const config = ctx.current.request(mod);
@@ -316,9 +364,9 @@ function makeRunnerContext(overrides = {}) {
     return op;
   };
   ctx.runtimeControls = {
-    stimulation: { get data() { return state.stimulation; }, error: null, refresh: async () => ({ ...state.stimulation }) },
-    actuation: { get data() { return state.actuation; }, error: null, refresh: async () => ({ ...state.actuation }) },
-    signal: { data: null, error: null, refresh: async () => null },
+    stimulation: { get data() { return state.stimulation; }, error: null, refresh: async () => (await fixture.refreshSnapshot())?.stimulation ?? null },
+    actuation: { get data() { return state.actuation; }, error: null, refresh: async () => (await fixture.refreshSnapshot())?.actuation ?? null },
+    signal: { get data() { return state.signal; }, error: null, refresh: async () => (await fixture.refreshSnapshot())?.signal ?? null },
     start: wrap(async () => api.engineStart(), refreshedAll),
     stop: wrap(async () => api.engineStop(), refreshedAll),
     connectCurrent: wrap(async () => {
@@ -326,7 +374,7 @@ function makeRunnerContext(overrides = {}) {
       const op = await ctx.runtime.execute("acquisition", config, api.acqConnect, (res) => ctx.current.acknowledge("acquisition", config, res.target_revisions.acquisition));
       if (op.status !== "succeeded") throw new Error(op.error ?? "connect failed");
       return { revision: op.target_revisions.acquisition, status: { ...state.acquisition } };
-    }, () => ({ acquisition: { ...state.acquisition } })),
+    }, () => ({ acquisition: { ...state.acquisition }, runtime: { ...ctx.runtime.status } })),
     readCurrent: wrap(async (override) => {
       await api.acqStreamStart(override);
       return { ...state.acquisition };
@@ -359,8 +407,12 @@ test("joint start only reads with a fresh input receipt for this source and deco
   const ready = { readiness: { ready: true, receipt }, source_error: null };
   let signal;
   const calls = [];
-  ctx.runtimeControls.signal.data = ready;
-  ctx.runtimeControls.signal.refresh = async () => signal;
+  ctx.state.signal = ready;
+  const baseRefresh = ctx.feed.refreshRuntimeSnapshot;
+  ctx.feed.refreshRuntimeSnapshot = async () => {
+    const snap = await baseRefresh();
+    return signal === undefined ? snap : { ...snap, signal };
+  };
   api.engineStart = async () => { calls.push("engine"); ctx.state.engine.running = true; };
   api.moduleStart = async (mod) => {
     calls.push(mod);
@@ -382,6 +434,7 @@ test("joint start only reads with a fresh input receipt for this source and deco
   try {
     for (signal of [
       { readiness: { ready: false, receipt: null }, source_error: "Source row 100 is missing" },
+      { readiness: { ready: true, receipt }, source_error: "Source fault" },
       null,
       { readiness: { ready: false, receipt } },
       { readiness: { ready: true, receipt: null } },
@@ -390,7 +443,7 @@ test("joint start only reads with a fresh input receipt for this source and deco
       assert.equal((await getRunner().startSession()).ok, false);
       assert.equal(getRunner().notice, null);
       assert.equal(getRunner().failures[0].id, "read");
-      if (signal?.source_error) assert.match(getRunner().failures[0].error, /Source row 100/);
+      if (signal?.source_error) assert.ok(getRunner().failures[0].error.includes(signal.source_error));
       assert.deepEqual(calls, ["engine", "processing", "connect"]);
     }
     signal = ready;
@@ -403,39 +456,577 @@ test("joint start only reads with a fresh input receipt for this source and deco
   }
 });
 
-test("stopping while input confirmation is pending prevents a late stream start", async () => {
+test("startSession with Processing already active recovers runtime fields from one coherent snapshot and preserves targeted revisions", async () => {
   const original = { ...api };
-  const ctx = makeRunnerContext({
+  const streamRequests = [];
+  const serverSnapshot = {
+    engine: { running: true, acquisition_alive: true, processor_alive: true },
+    acquisition: { connected: true, streaming: false, connection_id: "conn-live" },
+    stimulation: { active: false, process_alive: false, connected: false, engine_linked: false },
+    actuation: { active: false, process_alive: false, connected: false, engine_linked: false },
+    runtime: {
+      running: true,
+      generation: "gen-live",
+      accepted: { acquisition: "rev-acq-target", processing: "rev-proc-live" },
+      applied: { acquisition: "rev-acq-live", processing: "rev-proc-live" },
+      operations: {},
+      recovery: {},
+      errors: {},
+    },
+    signal: {
+      readiness: {
+        ready: true,
+        receipt: {
+          generation: "gen-live",
+          connection_id: "conn-live",
+          acquisition_revision: "rev-acq-live",
+          processing_revision: "rev-proc-live",
+        },
+      },
+      source_error: null,
+    },
+  };
+  let startProcessingCalls = 0;
+  api.moduleStart = async (mod) => {
+    if (mod === "processing") startProcessingCalls += 1;
+    return { status: "succeeded", target_revisions: { [mod]: "unexpected" } };
+  };
+  api.acqConnect = async () => {
+    serverSnapshot.acquisition = { connected: true, streaming: false, connection_id: "conn-live" };
+    return { status: "succeeded", target_revisions: { acquisition: "rev-acq-target" } };
+  };
+  api.acqStreamStart = async (request) => {
+    streamRequests.push(request);
+    serverSnapshot.acquisition.streaming = true;
+  };
+
+  // Case 1: Processing already active & already connected, local runtime fields missing (generation/applied/connection_id = null).
+  const ctx1 = makeRunnerContext({
     entries: jointEntries(),
     state: {
       engine: { running: true, acquisition_alive: true, processor_alive: true },
-      acquisition: { connected: true, streaming: false, connection_id: "conn-1" },
+      acquisition: { connected: true, streaming: false, connection_id: null },
     },
-    runtimeStatus: { running: true, applied: { processing: "rev-proc", acquisition: "rev-acq" } },
+    runtimeStatus: { running: true, generation: null, applied: null },
+    onRefresh: async () => structuredClone(serverSnapshot),
   });
-  const checking = Promise.withResolvers();
-  const confirmation = Promise.withResolvers();
-  const calls = [];
-  ctx.runtimeControls.signal.refresh = () => { checking.resolve(); return confirmation.promise; };
-  api.acqStreamStart = async () => { calls.push("read"); };
-  api.engineStop = async () => {
-    calls.push("stop");
-    ctx.state.engine = { running: false, acquisition_alive: false, processor_alive: false };
-    ctx.state.acquisition = { connected: false, streaming: false, connection_id: null };
-  };
-  const getRunner = renderRunnerHook(() => ctx);
+  const getRunner1 = renderRunnerHook(() => ctx1);
   try {
-    const start = getRunner().startSession();
-    await checking.promise;
-    const stop = getRunner().stopSession();
-    confirmation.resolve({ readiness: { ready: true, receipt: {
-      generation: "gen-1", connection_id: "conn-1", acquisition_revision: "rev-acq", processing_revision: "rev-proc",
-    } } });
-    await stop;
-    assert.equal((await start).ok, false);
-    assert.deepEqual(calls, ["stop"]);
+    const res1 = await getRunner1().startSession();
+    assert.equal(res1.ok, true);
+    assert.equal(startProcessingCalls, 0, "Already-active Processing must not be restarted");
+    assert.deepEqual(streamRequests, [{
+      expected_revision: "rev-acq-live",
+      generation: "gen-live",
+      connection_id: "conn-live",
+    }]);
+    // 1 snapshot GET in startReading + 1 snapshot GET in final refreshAll = 2 total (never 6 per refreshAll).
+    assert.equal(ctx1.fixture.refreshCount, 2);
+
+    // Case 2: connectAcquisition targets "rev-acq-target", but snapshot receipt still reports older "rev-acq-live".
+    // Targeted revision must be preserved so the conflicting receipt prevents reading.
+    streamRequests.length = 0;
+    serverSnapshot.acquisition = { connected: false, streaming: false, connection_id: null };
+    const ctx2 = makeRunnerContext({
+      entries: jointEntries(),
+      state: {
+        engine: { running: true, acquisition_alive: true, processor_alive: true },
+        acquisition: { connected: false, streaming: false, connection_id: null },
+      },
+      runtimeStatus: { running: true, generation: null, applied: null },
+      onRefresh: async () => structuredClone(serverSnapshot),
+    });
+    const getRunner2 = renderRunnerHook(() => ctx2);
+    const res2 = await getRunner2().startSession();
+    assert.equal(res2.ok, false);
+    assert.equal(getRunner2().failures[0].id, "read");
+    assert.deepEqual(streamRequests, [], "Conflicting receipt must prevent reading when targeted revision differs");
+
+    // Case 3: Matching receipt for targeted revision allows reading without restarting Processing.
+    serverSnapshot.runtime.applied.acquisition = "rev-acq-target";
+    serverSnapshot.signal.readiness.receipt.acquisition_revision = "rev-acq-target";
+    const ctx3 = makeRunnerContext({
+      entries: jointEntries(),
+      state: {
+        engine: { running: true, acquisition_alive: true, processor_alive: true },
+        acquisition: { connected: false, streaming: false, connection_id: null },
+      },
+      runtimeStatus: { running: true, generation: null, applied: null },
+      onRefresh: async () => structuredClone(serverSnapshot),
+    });
+    const getRunner3 = renderRunnerHook(() => ctx3);
+    const res3 = await getRunner3().startSession();
+    assert.equal(res3.ok, true);
+    assert.equal(startProcessingCalls, 0);
+    assert.deepEqual(streamRequests, [{
+      expected_revision: "rev-acq-target",
+      generation: "gen-live",
+      connection_id: "conn-live",
+    }]);
+
+    // Case 4: Processing target P2 with receipt P2 but snapshot applied P1 must still prevent reading.
+    streamRequests.length = 0;
+    const conflictProcSnapshot = structuredClone(serverSnapshot);
+    conflictProcSnapshot.runtime.applied = { acquisition: "rev-acq-target", processing: "P1" };
+    conflictProcSnapshot.signal.readiness.receipt = {
+      generation: "gen-live",
+      connection_id: "conn-live",
+      acquisition_revision: "rev-acq-target",
+      processing_revision: "P2",
+    };
+    api.moduleStart = async (mod) => {
+      if (mod === "processing") {
+        ctx4.state.engine.processor_alive = true;
+        return { status: "succeeded", target_revisions: { processing: "P2" } };
+      }
+      return { status: "succeeded", target_revisions: { [mod]: "unexpected" } };
+    };
+    const ctx4 = makeRunnerContext({
+      entries: jointEntries(),
+      state: {
+        engine: { running: true, acquisition_alive: true, processor_alive: false },
+        acquisition: { connected: true, streaming: false, connection_id: "conn-live" },
+      },
+      runtimeStatus: { running: true, generation: "gen-live", applied: { acquisition: "rev-acq-target", processing: "P1" } },
+      onRefresh: async () => structuredClone(conflictProcSnapshot),
+    });
+    const getRunner4 = renderRunnerHook(() => ctx4);
+    const res4 = await getRunner4().startSession();
+    assert.equal(res4.ok, false);
+    assert.equal(getRunner4().failures[0].id, "read");
+    assert.deepEqual(streamRequests, [], "Conflicting snapshot applied processing revision must prevent reading");
+
+    // Case 5: Joint startup with refreshed applied.acquisition missing must not borrow stale local activation revision.
+    const missingAppliedAcq = structuredClone(serverSnapshot);
+    missingAppliedAcq.runtime.applied = { processing: "rev-proc-live" };
+    missingAppliedAcq.signal.readiness.receipt.acquisition_revision = "rev-acq";
+    const ctx5 = makeRunnerContext({
+      entries: jointEntries(),
+      state: {
+        engine: { running: true, acquisition_alive: true, processor_alive: true },
+        acquisition: { connected: true, streaming: false, connection_id: "conn-live" },
+      },
+      runtimeStatus: { running: true, generation: null, applied: null },
+      onRefresh: async () => structuredClone(missingAppliedAcq),
+    });
+    const getRunner5 = renderRunnerHook(() => ctx5);
+    const res5 = await getRunner5().startSession();
+    assert.equal(res5.ok, false);
+    assert.equal(getRunner5().failures[0].id, "read");
+    assert.deepEqual(streamRequests, [], "Joint startup must not borrow stale local activation revision when refreshed applied acquisition is missing");
+
+    // Case 6: Fresh joint snapshot with omitted runtime slice must not reuse stale cached generation/revisions.
+    const omittedRuntimeSnap = structuredClone(serverSnapshot);
+    delete omittedRuntimeSnap.runtime;
+    const ctx6 = makeRunnerContext({
+      entries: jointEntries(),
+      state: {
+        engine: { running: true, acquisition_alive: true, processor_alive: true },
+        acquisition: { connected: true, streaming: false, connection_id: "conn-live" },
+      },
+      runtimeStatus: { running: true, generation: "gen-live", applied: { acquisition: "rev-acq-target", processing: "rev-proc-live" } },
+    });
+    ctx6.feed.refreshRuntimeSnapshot = async () => structuredClone(omittedRuntimeSnap);
+    const getRunner6 = renderRunnerHook(() => ctx6);
+    const res6 = await getRunner6().startSession();
+    assert.equal(res6.ok, false);
+    assert.equal(getRunner6().failures[0].id, "read");
+    assert.deepEqual(streamRequests, [], "Omitted runtime slice in fresh snapshot must not reuse stale cached identity");
   } finally {
     Object.assign(api, original);
+  }
+});
+
+test("parallel Stimulation and Actuation startups do not invalidate an already-active Processing readiness GET", async () => {
+  const { useResultsFeed } = await server.ssrLoadModule("/src/hooks/useResultsFeed.ts");
+  const { useRuntimeConfiguration } = await server.ssrLoadModule("/src/hooks/useRuntimeConfiguration.ts");
+  const originalApi = { ...api };
+  const originalWebSocket = globalThis.WebSocket;
+  class FakeWebSocket { close() {} }
+  globalThis.WebSocket = FakeWebSocket;
+  for (const mode of ["stimulation", "actuation", "both"]) {
+    const streamRequests = [];
+    const startedOutputs = [];
+    let snapRev = 1;
+    const state = {
+      stimActive: false,
+      actActive: false,
+      streaming: false,
+    };
+    const makeSnap = () => ({
+      instance_id: "inst-parallel",
+      revision: ++snapRev,
+      engine: { running: true, acquisition_alive: true, processor_alive: true, stimulation_connected: false, actuation_connected: false },
+      acquisition: { connected: true, streaming: state.streaming, connection_id: "conn-live" },
+      stimulation: { active: state.stimActive, process_alive: state.stimActive, connected: state.stimActive, engine_linked: state.stimActive, engine_connected: state.stimActive, paradigm: null },
+      actuation: { active: state.actActive, process_alive: state.actActive, connected: state.actActive, engine_linked: state.actActive, engine_connected: state.actActive, effector: null, last_fault: null, last_state: null },
+      runtime: {
+        running: true,
+        generation: "gen-live",
+        accepted: { acquisition: "rev-acq", processing: "rev-proc", stimulation: "rev-stim", actuation: "rev-act" },
+        applied: { acquisition: "rev-acq", processing: "rev-proc", stimulation: state.stimActive ? "rev-stim" : null, actuation: state.actActive ? "rev-act" : null },
+        operations: {},
+        recovery: {},
+        errors: {},
+      },
+      signal: {
+        readiness: {
+          ready: true,
+          receipt: {
+            generation: "gen-live",
+            connection_id: "conn-live",
+            acquisition_revision: "rev-acq",
+            processing_revision: "rev-proc",
+          },
+        },
+        source_error: null,
+      },
+    });
+    api.results = async () => ({ generation: "gen-live", trials: [] });
+    api.runtimeSnapshot = async () => makeSnap();
+    api.acqStreamStart = async (req) => {
+      streamRequests.push(req);
+      state.streaming = true;
+    };
+    api.moduleStart = async (mod, body) => {
+      startedOutputs.push(mod);
+      if (mod === "stimulation") state.stimActive = true;
+      if (mod === "actuation") state.actActive = true;
+      return {
+        operation_id: body.operation_id,
+        module: mod,
+        affected_modules: [mod],
+        status: "succeeded",
+        target_revisions: { [mod]: mod === "stimulation" ? "rev-stim" : "rev-act" },
+        result: { configuration_applied: true, action: "started" },
+      };
+    };
+    const modules = {
+      acquisition: { activation: { module: "acquisition", revision: "rev-acq", settings: {}, bindings: [] }, ready: true, error: null, conflicted: false },
+      processing: { activation: { module: "processing", revision: "rev-proc", settings: {}, bindings: [] }, ready: true, error: null, conflicted: false },
+      stimulation: { activation: { module: "stimulation", revision: "rev-stim", settings: {}, bindings: [] }, ready: true, error: null, conflicted: false },
+      actuation: { activation: { module: "actuation", revision: "rev-act", settings: {}, bindings: [] }, ready: true, error: null, conflicted: false },
+    };
+    const entries = {
+      ...jointEntries(),
+      ...(mode === "stimulation" || mode === "both" ? { "stimulation.paradigm": { selection: { package_id: "p", contribution_id: "c", version: "1.0.0" }, parameters: {} } } : {}),
+      ...(mode === "actuation" || mode === "both" ? { "actuation.effector": { selection: { package_id: "e", contribution_id: "c", version: "1.0.0" }, parameters: {} } } : {}),
+    };
+    const current = {
+      entries,
+      filterOrder: [],
+      settings: {},
+      modules,
+      acknowledge: (mod, _cfg, rev) => { modules[mod].activation = { ...modules[mod].activation, revision: rev }; },
+      request: (mod) => ({ expected_revision: modules[mod].activation?.revision ?? null, settings: {}, bindings: [] }),
+      hasChanges: () => false,
+      validationError: () => null,
+    };
+    const hooks = [];
+    const cleanups = [];
+    const sameDeps = (a, b) => !!a && !!b && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+    const renderStack = () => {
+      let cursor = 0;
+      const pendingEffects = [];
+      const dispatcher = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
+      const previous = dispatcher.current;
+      dispatcher.current = {
+        useContext: () => english,
+        useState(initial) {
+          const i = cursor++;
+          hooks[i] ??= { value: typeof initial === "function" ? initial() : initial };
+          return [hooks[i].value, (next) => { hooks[i].value = typeof next === "function" ? next(hooks[i].value) : next; }];
+        },
+        useRef(initial) { return hooks[cursor++] ??= { current: initial }; },
+        useCallback(cb, deps) {
+          const i = cursor++;
+          if (!sameDeps(hooks[i]?.deps, deps)) hooks[i] = { value: cb, deps };
+          return hooks[i].value;
+        },
+        useEffect(fn, deps) {
+          const i = cursor++;
+          if (!deps || !sameDeps(hooks[i]?.deps, deps)) {
+            hooks[i] = { deps };
+            pendingEffects.push(() => {
+              cleanups[i]?.();
+              cleanups[i] = fn();
+            });
+          }
+        },
+      };
+      let out;
+      try {
+        const feed = useResultsFeed(true);
+        const snap = feed.runtimeSnapshot;
+        const rev = snap?.revision ?? 0;
+        const err = feed.runtimeError;
+        const engine = { data: snap?.engine ?? null, error: err, refresh: async () => (await feed.refreshRuntimeSnapshot())?.engine ?? null, seed: () => {} };
+        const runtime = useRuntimeConfiguration({
+          status: snap?.runtime ?? null,
+          error: err ? err.message : null,
+          refresh: async () => (await feed.refreshRuntimeSnapshot())?.runtime ?? null,
+          observationSeq: feed.runtimeObservationSeq,
+          markWriteStart: feed.markRuntimeWriteStart,
+        });
+        const acq = {
+          data: snap?.acquisition ?? null,
+          error: err,
+          pending: false,
+          refresh: async () => (await feed.refreshRuntimeSnapshot())?.acquisition ?? null,
+          connect: { pending: false, error: null, run: async () => ({ ok: true, error: null }) },
+          disconnect: { pending: false, error: null, run: async () => ({ ok: true, error: null }) },
+          read: { pending: false, error: null, run: async (req) => { await api.acqStreamStart(req); return { ok: true, error: null, status: { connected: true, streaming: true, connection_id: "conn-live" } }; } },
+          stopRead: { pending: false, error: null, run: async () => ({ ok: true, error: null }) },
+        };
+        const runtimeControls = useRuntimeControls(runtime, current, acq, engine, {
+          actuationFault: null,
+          actuationState: null,
+          refreshSnapshot: feed.refreshRuntimeSnapshot,
+          projected: {
+            stimulation: { data: snap?.stimulation ?? null, error: err, revision: rev, refresh: async () => (await feed.refreshRuntimeSnapshot())?.stimulation ?? null },
+            actuation: { data: snap?.actuation ?? null, error: err, revision: rev, refresh: async () => (await feed.refreshRuntimeSnapshot())?.actuation ?? null },
+            signal: { data: snap?.signal ?? null, error: err, revision: rev, refresh: async () => (await feed.refreshRuntimeSnapshot())?.signal ?? null },
+          },
+        });
+        const runner = useSessionRunner({ connected: true, engine, runtime, current, acquisition: acq, runtimeControls, feed });
+        out = { feed, runtime, runner };
+      } finally {
+        dispatcher.current = previous;
+      }
+      for (const eff of pendingEffects) eff();
+      return out;
+    };
+    try {
+      renderStack();
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      const outcome = await renderStack().runner.startSession();
+      assert.equal(outcome.ok, true, `Parallel startup mode=${mode} must succeed`);
+      assert.deepEqual(renderStack().runner.failures, []);
+      assert.deepEqual(streamRequests, [{
+        expected_revision: "rev-acq",
+        generation: "gen-live",
+        connection_id: "conn-live",
+      }]);
+      const expectedOutputs = mode === "both" ? ["stimulation", "actuation"] : [mode];
+      assert.deepEqual(startedOutputs, expectedOutputs);
+    } finally {
+      for (const c of cleanups) c?.();
+    }
+  }
+  Object.assign(api, originalApi);
+  globalThis.WebSocket = originalWebSocket;
+});
+
+test("session completion reconciles tracked uncertain operations by ID while issuing one snapshot GET", async () => {
+  const { useRuntimeConfiguration } = await server.ssrLoadModule("/src/hooks/useRuntimeConfiguration.ts");
+  const { runtimeConfigApi } = await server.ssrLoadModule("/src/api/runtime-config.ts");
+  const originalApi = { ...api };
+  const originalRuntimeApi = { ...runtimeConfigApi };
+  const serverAcq = { connected: false, streaming: false, connection_id: null };
+  let ownOp = null;
+  const lookedUpOps = [];
+  const otherOp = {
+    operation_id: "other-client-op",
+    module: "acquisition",
+    affected_modules: ["acquisition"],
+    status: "succeeded",
+    target_revisions: { acquisition: "other-rev" },
+  };
+  api.acqConnect = async (body) => {
+    ownOp = {
+      operation_id: body.operation_id,
+      module: "acquisition",
+      affected_modules: ["acquisition"],
+      status: "succeeded",
+      target_revisions: { acquisition: "rev-acq-recovered" },
+      result: { configuration_applied: true, action: "connected" },
+    };
+    serverAcq.connected = true;
+    serverAcq.connection_id = "conn-recovered";
+    throw new Error("Connection reply lost");
+  };
+  runtimeConfigApi.operation = async (id) => {
+    lookedUpOps.push(id);
+    assert.equal(id, ownOp.operation_id);
+    return ownOp;
+  };
+  const fixture = projectedRuntimeFixture({
+    engine: { running: true, acquisition_alive: true, processor_alive: false, stimulation_connected: false, actuation_connected: false },
+    acquisition: { ...serverAcq },
+    runtime: { running: true, generation: "gen-1", accepted: {}, applied: {}, operations: {}, recovery: {}, errors: {} },
+    onRefresh: async () => ({
+      engine: { running: true, acquisition_alive: true, processor_alive: false, stimulation_connected: false, actuation_connected: false },
+      acquisition: { ...serverAcq },
+      runtime: { running: true, generation: "gen-1", accepted: {}, applied: {}, operations: { acquisition: otherOp }, recovery: {}, errors: {} },
+      signal: null,
+    }),
+  });
+  const modules = {
+    acquisition: { activation: { module: "acquisition", revision: "rev-acq", settings: {}, bindings: [] }, ready: true, error: null, conflicted: false },
+    processing: { activation: { module: "processing", revision: null, settings: {}, bindings: [] }, ready: true, error: null, conflicted: false },
+    stimulation: { activation: { module: "stimulation", revision: null, settings: {}, bindings: [] }, ready: true, error: null, conflicted: false },
+    actuation: { activation: { module: "actuation", revision: null, settings: {}, bindings: [] }, ready: true, error: null, conflicted: false },
+  };
+  const current = {
+    entries: { "acquisition.source": { selection: { package_id: "s", contribution_id: "c", version: "1.0.0" }, parameters: {} } },
+    filterOrder: [],
+    settings: {},
+    modules,
+    acknowledge: (mod, _cfg, rev) => { modules[mod].activation = { ...modules[mod].activation, revision: rev }; },
+    request: (mod) => ({ expected_revision: modules[mod].activation?.revision ?? null, settings: {}, bindings: [] }),
+    hasChanges: () => false,
+    validationError: () => null,
+  };
+  const hooks = [];
+  const sameDeps = (a, b) => !!a && !!b && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+  const renderStack = () => {
+    let cursor = 0;
+    const dispatcher = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
+    const previous = dispatcher.current;
+    dispatcher.current = {
+      useContext: () => english,
+      useState(initial) {
+        const i = cursor++;
+        hooks[i] ??= { value: typeof initial === "function" ? initial() : initial };
+        return [hooks[i].value, (next) => { hooks[i].value = typeof next === "function" ? next(hooks[i].value) : next; }];
+      },
+      useRef(initial) { return hooks[cursor++] ??= { current: initial }; },
+      useCallback(cb, deps) {
+        const i = cursor++;
+        if (!sameDeps(hooks[i]?.deps, deps)) hooks[i] = { value: cb, deps };
+        return hooks[i].value;
+      },
+      useEffect() {},
+    };
+    try {
+      const projected = fixture.view();
+      const runtime = useRuntimeConfiguration(projected.runtime);
+      const engine = { data: projected.engine.data, error: null, refresh: projected.engine.refresh, seed: () => {} };
+      const acq = {
+        data: projected.acquisition.data,
+        error: null,
+        pending: false,
+        refresh: projected.acquisition.refresh,
+        connect: {
+          pending: false,
+          error: null,
+          run: async (cfg) => {
+            try {
+              const op = await runtime.execute("acquisition", cfg, api.acqConnect, (res) => current.acknowledge("acquisition", cfg, res.target_revisions.acquisition));
+              return { ok: op.status === "succeeded", error: op.error ?? null, value: op.target_revisions.acquisition, status: { ...serverAcq } };
+            } catch (cause) {
+              return { ok: false, error: cause instanceof Error ? cause.message : String(cause) };
+            }
+          },
+        },
+        disconnect: { pending: false, error: null, run: async () => ({ ok: true, error: null }) },
+        read: { pending: false, error: null, run: async () => ({ ok: true, error: null }) },
+        stopRead: { pending: false, error: null, run: async () => ({ ok: true, error: null }) },
+      };
+      const runtimeControls = useRuntimeControls(runtime, current, acq, engine, projected.liveTelemetry);
+      const runner = useSessionRunner({
+        connected: true,
+        engine,
+        runtime,
+        current,
+        acquisition: acq,
+        runtimeControls,
+        feed: projected.feed,
+      });
+      return { runtime, runner };
+    } finally {
+      dispatcher.current = previous;
+    }
+  };
+  try {
+    const startOutcome = await renderStack().runner.startSession();
+    assert.equal(startOutcome.ok, false);
+    assert.deepEqual(lookedUpOps, [ownOp.operation_id], "Session completion must reconcile tracked uncertain operations by ID");
+    const after = renderStack();
+    assert.equal(after.runtime.state("acquisition").uncertain, false, "Uncertain state must clear after tracked operation reconciliation");
+    assert.equal(after.runtime.state("acquisition").blocked, false);
+    assert.equal(modules.acquisition.activation.revision, "rev-acq-recovered");
+    // 1 snapshot GET in connectCurrent.run() + 1 snapshot GET in final refreshAll() = 2 total.
+    assert.equal(fixture.refreshCount, 2);
+  } finally {
+    Object.assign(api, originalApi);
+    Object.assign(runtimeConfigApi, originalRuntimeApi);
+  }
+});
+
+test("stopping while input confirmation is pending prevents a late stream start and avoids spurious readiness failures", async () => {
+  for (const signalOutcome of [
+    { readiness: { ready: true, receipt: { generation: "gen-1", connection_id: "conn-1", acquisition_revision: "rev-acq", processing_revision: "rev-proc" } } },
+    { readiness: { ready: false, receipt: null } },
+  ]) {
+    const original = { ...api };
+    const checking = Promise.withResolvers();
+    const confirmation = Promise.withResolvers();
+    let firstRefresh = true;
+    const ctx = makeRunnerContext({
+      entries: jointEntries(),
+      state: {
+        engine: { running: true, acquisition_alive: true, processor_alive: true },
+        acquisition: { connected: true, streaming: false, connection_id: "conn-1" },
+      },
+      runtimeStatus: { running: true, applied: { processing: "rev-proc", acquisition: "rev-acq" } },
+      onRefresh: async () => {
+        if (firstRefresh) {
+          firstRefresh = false;
+          checking.resolve();
+          const signal = await confirmation.promise;
+          return {
+            engine: { ...ctx.state.engine },
+            runtime: { ...ctx.runtime.status },
+            acquisition: { ...ctx.state.acquisition },
+            stimulation: { ...ctx.state.stimulation },
+            actuation: { ...ctx.state.actuation },
+            signal,
+          };
+        }
+        return {
+          engine: { ...ctx.state.engine },
+          runtime: { ...ctx.runtime.status },
+          acquisition: { ...ctx.state.acquisition },
+          stimulation: { ...ctx.state.stimulation },
+          actuation: { ...ctx.state.actuation },
+          signal: null,
+        };
+      },
+    });
+    const calls = [];
+    const translatedKeys = [];
+    const trackedLocale = {
+      language: "en",
+      t: (key, params) => {
+        translatedKeys.push(key);
+        return translate("en", key, params);
+      },
+    };
+    api.acqStreamStart = async () => { calls.push("read"); };
+    api.engineStop = async () => {
+      calls.push("stop");
+      ctx.state.engine = { running: false, acquisition_alive: false, processor_alive: false };
+      ctx.state.acquisition = { connected: false, streaming: false, connection_id: null };
+    };
+    const getRunner = renderRunnerHook(() => ctx, trackedLocale);
+    try {
+      const start = getRunner().startSession();
+      await checking.promise;
+      const stop = getRunner().stopSession();
+      confirmation.resolve(signalOutcome);
+      await stop;
+      const startOutcome = await start;
+      assert.equal(startOutcome.ok, false);
+      assert.deepEqual(getRunner().failures, []);
+      assert.deepEqual(calls, ["stop"]);
+      assert.equal(translatedKeys.includes("session.error.inputNotReady"), false,
+        "Post-refresh cancellation guard must return before validating readiness");
+      assert.equal(translatedKeys.includes("run.reason.notConnected"), false,
+        "Post-refresh cancellation guard must return before validating identity");
+    } finally {
+      Object.assign(api, original);
+    }
   }
 });
 
@@ -612,9 +1203,8 @@ test("connected-but-inactive external stimulation is enabled on Start session an
   }
 });
 
-test("useSessionRunner delegates through real useRuntimeControls so card buttons lock during startup, notices survive, and generation comes from refresh return value", async () => {
+test("useSessionRunner delegates through real useRuntimeControls so card buttons lock during startup, notices survive, and generation comes from single snapshot refresh", async () => {
   const originalApi = { ...api };
-  const originalSignal = signalConfigApi.get;
   const originalDoc = globalThis.document;
   globalThis.document = { hidden: true };
 
@@ -622,20 +1212,21 @@ test("useSessionRunner delegates through real useRuntimeControls so card buttons
   const engineGate = new Promise((resolve) => { releaseEngine = resolve; });
   let streamIdentity = null;
   let serverGeneration = null;
-  const serverEngine = { running: false, acquisition_alive: false, processor_alive: false };
+  const serverEngine = { running: false, acquisition_alive: false, processor_alive: false, stimulation_connected: false, actuation_connected: false };
   const serverAcq = { connected: false, streaming: false, connection_id: null };
-  const serverStim = { active: false, process_alive: false, connected: false, engine_linked: false };
+  const serverStim = { active: false, process_alive: false, connected: false, engine_linked: false, engine_connected: false, paradigm: null };
+  const serverAct = { active: false, process_alive: false, connected: false, engine_linked: false, engine_connected: false, effector: null, last_fault: null, last_state: null };
 
+  const legacyFail = (name) => async () => assert.fail(`Legacy endpoint ${name} must not be called`);
+  api.engineStatus = legacyFail("engineStatus");
+  api.acquisitionStatus = legacyFail("acquisitionStatus");
+  api.stimulationStatus = legacyFail("stimulationStatus");
+  api.actuationStatus = legacyFail("actuationStatus");
   api.engineStart = async () => {
     await engineGate;
     serverEngine.running = true;
     serverGeneration = "fresh-gen-99";
   };
-  api.engineStatus = async () => ({ ...serverEngine });
-  api.acquisitionStatus = async () => ({ ...serverAcq });
-  api.stimulationStatus = async () => ({ ...serverStim });
-  api.actuationStatus = async () => ({ active: false, process_alive: false, connected: false, engine_linked: false });
-  signalConfigApi.get = async () => null;
   api.acqConnect = async () => {
     serverAcq.connected = true;
     serverAcq.connection_id = "fresh-conn-7";
@@ -652,14 +1243,29 @@ test("useSessionRunner delegates through real useRuntimeControls so card buttons
     return { status: "succeeded", target_revisions: { [mod]: "rev-2" } };
   };
 
-  // Deliberately freeze React state (engine.data stays running:false, runtime.status.generation stays null)
-  // to prove runner uses refresh() return values rather than stale React state/refs.
-  const staleEngine = { data: { running: false, acquisition_alive: false, processor_alive: false }, error: null, refresh: async () => ({ ...serverEngine }) };
+  // Deliberately freeze rendered React state (engine.data stays running:false, runtime.status.generation stays null)
+  // while the projected fixture returns live snapshots to prove runner uses coherent refresh return values.
+  const fixture = projectedRuntimeFixture({
+    engine: { ...serverEngine },
+    acquisition: { ...serverAcq },
+    stimulation: { ...serverStim },
+    actuation: { ...serverAct },
+    runtime: { running: false, generation: null, accepted: {}, applied: null, operations: {}, recovery: {}, errors: {} },
+    onRefresh: async () => ({
+      engine: { ...serverEngine },
+      acquisition: { ...serverAcq },
+      stimulation: { ...serverStim },
+      actuation: { ...serverAct },
+      runtime: { running: serverEngine.running, generation: serverGeneration, accepted: {}, applied: null, operations: {}, recovery: {}, errors: {} },
+      signal: null,
+    }),
+  });
+  const staleEngine = { data: { running: false, acquisition_alive: false, processor_alive: false }, error: null, refresh: async () => (await fixture.refreshSnapshot())?.engine ?? null, seed: () => {} };
   const staleRuntime = {
     status: { running: false, generation: null, accepted: {}, applied: null, operations: {}, recovery: {}, errors: {} },
     error: null,
     state: () => ({ inProgress: false, uncertain: false, recoveryRequired: false, blocked: false }),
-    refresh: async () => ({ ...staleRuntime.status, running: serverEngine.running, generation: serverGeneration }),
+    refresh: async () => (await fixture.refreshSnapshot())?.runtime ?? null,
     execute: async (mod, config, send, onAck) => {
       const op = await send({ operation_id: `op-${mod}`, configuration: config });
       if (op.status === "succeeded") onAck?.(op);
@@ -689,7 +1295,7 @@ test("useSessionRunner delegates through real useRuntimeControls so card buttons
     data: { connected: false, streaming: false, connection_id: null },
     error: null,
     pending: false,
-    refresh: async () => ({ ...serverAcq }),
+    refresh: async () => (await fixture.refreshSnapshot())?.acquisition ?? null,
     connect: {
       pending: false,
       error: null,
@@ -729,7 +1335,8 @@ test("useSessionRunner delegates through real useRuntimeControls so card buttons
       useEffect() {},
     };
     try {
-      const runtimeControls = useRuntimeControls(staleRuntime, current, acq, staleEngine, null);
+      const projected = fixture.view();
+      const runtimeControls = useRuntimeControls(staleRuntime, current, acq, staleEngine, projected.liveTelemetry);
       const runner = useSessionRunner({
         connected: true,
         engine: staleEngine,
@@ -737,7 +1344,7 @@ test("useSessionRunner delegates through real useRuntimeControls so card buttons
         current,
         acquisition: acq,
         runtimeControls,
-        feed: { connection: "open", generation: null, trials: [], acks: [], stimulationStatus: null, error: null },
+        feed: projected.feed,
       });
       return { runtimeControls, runner };
     } finally {
@@ -766,16 +1373,16 @@ test("useSessionRunner delegates through real useRuntimeControls so card buttons
       "Start reading receives fresh generation, revision, and connection_id directly from return values even without React re-render",
     );
     assert.deepEqual(renderCombined().runner.failures, []);
+    // With mocked acq: 1 snapshot GET per useRuntimeControls action (launch, start, connect, read) + 1 final refreshAll().
+    assert.equal(fixture.refreshCount, 5);
   } finally {
     Object.assign(api, originalApi);
-    signalConfigApi.get = originalSignal;
     globalThis.document = originalDoc;
   }
 });
 
 test("restartModule restores acquisition reading after reconnect and halts immediately when any stop step fails", async () => {
   const originalApi = { ...api };
-  const originalSignal = signalConfigApi.get;
   const originalDoc = globalThis.document;
   globalThis.document = { hidden: true };
 
@@ -785,11 +1392,6 @@ test("restartModule restores acquisition reading after reconnect and halts immed
   let acqState = { connected: true, streaming: true, connection_id: "conn-1" };
   let streamReq = null;
 
-  api.engineStatus = async () => ({ running: true, acquisition_alive: true, processor_alive: true });
-  api.acquisitionStatus = async () => ({ ...acqState });
-  api.stimulationStatus = async () => ({ active: false, process_alive: false, connected: false, engine_linked: false });
-  api.actuationStatus = async () => ({ active: false, process_alive: false, connected: false, engine_linked: false });
-  signalConfigApi.get = async () => null;
   api.moduleStop = async (mod) => {
     events.push(`stop:${mod}`);
     if (failProcStop) throw new Error("Processing stop refused");
@@ -799,11 +1401,22 @@ test("restartModule restores acquisition reading after reconnect and halts immed
     return { status: "succeeded", target_revisions: { [mod]: "rev-next" } };
   };
 
+  const runtimeStatus = { running: true, generation: "gen-42", accepted: {}, applied: null, operations: {}, recovery: {}, errors: {} };
+  const fixture = projectedRuntimeFixture({
+    engine: { running: true, acquisition_alive: true, processor_alive: true, stimulation_connected: false, actuation_connected: false },
+    acquisition: acqState,
+    runtime: runtimeStatus,
+    onRefresh: async () => ({
+      engine: { running: true, acquisition_alive: true, processor_alive: true, stimulation_connected: false, actuation_connected: false },
+      acquisition: { ...acqState },
+      runtime: runtimeStatus,
+    }),
+  });
   const runtime = {
-    status: { running: true, generation: "gen-42", accepted: {}, applied: null, operations: {}, recovery: {}, errors: {} },
+    status: runtimeStatus,
     error: null,
     state: () => ({ inProgress: false, uncertain: false, recoveryRequired: false, blocked: false }),
-    refresh: async () => runtime.status,
+    refresh: async () => (await fixture.refreshSnapshot())?.runtime ?? null,
     execute: async (mod, config, send, onAck) => {
       const op = await send({ operation_id: `op-${mod}`, configuration: config });
       if (op.status === "succeeded") onAck?.(op);
@@ -830,7 +1443,7 @@ test("restartModule restores acquisition reading after reconnect and halts immed
     get data() { return acqState; },
     error: null,
     pending: false,
-    refresh: async () => ({ ...acqState }),
+    refresh: async () => (await fixture.refreshSnapshot())?.acquisition ?? null,
     stopRead: {
       pending: false,
       error: null,
@@ -870,7 +1483,7 @@ test("restartModule restores acquisition reading after reconnect and halts immed
       },
     },
   };
-  const engine = { data: { running: true, acquisition_alive: true, processor_alive: true }, error: null, refresh: async () => engine.data };
+  const engine = { data: { running: true, acquisition_alive: true, processor_alive: true }, error: null, refresh: async () => engine.data, seed: () => {} };
 
   const hooks = [];
   const sameDeps = (a, b) => !!a && !!b && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
@@ -893,7 +1506,7 @@ test("restartModule restores acquisition reading after reconnect and halts immed
       },
       useEffect() {},
     };
-    try { return useRuntimeControls(runtime, current, acq, engine, null); }
+    try { return useRuntimeControls(runtime, current, acq, engine, fixture.view().liveTelemetry); }
     finally { dispatcher.current = previous; }
   };
 
@@ -919,7 +1532,6 @@ test("restartModule restores acquisition reading after reconnect and halts immed
     assert.deepEqual(events, ["stop:processing"]);
   } finally {
     Object.assign(api, originalApi);
-    signalConfigApi.get = originalSignal;
     globalThis.document = originalDoc;
   }
 });

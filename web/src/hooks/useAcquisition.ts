@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, ApiError, errorMessage, type AcquisitionStatus, type DataSourceMetadata } from "../api/client";
 import { useI18n, type Translate } from "../i18n";
 import { useProjectedStatus, type ProjectedStatus } from "./usePoll";
@@ -32,14 +32,11 @@ export type AcquisitionActionResult<T = unknown> = {
 /** One connection state, source metadata cache, and command lock shared across Session and ConfigDrawer. */
 export function useAcquisition(
   runtime: RuntimeConfiguration,
-  refreshEngine: () => Promise<unknown>,
   current: CurrentConfigurationController,
-  projected?: ProjectedStatus<AcquisitionStatus>,
+  projected: ProjectedStatus<AcquisitionStatus>,
 ) {
   const { t } = useI18n();
-  const status = useProjectedStatus(api.acquisitionStatus, projected);
-  const projectedRef = useRef(projected);
-  projectedRef.current = projected;
+  const status = useProjectedStatus(projected);
   const [operations, setOperations] = useState<Partial<Record<Operation, boolean>>>({});
   const [errors, setErrors] = useState<Partial<Record<Operation, unknown>>>({});
   const [metadataState, setMetadataState] = useState<{ forConnection: string; value: DataSourceMetadata } | null>(null);
@@ -56,13 +53,7 @@ export function useAcquisition(
     if (!activeConnectionId) hydratedConnection.current = null;
   }
 
-  const refresh = useCallback(async (): Promise<AcquisitionStatus | null> => {
-    if (projectedRef.current) {
-      return status.refresh();
-    }
-    const [latest] = await Promise.all([status.refresh(), refreshEngine(), runtime.refresh()]);
-    return latest;
-  }, [status.refresh, refreshEngine, runtime.refresh]);
+  const refresh = status.refresh;
 
   useEffect(() => {
     if (!activeConnectionId || !status.data?.metadata_available) return;
@@ -138,7 +129,7 @@ export function useAcquisition(
       }) },
     disconnect: { pending: !!operations.disconnect, error: acquisitionError(errors.disconnect, t),
       run: () => run("disconnect", async () => {
-        const current = await api.acquisitionStatus();
+        const current = await status.refresh();
         if (!current) throw new Error("Source status is unavailable. Refresh before retrying.");
         if (current.connected && current.connection_id !== status.data?.connection_id) {
           throw new Error("The source connection changed. Refresh before disconnecting it.");

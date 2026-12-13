@@ -148,6 +148,8 @@ export async function executeSessionStart(
       snap = driver.readSnapshot();
     }
 
+    if (aborted()) return;
+
     // Processing can wait for a source. It only receives samples read after attachment.
     const requireProcessing = initial.processingConfigured;
     let processingStarted = snap.processingActive;
@@ -164,7 +166,11 @@ export async function executeSessionStart(
       return;
     }
     const connected = snap.sourceConnected || await runStep("connect", driver.connectAcquisition);
-    if (!connected || aborted() || driver.readSnapshot().sourceReading) return;
+    if (!connected) {
+      if (!aborted()) skipped.push({ id: "read", label: driver.labels.read });
+      return;
+    }
+    if (aborted() || driver.readSnapshot().sourceReading) return;
     if (requireProcessing && !processingStarted) {
       skipped.push({ id: "read", label: driver.labels.read });
       return;

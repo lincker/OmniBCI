@@ -1,11 +1,11 @@
 /** Own command continuations and feedback independently of the visible page. */
 import { useEffect, useRef, useState } from "react";
-import { api, ApiError, type AcquisitionStatus, type ActuationStatus, type EngineStatus, type StimulationStatus } from "../api/client";
+import { api, ApiError, type AcquisitionStatus, type ActuationStatus, type EngineStatus, type RuntimeSnapshot, type StimulationStatus } from "../api/client";
 import type { ActuationFaultMessage, ActuationStateMessage } from "../api/ws-types";
 import type { RuntimeStatus, StartReadingRequest } from "../api/runtime-config";
-import { signalConfigApi, type SignalConfiguration } from "../api/signal-config";
+import type { SignalConfiguration } from "../api/signal-config";
 import { useI18n, type TranslationKey } from "../i18n";
-import { useProjectedStatus, type ProjectedStatus, type usePoll } from "./usePoll";
+import { useProjectedStatus, type ProjectedStatus, type ProjectedStatusController } from "./usePoll";
 import type { AcquisitionController } from "./useAcquisition";
 import { currentBindings, type CurrentConfigurationController } from "./useCurrentConfiguration";
 import { sharesRuntimeScope, type ConfigurationSection, type RuntimeConfiguration } from "./useRuntimeConfiguration";
@@ -21,6 +21,7 @@ export type RuntimeActionRefreshed = {
   acquisition?: AcquisitionStatus | null;
   stimulation?: StimulationStatus | null;
   actuation?: ActuationStatus | null;
+  signal?: SignalConfiguration | null;
 };
 
 export type RuntimeActionResult<T = unknown> = {
@@ -38,34 +39,31 @@ const actionModules: Record<ActionName, ConfigurationSection> = {
 };
 
 export interface LiveOutputTelemetry {
-  stimulationStatus?: StimulationStatus | null;
   actuationFault?: ActuationFaultMessage | null;
   actuationState?: ActuationStateMessage | null;
-  refreshSnapshot?: () => Promise<import("../api/client").RuntimeSnapshot | null>;
-  projected?: {
-    stimulation?: ProjectedStatus<StimulationStatus>;
-    actuation?: ProjectedStatus<ActuationStatus>;
-    signal?: ProjectedStatus<SignalConfiguration>;
+  refreshSnapshot: () => Promise<RuntimeSnapshot | null>;
+  projected: {
+    stimulation: ProjectedStatus<StimulationStatus>;
+    actuation: ProjectedStatus<ActuationStatus>;
+    signal: ProjectedStatus<SignalConfiguration>;
   };
 }
 
-export function useRuntimeControls(runtime: RuntimeConfiguration, current: CurrentConfigurationController,
-  acquisition: AcquisitionController, engine: ReturnType<typeof usePoll<EngineStatus>>,
-  liveTelemetry?: StimulationStatus | LiveOutputTelemetry | null) {
+export function useRuntimeControls(
+  runtime: RuntimeConfiguration,
+  current: CurrentConfigurationController,
+  acquisition: AcquisitionController,
+  engine: ProjectedStatusController<EngineStatus>,
+  telemetry: LiveOutputTelemetry,
+) {
   const { t } = useI18n();
-  const telemetry: LiveOutputTelemetry = liveTelemetry && "active" in liveTelemetry
-    ? { stimulationStatus: liveTelemetry }
-    : (liveTelemetry ?? {});
-  const stimulation = useProjectedStatus(api.stimulationStatus, telemetry.projected?.stimulation);
-  const actuation = useProjectedStatus(api.actuationStatus, telemetry.projected?.actuation);
-  const signal = useProjectedStatus(signalConfigApi.get, telemetry.projected?.signal);
-  const liveStimulationStatus = telemetry.stimulationStatus ?? null;
+  const telemetryRef = useRef(telemetry);
+  telemetryRef.current = telemetry;
+  const stimulation = useProjectedStatus(telemetry.projected.stimulation);
+  const actuation = useProjectedStatus(telemetry.projected.actuation);
+  const signal = useProjectedStatus(telemetry.projected.signal);
   const liveActuationFault = telemetry.actuationFault ?? null;
   const liveActuationState = telemetry.actuationState ?? null;
-  const hasProjectedStimulation = Boolean(telemetry.projected?.stimulation);
-  useEffect(() => {
-    if (liveStimulationStatus && !hasProjectedStimulation) stimulation.seed?.(liveStimulationStatus);
-  }, [liveStimulationStatus, hasProjectedStimulation]);
   useEffect(() => {
     if (!liveActuationFault) return;
     actuation.seed?.((previous) => {
@@ -118,31 +116,16 @@ export function useRuntimeControls(runtime: RuntimeConfiguration, current: Curre
       update(name, { pending: true, error: message });
       outcome = { ok: false, error: message };
     } finally {
-      if (telemetry.refreshSnapshot) {
-        const snap = await telemetry.refreshSnapshot();
-        if (snap) {
-          Object.assign(refreshed, {
-            engine: snap.engine,
-            runtime: snap.runtime,
-            acquisition: snap.acquisition,
-            stimulation: snap.stimulation,
-            actuation: snap.actuation,
-          });
-        }
-      } else if (module === "engine") {
-        const [eng, rt, acq, stim, act] = await Promise.all([engine.refresh(), runtime.refresh(), acquisition.refresh(), stimulation.refresh(), actuation.refresh(), signal.refresh()]);
-        Object.assign(refreshed, { engine: eng, runtime: rt, acquisition: acq, stimulation: stim, actuation: act });
-      } else if (module === "acquisition") {
-        refreshed.acquisition = await acquisition.refresh();
-      } else if (module === "stimulation") {
-        const [stim, rt] = await Promise.all([stimulation.refresh(), runtime.refresh()]);
-        Object.assign(refreshed, { stimulation: stim, runtime: rt });
-      } else if (module === "actuation") {
-        const [act, rt] = await Promise.all([actuation.refresh(), runtime.refresh()]);
-        Object.assign(refreshed, { actuation: act, runtime: rt });
-      } else {
-        const [eng, rt] = await Promise.all([engine.refresh(), runtime.refresh(), signal.refresh()]);
-        Object.assign(refreshed, { engine: eng, runtime: rt });
+      const snap = await telemetryRef.current.refreshSnapshot();
+      if (snap) {
+        Object.assign(refreshed, {
+          engine: snap.engine ?? null,
+          runtime: snap.runtime ?? null,
+          acquisition: snap.acquisition ?? null,
+          stimulation: snap.stimulation ?? null,
+          actuation: snap.actuation ?? null,
+          signal: snap.signal ?? null,
+        });
       }
       update(name, { pending: false, error: values.current[name]?.error ?? null });
     }
@@ -230,7 +213,10 @@ export function useRuntimeControls(runtime: RuntimeConfiguration, current: Curre
         if (wasReading) {
           const expectedRevision = connRes.value?.revision ?? current.modules.acquisition.activation?.revision ?? undefined;
           const connectionId = connRes.value?.status?.connection_id ?? connRes.refreshed?.acquisition?.connection_id ?? undefined;
-          const generation = runtime.status?.generation ?? (await runtime.refresh())?.generation ?? undefined;
+          const generation = connRes.refreshed?.runtime?.generation
+            ?? runtime.status?.generation
+            ?? (await telemetryRef.current.refreshSnapshot())?.runtime?.generation
+            ?? undefined;
           return await controls.readCurrent.run({
             expected_revision: expectedRevision,
             generation,

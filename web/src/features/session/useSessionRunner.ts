@@ -1,6 +1,6 @@
 /** React hook binding pure session orchestration to shared runtimeControls and live refresh values. */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError } from "../../api/client";
+import { ApiError, type RuntimeSnapshot } from "../../api/client";
 import type { ConfigurationModule } from "../../api/plugin-config";
 import type { ConsoleContextValue } from "../../app/ConsoleProvider";
 import { moduleActivity } from "../../domain/module-state";
@@ -64,22 +64,24 @@ export function useSessionRunner(consoleCtx: ConsoleContextValue): SessionRunner
 
   useEffect(() => () => { if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current); }, []);
 
+  const refreshSnapshot = async (): Promise<RuntimeSnapshot | null> => {
+    try {
+      return await latestRef.current.feed.refreshRuntimeSnapshot();
+    } catch {
+      return null;
+    }
+  };
+
   const refreshAll = async () => {
     const ctx = latestRef.current;
-    const [engRes, rtRes, acqRes, stimRes, actRes] = await Promise.allSettled([
-      ctx.engine.refresh(),
-      ctx.runtime.refresh(),
-      ctx.acquisition.refresh(),
-      ctx.runtimeControls.stimulation.refresh(),
-      ctx.runtimeControls.actuation.refresh(),
-      ctx.runtimeControls.signal.refresh(),
-    ]);
+    await ctx.runtime.reconcileTracked?.();
+    const snap = await refreshSnapshot();
     return {
-      engine: engRes.status === "fulfilled" ? engRes.value ?? ctx.engine.data : ctx.engine.data,
-      runtime: rtRes.status === "fulfilled" ? rtRes.value ?? ctx.runtime.status : ctx.runtime.status,
-      acquisition: acqRes.status === "fulfilled" ? acqRes.value ?? ctx.acquisition.data : ctx.acquisition.data,
-      stimulation: stimRes.status === "fulfilled" ? stimRes.value ?? ctx.runtimeControls.stimulation.data : ctx.runtimeControls.stimulation.data,
-      actuation: actRes.status === "fulfilled" ? actRes.value ?? ctx.runtimeControls.actuation.data : ctx.runtimeControls.actuation.data,
+      engine: snap?.engine ?? ctx.engine.data,
+      runtime: snap?.runtime ?? ctx.runtime.status,
+      acquisition: snap?.acquisition ?? ctx.acquisition.data,
+      stimulation: snap?.stimulation ?? ctx.runtimeControls.stimulation.data,
+      actuation: snap?.actuation ?? ctx.runtimeControls.actuation.data,
     };
   };
 
@@ -151,8 +153,23 @@ export function useSessionRunner(consoleCtx: ConsoleContextValue): SessionRunner
     let liveAcq = latestRef.current.acquisition.data;
     let liveStim = latestRef.current.runtimeControls.stimulation.data;
     let liveAct = latestRef.current.runtimeControls.actuation.data;
-    let acqRevision = latestRef.current.current.modules.acquisition.activation?.revision ?? null;
-    let processingRevision = liveRuntime?.applied?.processing ?? null;
+    let targetedAcqRevision: string | null = null;
+    let targetedProcessingRevision: string | null = null;
+
+    const applyRefreshed = (refreshed?: {
+      engine?: typeof liveEngine;
+      runtime?: typeof liveRuntime;
+      acquisition?: typeof liveAcq;
+      stimulation?: typeof liveStim;
+      actuation?: typeof liveAct;
+    } | null) => {
+      if (!refreshed) return;
+      if (refreshed.engine !== undefined) liveEngine = refreshed.engine;
+      if (refreshed.runtime !== undefined) liveRuntime = refreshed.runtime;
+      if (refreshed.acquisition !== undefined) liveAcq = refreshed.acquisition;
+      if (refreshed.stimulation !== undefined) liveStim = refreshed.stimulation;
+      if (refreshed.actuation !== undefined) liveAct = refreshed.actuation;
+    };
 
     const readLiveSnapshot = () =>
       buildSnapshot({ engine: liveEngine, runtime: liveRuntime, acquisition: liveAcq, stimulation: liveStim, actuation: liveAct });
@@ -168,11 +185,7 @@ export function useSessionRunner(consoleCtx: ConsoleContextValue): SessionRunner
       startEngine: () => runWrapped(async () => {
         const res = assertActionOk(await latestRef.current.runtimeControls.start.run(), t("session.error.engineNotRunning"));
         startedTargetsRef.current.add("engine");
-        liveEngine = res.refreshed?.engine ?? liveEngine;
-        liveRuntime = res.refreshed?.runtime ?? liveRuntime;
-        liveAcq = res.refreshed?.acquisition ?? liveAcq;
-        liveStim = res.refreshed?.stimulation ?? liveStim;
-        liveAct = res.refreshed?.actuation ?? liveAct;
+        applyRefreshed(res.refreshed);
         if (!liveEngine?.running) throw new Error(t("session.error.engineNotRunning"));
       }),
       connectAcquisition: () => runWrapped(async () => {
@@ -181,22 +194,50 @@ export function useSessionRunner(consoleCtx: ConsoleContextValue): SessionRunner
         if (blocked) throw new Error(blocked);
         const res = assertActionOk(await ctx.runtimeControls.connectCurrent.run(), t("session.error.connectFailed"));
         startedTargetsRef.current.add("engine");
-        if (res.value?.revision) acqRevision = res.value.revision;
-        liveAcq = res.value?.status ?? res.refreshed?.acquisition ?? liveAcq;
+        applyRefreshed(res.refreshed);
+        if (res.value?.revision) targetedAcqRevision = res.value.revision;
+        if (!res.refreshed?.acquisition && res.value?.status) liveAcq = res.value.status;
       }),
       startReading: (requireProcessing) => runWrapped(async () => {
         const ctx = latestRef.current;
-        const generation = liveRuntime?.generation ?? (await ctx.runtime.refresh())?.generation ?? null;
-        if (generation && !liveRuntime?.generation) liveRuntime = { ...(liveRuntime ?? {} as NonNullable<typeof liveRuntime>), generation };
-        const connectionId = liveAcq?.connection_id ?? (await ctx.acquisition.refresh())?.connection_id ?? null;
-        const revision = acqRevision ?? ctx.current.modules.acquisition.activation?.revision ?? null;
+        const knownAcqRevision = targetedAcqRevision
+          ?? liveRuntime?.applied?.acquisition
+          ?? (requireProcessing ? null : ctx.current.modules.acquisition.activation?.revision ?? null);
+        const needsSnapshot = requireProcessing
+          || !liveRuntime?.generation
+          || !liveAcq?.connection_id
+          || !knownAcqRevision;
+        const snap = needsSnapshot ? await refreshSnapshot() : null;
+        if (cancelRef.current) return;
+        if (snap) {
+          liveEngine = snap.engine ?? null;
+          liveRuntime = snap.runtime ?? null;
+          liveAcq = snap.acquisition ?? null;
+          liveStim = snap.stimulation ?? null;
+          liveAct = snap.actuation ?? null;
+        }
+        const generation = liveRuntime?.generation ?? null;
+        const connectionId = liveAcq?.connection_id ?? null;
+        const appliedAcqRevision = liveRuntime?.applied?.acquisition ?? null;
+        const appliedProcessingRevision = liveRuntime?.applied?.processing ?? null;
+        const revision = targetedAcqRevision
+          ?? appliedAcqRevision
+          ?? (requireProcessing ? null : ctx.current.modules.acquisition.activation?.revision ?? null);
+        const processingRevision = targetedProcessingRevision
+          ?? appliedProcessingRevision;
         if (!generation || !connectionId || !revision) throw new Error(t("run.reason.notConnected"));
+        if (targetedAcqRevision && appliedAcqRevision && appliedAcqRevision !== targetedAcqRevision) {
+          throw new Error(t("session.error.inputNotReady"));
+        }
         if (requireProcessing) {
-          const signal = await ctx.runtimeControls.signal.refresh();
+          const signal = snap?.signal ?? null;
           const receipt = signal?.readiness.receipt;
           if (!signal?.readiness.ready || signal.source_error || !processingRevision ||
+              (targetedProcessingRevision && appliedProcessingRevision && appliedProcessingRevision !== targetedProcessingRevision) ||
               receipt?.generation !== generation || receipt.connection_id !== connectionId ||
-              receipt.acquisition_revision !== revision || receipt.processing_revision !== processingRevision) {
+              receipt.acquisition_revision !== revision || receipt.processing_revision !== processingRevision ||
+              (appliedAcqRevision && receipt.acquisition_revision !== appliedAcqRevision) ||
+              (appliedProcessingRevision && receipt.processing_revision !== appliedProcessingRevision)) {
             throw new Error(signal?.source_error || t("session.error.inputNotReady"));
           }
         }
@@ -205,7 +246,8 @@ export function useSessionRunner(consoleCtx: ConsoleContextValue): SessionRunner
           await ctx.runtimeControls.readCurrent.run({ expected_revision: revision, generation, connection_id: connectionId }),
           t("session.error.moduleFailed"),
         );
-        liveAcq = res.value ?? res.refreshed?.acquisition ?? liveAcq;
+        applyRefreshed(res.refreshed);
+        if (!res.refreshed?.acquisition && res.value) liveAcq = res.value;
       }),
       startProcessing: () => runWrapped(async () => {
         const ctx = latestRef.current;
@@ -216,9 +258,10 @@ export function useSessionRunner(consoleCtx: ConsoleContextValue): SessionRunner
           t("session.error.moduleStartFailed", { module: moduleLabel("processing") }),
         );
         startedTargetsRef.current.add("engine");
-        liveEngine = res.refreshed?.engine ?? liveEngine;
-        liveRuntime = res.refreshed?.runtime ?? liveRuntime;
-        processingRevision = res.value?.target_revisions.processing ?? liveRuntime?.applied?.processing ?? null;
+        applyRefreshed(res.refreshed);
+        if (res.value?.target_revisions.processing) {
+          targetedProcessingRevision = res.value.target_revisions.processing;
+        }
       }),
       startStimulation: () => runWrapped(async () => {
         const ctx = latestRef.current;
@@ -229,8 +272,7 @@ export function useSessionRunner(consoleCtx: ConsoleContextValue): SessionRunner
           t("session.error.moduleStartFailed", { module: moduleLabel("stimulation") }),
         );
         startedTargetsRef.current.add("stimulation");
-        liveStim = res.refreshed?.stimulation ?? liveStim;
-        liveRuntime = res.refreshed?.runtime ?? liveRuntime;
+        applyRefreshed(res.refreshed);
       }),
       startActuation: () => runWrapped(async () => {
         const ctx = latestRef.current;
@@ -241,8 +283,7 @@ export function useSessionRunner(consoleCtx: ConsoleContextValue): SessionRunner
           t("session.error.moduleStartFailed", { module: moduleLabel("actuation") }),
         );
         startedTargetsRef.current.add("actuation");
-        liveAct = res.refreshed?.actuation ?? liveAct;
-        liveRuntime = res.refreshed?.runtime ?? liveRuntime;
+        applyRefreshed(res.refreshed);
       }),
       stopEngine: async () => { assertActionOk(await latestRef.current.runtimeControls.stop.run(), t("session.error.moduleFailed")); },
       stopStimulation: async () => { assertActionOk(await latestRef.current.runtimeControls.stopStim.run(), t("session.error.moduleFailed")); },
