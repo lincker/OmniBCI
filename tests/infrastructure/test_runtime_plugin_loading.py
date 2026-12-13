@@ -238,7 +238,8 @@ def test_managed_output_process_receives_only_its_owned_configuration(monkeypatc
         manager.stop()
 
 
-def test_signal_preparation_does_not_send_output_settings_or_artifacts(signal_service):
+@pytest.mark.asyncio
+async def test_signal_preparation_does_not_send_output_settings_or_artifacts(signal_service):
     service, _, _, calls = signal_service
     snapshot = service.engine.applied_snapshot
     snapshot["CONFIG.module_revisions"].update(stimulation="s", actuation="a")
@@ -246,7 +247,7 @@ def test_signal_preparation_does_not_send_output_settings_or_artifacts(signal_se
     snapshot["PLUGINS.artifacts"] = {"processing.decoder": {"location": "decoder"},
                                      "actuation.effector": {"location": "effector"}}
     snapshot["ACTUATION.server_port"] = 9001
-    service.prepare()
+    await service.prepare()
     value = calls[0][1]["settings_snapshot"]
     _assert_scope(value, "processing")
     assert value["PLUGINS.artifacts"] == {"processing.decoder": {"location": "decoder"}}

@@ -1,7 +1,5 @@
 """Own pause/rebuild/restore as one admitted operation with explicit recovery."""
-import asyncio
 from dataclasses import dataclass, asdict
-import inspect
 
 from omnibci.application.commands.acquisition_commands import ConnectDataProviderCommand, StartStreamCommand
 from omnibci.application.commands.stimulation_commands import StartStimulationCommand
@@ -301,14 +299,9 @@ class RuntimeApplyCoordinator:
             raise RuntimeApplyFailure(f"Apply failed; previous pipeline restored: {exc}", rolled_back=True) from exc
         return {"outcome": "applied", "boundary": boundary}
 
-    async def _invoke_hook(self, hook):
-        if inspect.iscoroutinefunction(hook):
-            return await hook()
-        return await asyncio.to_thread(hook)
-
     async def _detach_pipeline(self, snapshot: RuntimeSnapshot):
         if self.signal_detacher is not None:
-            receipt = await self._invoke_hook(self.signal_detacher)
+            receipt = await self.signal_detacher()
             if receipt is None:
                 return None
         else:
@@ -325,7 +318,7 @@ class RuntimeApplyCoordinator:
 
     async def _prepare_pipeline(self):
         if self.signal_preparer is not None:
-            await self._invoke_hook(self.signal_preparer)
+            await self.signal_preparer()
 
     async def _apply_output(self, stored, previous, progress):
         role = stored.plan.module

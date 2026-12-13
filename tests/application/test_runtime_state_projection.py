@@ -497,12 +497,15 @@ def _projection_signal_harness():
     )
 
     def connect_and_prepare(connection_id: str) -> None:
-        state["connection_id"] = connection_id
-        acquisition.on_acquisition_state(
-            Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, connection_id))
-        )
-        acquisition.get_descriptor(refresh=True)
-        signal_setup.prepare()
+        async def _run() -> None:
+            state["connection_id"] = connection_id
+            acquisition.on_acquisition_state(
+                Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, connection_id))
+            )
+            await acquisition.get_descriptor(refresh=True)
+            await signal_setup.prepare()
+
+        asyncio.run(_run())
 
     return projection, acquisition, signal_setup, executor, state, connect_and_prepare
 

@@ -115,7 +115,7 @@ async def test_cnt_processing_attaches_independently_and_rejects_stale_connectio
         await container.acquisition_service.handle_connect(ConnectDataProviderCommand())
 
         # Reading remains available while Processing is detached.
-        await asyncio.to_thread(signal.detach)
+        await signal.detach()
         await asyncio.to_thread(container.command_results.request, EventType.StartStream)
         assert container.acquisition_service.is_streaming
         assert signal.read()["readiness"]["ready"] is False

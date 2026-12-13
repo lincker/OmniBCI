@@ -310,11 +310,11 @@ def test_cnt_replay_failed_detach_drains_abandoned_queue_before_processing_resta
         original_detach = container.signal_setup_service.detach
         failed_once = {"done": False}
 
-        def fail_detach_once(*args, **kwargs):
+        async def fail_detach_once(*args, **kwargs):
             if not failed_once["done"]:
                 failed_once["done"] = True
                 raise CommandTimeoutError("forced-detach-timeout", "DetachProcessingInput", 0.05)
-            return original_detach(*args, **kwargs)
+            return await original_detach(*args, **kwargs)
 
         monkeypatch.setattr(container.signal_setup_service, "detach", fail_detach_once)
         failed_stop = client.post("/api/v1/processing/stop")

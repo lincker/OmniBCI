@@ -301,12 +301,17 @@ async def test_stream_prepares_only_processing_and_keeps_receipt(monkeypatch):
 
     calls = []
     plan = {"schema_version": 2}
-    monkeypatch.setattr(SignalSetupService, "prepare", lambda self: calls.append("processing") or plan)
+
+    async def fake_prepare(self):
+        calls.append("processing")
+        return plan
+
+    monkeypatch.setattr(SignalSetupService, "prepare", fake_prepare)
     container = await build_container()
     try:
         container.actuation_process_manager.start = Mock()
 
-        assert container.acquisition_service._prepare_signal() == plan
+        assert await container.acquisition_service._prepare_signal() == plan
         assert calls == ["processing"]
         container.actuation_process_manager.start.assert_not_called()
     finally:

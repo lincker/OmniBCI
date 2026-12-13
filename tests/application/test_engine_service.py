@@ -453,6 +453,7 @@ def running_modules(engine_service, mock_engine):
     }
     mock_engine.is_peer_connected.return_value = False
     acquisition, commands, signal = MagicMock(), MagicMock(), MagicMock()
+    signal.detach = AsyncMock()
     acquisition.handle_get_status.return_value = SimpleNamespace(connected=True, streaming=False)
     calls = []
     acquisition.handle_stop_and_drain = AsyncMock(side_effect=lambda: calls.append("drain"))

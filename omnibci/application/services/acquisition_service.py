@@ -16,7 +16,7 @@ from types import MappingProxyType
 from uuid import uuid4
 from omnibci.application.acquisition_preview import PreviewSelection
 from omnibci.application.configuration.errors import ProfileRevisionConflict
-from omnibci.application.runtime_admission import AsyncSyncRLock, admitted
+from omnibci.application.runtime_admission import admitted
 from omnibci.application.processing_source import acquisition_binding_key, binding_selection_id, source_id_for
 from omnibci.application.source_expectations import compare_source_expectations
 from omnibci.domain.signal_info import SignalInfo
@@ -128,9 +128,8 @@ class AcquisitionAppService:
         # and confirmed source metadata; read without acquiring lifecycle_lock.
         self._state_lock = RLock()
         self._observation = AcquisitionObservation()
-        self.lifecycle_lock = AsyncSyncRLock()
+        self.lifecycle_lock = asyncio.Lock()
         self._prepare_signal = None
-        self._prepare_signal_async = None
         self._metadata_binding = None
         self._owner_guard = None
         self._preview_provider = preview_provider
@@ -152,10 +151,9 @@ class AcquisitionAppService:
             except Exception:
                 logger.exception("Acquisition state listener failed")
 
-    def set_signal_preparer(self, callback, *, async_callback=None) -> None:
-        """Install the signal preparation application service after composition."""
+    def set_signal_preparer(self, callback) -> None:
+        """Install the async signal preparation callback after composition."""
         self._prepare_signal = callback
-        self._prepare_signal_async = async_callback
 
     def set_metadata_binding(self, binding_provider, *, owner_guard=None) -> None:
         """Scope connection metadata to the binding that owns the running source."""
@@ -234,19 +232,14 @@ class AcquisitionAppService:
     async def _capture_descriptor(self):
         if self.observe().descriptor is None:
             try:
-                await self.get_descriptor_async(refresh=True)
+                await self.get_descriptor(refresh=True)
             except Exception as exc:
                 logger.warning("Source metadata is unavailable: %s", exc)
 
     async def prepare_processing(self):
-        if self._prepare_signal_async is not None:
+        if self._prepare_signal is not None:
             try:
-                await self._prepare_signal_async()
-            except Exception as exc:
-                logger.warning("Processing input remains unavailable: %s", exc)
-        elif self._prepare_signal is not None:
-            try:
-                await asyncio.to_thread(self._prepare_signal)
+                await self._prepare_signal()
             except Exception as exc:
                 logger.warning("Processing input remains unavailable: %s", exc)
 
@@ -357,33 +350,8 @@ class AcquisitionAppService:
         return data
 
     @admitted(scopes=())
-    def get_descriptor(self, *, refresh: bool = False) -> dict:
+    async def get_descriptor(self, *, refresh: bool = False) -> dict:
         """Return the internal signal description required to prepare processing."""
-        changed = False
-        try:
-            with self.lifecycle_lock:
-                context, cleared = self._begin_metadata_read()
-                changed = cleared
-                result = self._command_executor.request(
-                    EventType.GetSourceMetadata, {"refresh": refresh}, timeout_s=5.0,
-                )
-                result, observation = self._apply_metadata_result(context, result)
-                changed = True
-                descriptor = observation.descriptor_copy()
-                if descriptor is None:
-                    raise CommandRejectedError(CommandResult(
-                        result.command_id, result.command, False,
-                        message=result.data["descriptor_error"] or "Source does not provide a valid acquisition descriptor",
-                        error_code="INVALID_ACQUISITION_DESCRIPTOR", failure_kind=CommandFailureKind.REJECTED,
-                    ))
-        finally:
-            if changed:
-                self._notify_state_changed()
-        return descriptor
-
-    @admitted(scopes=())
-    async def get_descriptor_async(self, *, refresh: bool = False) -> dict:
-        """Async variant returning the internal signal description."""
         changed = False
         try:
             async with self.lifecycle_lock:

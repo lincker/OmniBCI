@@ -30,7 +30,6 @@ from omnibci.application.command_contracts import command_contract, command_even
 from omnibci.application.commands.acquisition_commands import StartStreamCommand
 from omnibci.application.processing_source import binding_for
 from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
-from omnibci.application.services.command_result_service import call_service_async
 
 from omnibci.shared.events import Event, EventType
 from omnibci.application.ports.engine_port import (
@@ -381,7 +380,7 @@ class NeuroEngineService(EnginePort):
             boundary_error = None
             try:
                 if module == "processing" and self._signal_setup is not None:
-                    await call_service_async(self._signal_setup, "detach_async", "detach")
+                    await self._signal_setup.detach()
                 if module == "acquisition" and self._acquisition is not None and self.is_module_running(module):
                     await self._acquisition.handle_stop_and_drain()
             except Exception as exc:

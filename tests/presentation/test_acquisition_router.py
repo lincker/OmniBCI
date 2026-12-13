@@ -159,7 +159,7 @@ class TestAcquisitionStream:
             failure_kind=CommandFailureKind.REJECTED,
         )))
         monkeypatch.setattr(command_executor, "request", request)
-        prepare = MagicMock()
+        prepare = AsyncMock()
         acquisition_service.set_signal_preparer(prepare)
 
         response = api_client.post("/api/v1/acquisition/stream/start", json=READ_IDENTITY)

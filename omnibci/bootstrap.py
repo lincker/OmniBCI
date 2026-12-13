@@ -367,7 +367,6 @@ async def _build_container_services(host_settings, allow_process_termination, pa
     )
     container.acquisition_service.set_signal_preparer(
         container.signal_setup_service.try_prepare,
-        async_callback=container.signal_setup_service.try_prepare_async,
     )
     engine_service.configure_modules(
         container.acquisition_service, container.command_results, container.signal_setup_service,
@@ -384,8 +383,8 @@ async def _build_container_services(host_settings, allow_process_termination, pa
                                           container.stimulation_service,
                                           container.command_results, repository=repository,
                                           actuation=container.actuation_service,
-                                          signal_preparer=container.signal_setup_service.prepare_async,
-                                          signal_detacher=container.signal_setup_service.detach_async),
+                                          signal_preparer=container.signal_setup_service.prepare,
+                                          signal_detacher=container.signal_setup_service.detach),
     )
     packages = PluginPackageService(
         package_store, configuration_references=configuration.package_references,

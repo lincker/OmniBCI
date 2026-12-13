@@ -70,7 +70,7 @@ def narrow(rebuild_harness):
         h.runtime.executor.commands = h.commands
         h.output_restarts = []
 
-        def prepare():
+        async def prepare():
             h.log.append(("attach_processing", h.engine.applied_revisions["processing"]))
 
         start_module = h.engine.start_module_for_configuration
@@ -282,9 +282,13 @@ async def test_module_update_detaches_input_and_preserves_source_streaming(narro
 @pytest.mark.asyncio
 async def test_processing_can_change_before_any_input_has_been_attached(narrow):
     h = narrow("module")
-    h.runtime.executor.signal_detacher = lambda: StreamDrainReceipt(
-        h.engine.generation, h.engine.applied_revisions["acquisition"], -1, 0, False,
-        engine_revision=h.engine.applied_revisions["engine"])
+    async def detacher():
+        return StreamDrainReceipt(
+            h.engine.generation, h.engine.applied_revisions["acquisition"], -1, 0, False,
+            engine_revision=h.engine.applied_revisions["engine"],
+        )
+
+    h.runtime.executor.signal_detacher = detacher
     operation = await apply(h)
     assert operation["status"] == "succeeded", operation
     assert h.acquisition.streaming
@@ -314,7 +318,7 @@ async def test_module_save_failure_restores_old_pipeline_without_stopping_source
 async def test_module_unknown_attachment_never_recreates_outputs_or_rewinds(narrow):
     h = narrow("module")
 
-    def unknown_attachment():
+    async def unknown_attachment():
         raise CommandTimeoutError("attach-unknown", "AttachProcessingInput", .01)
 
     h.runtime.executor.signal_preparer = unknown_attachment
