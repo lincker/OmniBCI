@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, type RuntimeSnapshot } from "../../api/client";
 import type { ConfigurationModule } from "../../api/plugin-config";
 import type { ConsoleContextValue } from "../../app/ConsoleProvider";
-import { moduleActivity } from "../../domain/module-state";
+import { moduleActivity, signalReadinessMatches } from "../../domain/module-state";
 import {
   executeSessionStart,
   executeSessionStop,
@@ -231,13 +231,16 @@ export function useSessionRunner(consoleCtx: ConsoleContextValue): SessionRunner
         }
         if (requireProcessing) {
           const signal = snap?.signal ?? null;
-          const receipt = signal?.readiness.receipt;
-          if (!signal?.readiness.ready || signal.source_error || !processingRevision ||
+          if (!processingRevision ||
               (targetedProcessingRevision && appliedProcessingRevision && appliedProcessingRevision !== targetedProcessingRevision) ||
-              receipt?.generation !== generation || receipt.connection_id !== connectionId ||
-              receipt.acquisition_revision !== revision || receipt.processing_revision !== processingRevision ||
-              (appliedAcqRevision && receipt.acquisition_revision !== appliedAcqRevision) ||
-              (appliedProcessingRevision && receipt.processing_revision !== appliedProcessingRevision)) {
+              (appliedAcqRevision && appliedAcqRevision !== revision) ||
+              (appliedProcessingRevision && appliedProcessingRevision !== processingRevision) ||
+              !signalReadinessMatches(signal, {
+                generation,
+                connectionId,
+                acquisitionRevision: revision,
+                processingRevision,
+              })) {
             throw new Error(signal?.source_error || t("session.error.inputNotReady"));
           }
         }

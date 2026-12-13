@@ -128,8 +128,8 @@ export function useAcquisition(
         return result.target_revisions.acquisition ?? null;
       }) },
     disconnect: { pending: !!operations.disconnect, error: acquisitionError(errors.disconnect, t),
-      run: () => run("disconnect", async () => {
-        const current = await status.refresh();
+      run: (readBeforeDisconnect?: () => Promise<AcquisitionStatus | null>) => run("disconnect", async () => {
+        const current = await (readBeforeDisconnect ? readBeforeDisconnect() : status.refresh());
         if (!current) throw new Error("Source status is unavailable. Refresh before retrying.");
         if (current.connected && current.connection_id !== status.data?.connection_id) {
           throw new Error("The source connection changed. Refresh before disconnecting it.");
