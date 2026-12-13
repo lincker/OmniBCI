@@ -1,4 +1,5 @@
 """Tests for /api/v1/actuation endpoints."""
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,7 +17,7 @@ def test_actuation_status_mirrors_stimulation_status_contract(
     engine_service._engine_thread = MagicMock(is_alive=lambda: True)
     actuation_host.is_peer_connected.return_value = True
     actuation_service._process_manager.current_effector = "omnibci.logger/default@0.1.0"
-    actuation_service._start({"CONFIG.module_revisions": {"actuation": "a" * 64}})
+    asyncio.run(actuation_service.start({"CONFIG.module_revisions": {"actuation": "a" * 64}}))
     response = api_client.get("/api/v1/actuation/status")
     assert response.status_code == 200
     assert response.json()["data"] == {
@@ -41,7 +42,7 @@ def test_actuation_status_exposes_session_scoped_fault_and_device_state(
     engine_service._engine_thread = MagicMock(is_alive=lambda: True)
     actuation_host.is_peer_connected.return_value = True
     actuation_host.is_current_peer_channel.side_effect = lambda role, cid: role == "actuation" and cid == "ch-1"
-    actuation_service._start({"CONFIG.module_revisions": {"actuation": "a" * 64}})
+    asyncio.run(actuation_service.start({"CONFIG.module_revisions": {"actuation": "a" * 64}}))
     session = actuation_service.applied_snapshot["CONFIG.generation"]
 
     actuation_service.on_actuation_state(Event(EventType.ActuationState, {
@@ -116,7 +117,7 @@ def test_actuation_prepare_targets_only_actuation_module(api_client, actuation_s
     with patch.object(actuation_service, "prepare_external") as operation:
         response = api_client.post("/api/v1/actuation/prepare")
     assert response.status_code == 200
-    operation.assert_called_once_with()
+    operation.assert_awaited_once_with()
 
 
 def test_actuation_stop_targets_only_actuation_module(api_client, actuation_service):

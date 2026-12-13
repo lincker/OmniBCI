@@ -3,7 +3,7 @@ import asyncio
 from concurrent.futures import Future
 from contextlib import suppress
 from queue import Queue
-from threading import Lock, RLock, Thread, current_thread
+from threading import Lock, RLock, Thread
 
 from omnibci.application.command_contracts import command_contract
 from omnibci.application.configuration.definitions import MODULE_SETTING_DEFAULTS
@@ -161,12 +161,6 @@ class IpcRuntime:
             coroutine.close()
             raise
 
-    def _wait(self, coroutine):
-        if current_thread() is self._thread:
-            coroutine.close()
-            raise RuntimeError("Cannot wait for a peer transition on its own loop")
-        return self.submit(coroutine).result(timeout=self._TIMEOUT)
-
     async def _ensure(self, role, config, identity_key, peer_identity):
         async with self._peer_lock:
             current = self._peers.get(role)
@@ -181,9 +175,6 @@ class IpcRuntime:
 
     async def ensure_peer(self, role, config, *, identity_key, peer_identity=None):
         await asyncio.wrap_future(self.submit(self._ensure(role, config, identity_key, peer_identity)))
-
-    def ensure_peer_sync(self, role, config, *, identity_key, peer_identity=None):
-        self._wait(self._ensure(role, config, identity_key, peer_identity))
 
     async def _prepare_peer(self, role, snapshot):
         if role not in (STIMULATION, ACTUATION):
@@ -239,9 +230,6 @@ class IpcRuntime:
     async def ensure_peer_ready(self, role, snapshot):
         await asyncio.wrap_future(self.submit(self._prepare_peer(role, snapshot)))
 
-    def ensure_peer_ready_sync(self, role, snapshot):
-        self._wait(self._prepare_peer(role, snapshot))
-
     async def _close(self, role, *, only_unaccepted=False, settled_connection=None):
         async with self._peer_lock:
             current = self._peers.get(role)
@@ -257,22 +245,13 @@ class IpcRuntime:
     async def close_peer(self, role):
         await asyncio.wrap_future(self.submit(self._close(role)))
 
-    def close_peer_sync(self, role):
-        self._wait(self._close(role))
-
-    async def cancel_unaccepted_peer_async(self, role):
+    async def cancel_unaccepted_peer(self, role):
         return await asyncio.wrap_future(self.submit(self._close(role, only_unaccepted=True)))
 
-    def cancel_unaccepted_peer(self, role):
-        return self._wait(self._close(role, only_unaccepted=True))
-
-    async def close_settled_peer_async(self, role, connection):
+    async def close_settled_peer(self, role, connection):
         return connection is not None and await asyncio.wrap_future(
             self.submit(self._close(role, settled_connection=connection))
         )
-
-    def close_settled_peer(self, role, connection):
-        return connection is not None and self._wait(self._close(role, settled_connection=connection))
 
     def is_peer_ready(self, role):
         return self.is_ready and self._gateway.is_peer_ready(role)

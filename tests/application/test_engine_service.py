@@ -606,41 +606,82 @@ async def test_module_stop_remains_available_during_runtime_recovery(running_mod
 @pytest.mark.asyncio
 async def test_engine_stop_can_finish_during_external_preparation(running_modules, actuation_service, actuation_host):
     engine, graph, _, _, _, _ = running_modules
-    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    entered, release = asyncio.Event(), asyncio.Event()
     order = []
 
-    def listener_ready(*args):
+    async def listener_ready(*args):
         entered.set()
-        assert release.wait(3)
+        await asyncio.wait_for(release.wait(), timeout=3)
         order.append("listener ready")
-        finished.set()
 
     def stopped(_timeout):
         order.append("foundation stopped")
         engine._engine_thread.is_alive.return_value = False
 
-    actuation_host.ensure_peer_ready_sync.side_effect = listener_ready
+    actuation_host.ensure_peer_ready.side_effect = listener_ready
     engine._engine_thread.join.side_effect = stopped
-    caller = asyncio.create_task(asyncio.to_thread(actuation_service.prepare_external,
+    caller = asyncio.create_task(actuation_service.prepare_external(
         {"ACTUATION.auto_spawn": False, "CONFIG.module_revisions": {"actuation": "a" * 64}}))
     stop = None
     try:
-        assert await asyncio.to_thread(entered.wait, 1)
-        caller.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await caller
+        await asyncio.wait_for(entered.wait(), timeout=1)
         stop = asyncio.create_task(engine.handle_stop_engine(StopEngineCommand()))
         await asyncio.wait_for(stop, 2)
         assert order == ["foundation stopped"]
         release.set()
-        assert await asyncio.to_thread(finished.wait, 1)
+        await asyncio.wait_for(caller, 2)
         assert order == ["foundation stopped", "listener ready"]
         assert not engine.is_engine_ready
     finally:
         release.set()
-        await asyncio.to_thread(finished.wait, 1)
+        await asyncio.gather(caller, return_exceptions=True)
         if stop is not None:
             await asyncio.gather(stop, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["actuation", "stimulation"])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+async def test_external_preparation_cancellation_cleans_up_or_quarantines(
+    role, cleanup_fails, engine_service, actuation_service, actuation_host, stimulation_service, stimulation_host
+):
+    service, host = (actuation_service, actuation_host) if role == "actuation" else (stimulation_service, stimulation_host)
+    entered, blocked = asyncio.Event(), asyncio.Event()
+
+    async def pending_listener(*args):
+        entered.set()
+        await blocked.wait()
+
+    host.ensure_peer_ready.side_effect = pending_listener
+    if cleanup_fails:
+        host.cancel_unaccepted_peer.side_effect = RuntimeError("listener close failed")
+
+    caller = asyncio.create_task(service.prepare_external({
+        f"{role.upper()}.auto_spawn": False,
+        "CONFIG.module_revisions": {role: "a" * 64},
+    }))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    caller.cancel()
+
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await caller
+
+    host.cancel_unaccepted_peer.assert_awaited_once_with(role)
+    if cleanup_fails:
+        notes = getattr(exc_info.value, "__notes__", ())
+        assert any("cleanup also failed: listener close failed" in note for note in notes)
+        assert service.applied_snapshot is not None
+        assert engine_service.admission.requires_recovery(role)
+        assert engine_service.admission.recovery_status[role] == "listener close failed"
+        # Admission reservation itself must be released even when the role stays quarantined.
+        with engine_service.admission.transition(role, recovery=True):
+            pass
+    else:
+        assert not getattr(exc_info.value, "__notes__", ())
+        assert service.applied_snapshot is None
+        assert not engine_service.admission.requires_recovery(role)
+        with engine_service.admission.transition(role):
+            pass
 
 
 @pytest.mark.asyncio
@@ -734,7 +775,7 @@ async def test_unreleased_managed_output_does_not_block_foundation_stop(running_
 @pytest.mark.asyncio
 async def test_engine_stop_preserves_independent_stimulation_recovery(running_modules, stimulation_service, stimulation_snapshot):
     engine, graph, _, _, _, _ = running_modules
-    stimulation_service.prepare_external(stimulation_snapshot)
+    await stimulation_service.prepare_external(stimulation_snapshot)
     retained = stimulation_service.applied_snapshot
     engine.admission.quarantine("External stop unconfirmed", "stimulation")
     engine._engine_thread.join.side_effect = lambda _: setattr(engine._engine_thread.is_alive, "return_value", False)
@@ -988,7 +1029,7 @@ async def test_graph_and_late_outputs_ignore_saved_edits(thread_factory, stimula
     returned["PLUGINS.bindings"][0]["parameters"]["window_duration"] = 12.0
     manager = Mock(auto_spawn=True)
     stimulation = StimulationAppService(stimulation_host, manager)
-    stimulation.handle_start_stimulation(StartStimulationCommand(), settings_snapshot=pinned)
+    await stimulation.handle_start_stimulation(StartStimulationCommand(), settings_snapshot=pinned)
     actuation.start.assert_not_called()
     await actuation_service.start(pinned)
 

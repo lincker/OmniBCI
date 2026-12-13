@@ -689,7 +689,7 @@ async def test_asyncio_to_thread_executor_saturation_does_not_block_async_contro
         stim_host.is_peer_ready.return_value = True
         stim_host.ensure_peer_ready = AsyncMock()
         stim_host.close_peer = AsyncMock()
-        stim_host.cancel_unaccepted_peer_async = AsyncMock(return_value=False)
+        stim_host.cancel_unaccepted_peer = AsyncMock(return_value=False)
         stim_engine = _Engine()
         stim_broker = CommandResultBroker(stim_engine, timeout_s=1.0)
         stim_engine.on_dispatch = lambda event: threading.Thread(
@@ -699,7 +699,7 @@ async def test_asyncio_to_thread_executor_saturation_does_not_block_async_contro
         stim._snapshot = {"CONFIG.module_revisions": {"stimulation": "rev-1"}, "STIMULATION.auto_spawn": False}
         stim._enabled = True
         await asyncio.wait_for(
-            stim.handle_start_trial_async(StartStimTrialCommand(n_trials=1, trial_params=[{"target": 1}])),
+            stim.handle_start_trial(StartStimTrialCommand(n_trials=1, trial_params=[{"target": 1}])),
             timeout=0.5,
         )
 
@@ -710,8 +710,8 @@ async def test_asyncio_to_thread_executor_saturation_does_not_block_async_contro
         act_host.peer_connection_token.return_value = "conn-1"
         act_host.ensure_peer_ready = AsyncMock()
         act_host.close_peer = AsyncMock()
-        act_host.cancel_unaccepted_peer_async = AsyncMock(return_value=False)
-        act_host.close_settled_peer_async = AsyncMock(return_value=False)
+        act_host.cancel_unaccepted_peer = AsyncMock(return_value=False)
+        act_host.close_settled_peer = AsyncMock(return_value=False)
         act_engine = _Engine()
         act_broker = CommandResultBroker(act_engine, timeout_s=1.0)
         act = ActuationAppService(act_host, command_results=act_broker)
@@ -821,7 +821,7 @@ async def test_anyio_sync_route_limiter_saturation_does_not_block_async_control_
     stim_host.is_peer_ready.return_value = True
     stim_host.ensure_peer_ready = AsyncMock()
     stim_host.close_peer = AsyncMock()
-    stim_host.cancel_unaccepted_peer_async = AsyncMock(return_value=False)
+    stim_host.cancel_unaccepted_peer = AsyncMock(return_value=False)
     stim_engine = _Engine()
     stim_broker = CommandResultBroker(stim_engine, timeout_s=1.0)
     stim_engine.on_dispatch = lambda event: threading.Thread(
@@ -835,7 +835,7 @@ async def test_anyio_sync_route_limiter_saturation_does_not_block_async_control_
     act_host.is_peer_connected.return_value = False
     act_host.is_peer_ready.return_value = True
     act_host.close_peer = AsyncMock()
-    act_host.cancel_unaccepted_peer_async = AsyncMock(return_value=True)
+    act_host.cancel_unaccepted_peer = AsyncMock(return_value=True)
     act = ActuationAppService(act_host, command_results=stim_broker)
     act._snapshot = {"CONFIG.module_revisions": {"actuation": "act-1"}, "ACTUATION.auto_spawn": False}
 

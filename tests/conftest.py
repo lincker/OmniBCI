@@ -122,12 +122,10 @@ def _peer_host():
     host.is_peer_connected.return_value = False
     host.is_peer_ready.return_value = True
     def _node_operation_id(role):
-        call = host.ensure_peer_ready.call_args or host.ensure_peer_ready_sync.call_args
+        call = host.ensure_peer_ready.call_args
         return call.args[1]["CONFIG.operation_id"]
     host.node_operation_id.side_effect = _node_operation_id
     host.cancel_unaccepted_peer.return_value = True
-    host.cancel_unaccepted_peer_async.side_effect = lambda role: host.cancel_unaccepted_peer(role)
-    host.close_settled_peer_async.side_effect = lambda role, connection: host.close_settled_peer(role, connection)
     host.is_current_peer_channel.side_effect = lambda role, channel: channel == "current"
     host.peer_connection_token.side_effect = lambda role: "socket" if host.is_peer_connected(role) else None
     return host

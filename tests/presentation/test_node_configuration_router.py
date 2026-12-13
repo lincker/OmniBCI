@@ -76,8 +76,9 @@ def test_node_api_selected_then_running_uses_applied_inputs(node_api, role, kind
     engine._running = engine._accepting_commands = True
     engine._engine_thread = SimpleNamespace(is_alive=lambda: True)
     engine._applied_snapshot = {**saved, "CONFIG.generation": "run-1"}
+    import asyncio
     owner = getattr(client.app.state.container, role)
-    owner.prepare_external(saved)
+    asyncio.run(owner.prepare_external(saved))
     generation = owner.owner_identity()[1]
     profiles.materialize = Mock(side_effect=AssertionError("running publication read saved data"))
     data = client.get(f"/api/v1/config/nodes/{role}").json()["data"]
@@ -118,8 +119,9 @@ def test_output_node_configuration_is_available_with_no_acquisition_or_processin
     engine._running = engine._accepting_commands = True
     engine._engine_thread = SimpleNamespace(is_alive=lambda: True)
     engine._applied_snapshot = {**saved, "CONFIG.generation": "foundation"}
+    import asyncio
     owner = getattr(client.app.state.container, role)
-    owner.prepare_external(saved)
+    asyncio.run(owner.prepare_external(saved))
     generation = owner.owner_identity()[1]
     response = client.get(f"/api/v1/config/nodes/{role}")
     assert response.status_code == 200

@@ -823,7 +823,7 @@ async def test_prepared_listener_uses_its_own_external_identity(
         "ACTUATION.auto_spawn": actuation_managed,
     })
     for role, managed in (("stimulation", stim_managed), ("actuation", actuation_managed)):
-        ipc_host.ensure_peer_ready_sync(role, {**snapshot, "CONFIG.engine_revision": None, "CONFIG.operation_id": "prepare"})
+        await ipc_host.ensure_peer_ready(role, {**snapshot, "CONFIG.engine_revision": None, "CONFIG.operation_id": "prepare"})
         server = ipc_host._gateway.peer(role)._transport._server
         expected = None if managed else PeerIdentity(
             role, "a" * 64, None, "run-1", "prepare",
@@ -840,9 +840,9 @@ async def test_prepared_listener_uses_its_own_external_identity(
 @pytest.mark.asyncio
 async def test_preparation_is_idempotent_and_does_not_prepare_another_role(build_graph, ipc_host):
     engine, snapshot = await build_graph()
-    ipc_host.ensure_peer_ready_sync("stimulation", {**snapshot, "CONFIG.operation_id": "prepare"})
+    await ipc_host.ensure_peer_ready("stimulation", {**snapshot, "CONFIG.operation_id": "prepare"})
     channel = ipc_host._gateway.peer("stimulation")
-    ipc_host.ensure_peer_ready_sync("stimulation", {**snapshot, "CONFIG.operation_id": "prepare"})
+    await ipc_host.ensure_peer_ready("stimulation", {**snapshot, "CONFIG.operation_id": "prepare"})
     assert ipc_host._gateway.peer("stimulation") is channel
     assert "actuation" not in ipc_host._gateway._channels
     assert not hasattr(engine, "peer_gateway")
@@ -858,7 +858,7 @@ async def test_stimulation_listener_and_client_use_the_same_module_address(build
     from omnibci.infrastructure.stimulation.application import Stimulation
 
     engine, snapshot = await build_graph(**settings)
-    ipc_host.ensure_peer_ready_sync("stimulation", {**snapshot, "CONFIG.operation_id": "prepare"})
+    await ipc_host.ensure_peer_ready("stimulation", {**snapshot, "CONFIG.operation_id": "prepare"})
     server = ipc_host._gateway.peer("stimulation")._transport._server
     client = Stimulation(settings_snapshot=snapshot).peer_channel._transport._client
     assert (server.host, server.port) == address
@@ -870,7 +870,7 @@ async def test_external_actuation_is_prepared_before_module_activation(build_gra
     from omnibci.application.services.actuation_service import ActuationAppService
     engine, snapshot = await build_graph(**{"ACTUATION.auto_spawn": False})
     owner = ActuationAppService(ipc_host)
-    owner.prepare_external(snapshot)
+    await owner.prepare_external(snapshot)
     assert not hasattr(engine, "peer_gateway") and not owner.is_active
     assert ipc_host._gateway.peer("actuation")._transport._server.identity == PeerIdentity(
         "actuation", "a" * 64, None, owner.owner_identity()[1],
@@ -884,11 +884,11 @@ async def test_external_actuation_is_prepared_before_module_activation(build_gra
 async def test_invalid_external_identity_fails_when_preparing_only_that_role(build_graph, ipc_host, role, missing):
     engine, snapshot = await build_graph(**{f"{role.upper()}.auto_spawn": False, missing: None})
     if missing == "CONFIG.engine_revision":
-        ipc_host.ensure_peer_ready_sync(role, {**snapshot, "CONFIG.operation_id": "prepare"})
+        await ipc_host.ensure_peer_ready(role, {**snapshot, "CONFIG.operation_id": "prepare"})
         assert ipc_host._gateway.peer(role)._transport._server.identity.engine_revision is None
     else:
         with pytest.raises(ValueError, match="Peer identity"):
-            ipc_host.ensure_peer_ready_sync(role, {**snapshot, "CONFIG.operation_id": "prepare"})
+            await ipc_host.ensure_peer_ready(role, {**snapshot, "CONFIG.operation_id": "prepare"})
     assert not hasattr(engine, "peer_gateway")
     builder.AcquisitionWorker.assert_not_called()
     builder.SignalProcessingWorker.assert_not_called()
@@ -916,11 +916,11 @@ async def test_replacing_a_listener_invalidates_its_operation_even_with_same_con
     _, snapshot = await build_graph(**{"ACTUATION.auto_spawn": False})
     owner = ActuationAppService(ipc_host)
     assert ipc_host.node_operation_id("actuation") is None
-    owner.prepare_external(snapshot)
+    await owner.prepare_external(snapshot)
     first = ipc_host.node_operation_id("actuation")
-    owner.prepare_external(snapshot)
+    await owner.prepare_external(snapshot)
     assert ipc_host.node_operation_id("actuation") == first
     await owner.stop()
     assert ipc_host.node_operation_id("actuation") is None
-    owner.prepare_external(snapshot)
+    await owner.prepare_external(snapshot)
     assert ipc_host.node_operation_id("actuation") not in (None, first)

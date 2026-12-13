@@ -1,6 +1,5 @@
 """Session identity, external preparation and retained ownership shared by output services."""
 from abc import ABC, abstractmethod
-import asyncio
 from copy import deepcopy
 from threading import RLock
 from typing import Generic, TypeVar
@@ -141,33 +140,7 @@ class OutputSession(ABC, Generic[Process]):
             snapshot = self._external_content_pinner(snapshot, (self.role,))
         return snapshot
 
-    def _prepare(self, selected: RuntimeSnapshot) -> RuntimeSnapshot:
-        revision = snapshot_module_revision(selected, self.role)
-        if not revision:
-            raise ConfigProfileConflictError(f"Select {self.role.title()} configuration before preparation")
-        current = self.applied_snapshot
-        if current is not None:
-            same_revision = snapshot_module_revision(current, self.role) == revision
-            managed_exited = snapshot_is_auto_spawn(current, self.role) and self._enabled and not self.process_alive
-            if same_revision and not managed_exited:
-                self._host.ensure_peer_ready_sync(self.role, current)
-                return current
-            self._release_session()
-        snapshot = self._build_prepared_snapshot(selected)
-        with self._state_lock:
-            self._snapshot = snapshot
-        try:
-            self._host.ensure_peer_ready_sync(self.role, snapshot)
-        except BaseException as exc:
-            try:
-                self._release_session()
-            except BaseException as cleanup:
-                exc.add_note(f"{self.role.title()} cleanup also failed: {cleanup}")
-            raise
-        self._notify_state_changed()
-        return snapshot
-
-    async def _prepare_async(self, selected: RuntimeSnapshot) -> RuntimeSnapshot:
+    async def _prepare(self, selected: RuntimeSnapshot) -> RuntimeSnapshot:
         revision = snapshot_module_revision(selected, self.role)
         if not revision:
             raise ConfigProfileConflictError(f"Select {self.role.title()} configuration before preparation")
@@ -178,7 +151,7 @@ class OutputSession(ABC, Generic[Process]):
             if same_revision and not managed_exited:
                 await self._host.ensure_peer_ready(self.role, current)
                 return current
-            await self._release_session_async()
+            await self._release_session()
         snapshot = self._build_prepared_snapshot(selected)
         with self._state_lock:
             self._snapshot = snapshot
@@ -186,7 +159,7 @@ class OutputSession(ABC, Generic[Process]):
             await self._host.ensure_peer_ready(self.role, snapshot)
         except BaseException as exc:
             try:
-                await self._release_session_async()
+                await self._release_session()
             except BaseException as cleanup:
                 exc.add_note(f"{self.role.title()} cleanup also failed: {cleanup}")
             raise
@@ -206,13 +179,9 @@ class OutputSession(ABC, Generic[Process]):
             raise ConfigProfileConflictError(f"{self.role.title()} is managed by the server")
         return snapshot
 
-    def prepare_external(self, snapshot=None):
+    async def prepare_external(self, snapshot=None):
         with self._admission.transition(self.role, recovery=True):
-            self._prepare(self._resolve_external_snapshot(snapshot))
-
-    async def prepare_external_async(self, snapshot=None):
-        with self._admission.transition(self.role, recovery=True):
-            await self._prepare_async(self._resolve_external_snapshot(snapshot))
+            await self._prepare(self._resolve_external_snapshot(snapshot))
 
     def node_configuration_snapshot(self, selected_snapshot):
         with self._admission.command(self.role, recovery=True):
@@ -228,12 +197,8 @@ class OutputSession(ABC, Generic[Process]):
             return "running", snapshot
 
     @abstractmethod
-    def _release_session(self):
+    async def _release_session(self):
         """Retire this session and release its listener before preparing another."""
-
-    async def _release_session_async(self):
-        """Async release hook; subclasses with async stop override this."""
-        await asyncio.to_thread(self._release_session)
 
     def _clear(self):
         with self._state_lock:

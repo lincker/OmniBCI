@@ -407,26 +407,28 @@ class TestServeLifecycle:
         eng.event_bus.stop.assert_awaited_once()
 
 
-def _active_actuation_service():
+async def _active_actuation_service():
+    from omnibci.application.ports.ipc_port import PeerHostPort
     from omnibci.application.services.actuation_service import ActuationAppService
 
-    host = MagicMock()
+    host = MagicMock(spec=PeerHostPort)
     host.is_peer_connected.return_value = True
     host.peer_connection_token.return_value = "conn-1"
     process_manager = MagicMock(is_alive=True)
     results = MagicMock()
     service = ActuationAppService(host, process_manager, results)
-    service._start({"ACTUATION.auto_spawn": True, "CONFIG.module_revisions": {"actuation": "a" * 64}})
+    await service.start({"ACTUATION.auto_spawn": True, "CONFIG.module_revisions": {"actuation": "a" * 64}})
     return service, host
 
 
 class TestActuationCommandTranslator:
-    def test_trial_outcome_payload_emits_command(self):
+    @pytest.mark.asyncio
+    async def test_trial_outcome_payload_emits_command(self):
         from omnibci.application.commands.actuation_commands import intent_from_trial
         from omnibci.application.events import TrialOutcome
         from omnibci.domain.classification import Classification
 
-        service, host = _active_actuation_service()
+        service, host = await _active_actuation_service()
         outcome = TrialOutcome(
             generation="run-1",
             trial_number=3,
@@ -443,19 +445,21 @@ class TestActuationCommandTranslator:
         assert cmd.data.parameters["event_id"] == 2
         assert cmd.data.parameters["confidence"] == 0.9
 
-    def test_bare_classification_payload_is_rejected(self):
+    @pytest.mark.asyncio
+    async def test_bare_classification_payload_is_rejected(self):
         from omnibci.application.commands.actuation_commands import intent_from_trial
         from omnibci.domain.classification import Classification
 
         with pytest.raises((TypeError, ValueError)):
             intent_from_trial(Classification(5, 2, 0.9))
 
-        service, host = _active_actuation_service()
+        service, host = await _active_actuation_service()
         service.on_trial_completed(Event(EventType.TrialCompleted, Classification(5, 2, 0.9)), lambda: True)
         host.forward_to_peer.assert_not_called()
 
-    def test_payload_without_target_id_emits_nothing(self):
-        service, host = _active_actuation_service()
+    @pytest.mark.asyncio
+    async def test_payload_without_target_id_emits_nothing(self):
+        service, host = await _active_actuation_service()
         service.on_trial_completed(Event(EventType.TrialCompleted, object()), lambda: True)
         host.forward_to_peer.assert_not_called()
 
@@ -474,11 +478,12 @@ class TestActuationCommandTranslator:
         for intent in intents:
             assert before <= intent.issued_at <= after
 
-    def test_skipped_payload_does_not_emit_an_intent(self):
+    @pytest.mark.asyncio
+    async def test_skipped_payload_does_not_emit_an_intent(self):
         from omnibci.application.events import TrialOutcome
         from omnibci.domain.classification import Classification
 
-        service, host = _active_actuation_service()
+        service, host = await _active_actuation_service()
         service.on_trial_completed(Event(EventType.TrialCompleted, object()), lambda: True)
         service.on_trial_completed(
             Event(EventType.TrialCompleted, TrialOutcome("run", 1, Classification(1, 1))),

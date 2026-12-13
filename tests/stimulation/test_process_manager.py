@@ -145,8 +145,9 @@ def test_ready_status_reports_paradigm_from_pinned_binding(
     engine_service._running = engine_service._accepting_commands = True
     engine_service._engine_thread = MagicMock()
     engine_service._engine_thread.is_alive.return_value = True
+    import asyncio
     engine_service._applied_snapshot = snapshot
-    stimulation_service.handle_start_stimulation(StartStimulationCommand(), settings_snapshot=snapshot)
+    asyncio.run(stimulation_service.handle_start_stimulation(StartStimulationCommand(), settings_snapshot=snapshot))
 
     paradigm = "omnibci.classic40_ssvep/default@0.1.0"
     assert manager.current_paradigm == paradigm

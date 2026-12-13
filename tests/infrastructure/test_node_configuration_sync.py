@@ -165,7 +165,7 @@ def test_restarted_owner_rejects_cached_node_configuration_and_accepts_fresh_fet
         try:
             await engine.startup()
             await engine.handle_start_engine(StartEngineCommand())
-            owner.prepare_external()
+            await owner.prepare_external()
             first = publication.configuration(role)
             assert first["state"] == "running"
             cached = materialize_node_configuration(
@@ -195,12 +195,12 @@ def test_restarted_owner_rejects_cached_node_configuration_and_accepts_fresh_fet
             await old_server.stop()
             await asyncio.wait_for(old_task, 2)
             if role == "stimulation":
-                stimulation.stop()
+                await stimulation.stop()
             else:
                 await actuation.stop()
             await engine.handle_stop_engine(StopEngineCommand())
             await engine.handle_start_engine(StartEngineCommand())
-            owner.prepare_external()
+            await owner.prepare_external()
 
             fresh = materialize_node_configuration(NodeConfiguration.from_dict(
                 json.loads(json.dumps(publication.configuration(role)["configuration"]))), node_catalog)

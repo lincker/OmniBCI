@@ -143,7 +143,7 @@ class ActuationAppService(OutputSession[ActuationProcess]):
 
     async def start(self, selected: RuntimeSnapshot):
         with self._admission.transition(self.role):
-            snapshot = await self._prepare_async(selected)
+            snapshot = await self._prepare(selected)
             if self.is_active:
                 return "started"
             managed = snapshot_is_auto_spawn(snapshot, self.role)
@@ -161,54 +161,13 @@ class ActuationAppService(OutputSession[ActuationProcess]):
                     await asyncio.to_thread(self._process_manager.start, settings_snapshot=snapshot)
                 except BaseException as exc:
                     try:
-                        await self._release_session_async()
+                        await self._release_session()
                     except BaseException as cleanup:
                         raise RuntimeError(f"Actuation startup failed: {exc}. Cleanup failed: {cleanup}") from exc
                     raise
             else:
                 try:
-                    await self._control_async(EventType.ResumeActuation, snapshot, "resumed")
-                    if self._host.peer_connection_token(self.role) != connection:
-                        raise RuntimeError("Actuation connection changed during activation")
-                except Exception as exc:
-                    self._admission.quarantine(str(exc), self.role)
-                    raise
-            with self._state_lock:
-                if self._admission.requires_recovery(self.role):
-                    raise RuntimeError("Actuation requires settlement after a fault during startup")
-                self._enabled_connection = connection
-                self._enabled = True
-                self._activation = object()
-            self._notify_state_changed()
-            return "started"
-
-    def _start(self, selected: RuntimeSnapshot):
-        with self._admission.transition(self.role):
-            snapshot = self._prepare(selected)
-            if self.is_active:
-                return "started"
-            managed = snapshot_is_auto_spawn(snapshot, self.role)
-            connection = None if managed else self._host.peer_connection_token(self.role)
-            if not managed and not connection:
-                return "prepared"
-            with self._state_lock:
-                self._stop_confirmed = False
-                self._settled_connection = None
-                self._unsettled = True
-            if managed:
-                try:
-                    if self._process_manager is None:
-                        raise RuntimeError("No managed Actuation process is available")
-                    self._process_manager.start(settings_snapshot=snapshot)
-                except BaseException as exc:
-                    try:
-                        self._release_session()
-                    except BaseException as cleanup:
-                        raise RuntimeError(f"Actuation startup failed: {exc}. Cleanup failed: {cleanup}") from exc
-                    raise
-            else:
-                try:
-                    self._control(EventType.ResumeActuation, snapshot, "resumed")
+                    await self._control(EventType.ResumeActuation, snapshot, "resumed")
                     if self._host.peer_connection_token(self.role) != connection:
                         raise RuntimeError("Actuation connection changed during activation")
                 except Exception as exc:
@@ -227,19 +186,15 @@ class ActuationAppService(OutputSession[ActuationProcess]):
         if not snapshot_matches_receipt(data, snapshot, *flags, module=self.role):
             raise RuntimeError("Actuation did not confirm the requested boundary")
 
-    def _control(self, command, snapshot: RuntimeSnapshot, *flags: str) -> None:
-        result = self._command_results.request(command)
-        self._verify_control_receipt(result.data, snapshot, *flags)
-
-    async def _control_async(self, command, snapshot: RuntimeSnapshot, *flags: str) -> None:
+    async def _control(self, command, snapshot: RuntimeSnapshot, *flags: str) -> None:
         result = await request_command_async(self._command_results, command)
         self._verify_control_receipt(result.data, snapshot, *flags)
 
     async def stop(self):
-        await self._stop_async(release=False)
+        await self._stop(release=False)
 
     async def release(self):
-        await self._release_session_async()
+        await self._release_session()
 
     def _clear(self):
         with self._state_lock:
@@ -370,13 +325,10 @@ class ActuationAppService(OutputSession[ActuationProcess]):
                 command_id, status, target_id,
             )
 
-    def _release_session(self):
-        self._stop(release=True)
+    async def _release_session(self):
+        await self._stop(release=True)
 
-    async def _release_session_async(self):
-        await self._stop_async(release=True)
-
-    async def _stop_async(self, *, release: bool):
+    async def _stop(self, *, release: bool):
         async with self._admission.stop_transition(self.role):
             snapshot = self.applied_snapshot
             if snapshot is None:
@@ -394,7 +346,7 @@ class ActuationAppService(OutputSession[ActuationProcess]):
                     settle_error = None
                     try:
                         if self.process_alive and self.is_connected:
-                            await self._settle_async(snapshot)
+                            await self._settle(snapshot)
                     except BaseException as exc:
                         settle_error = exc
                     try:
@@ -408,7 +360,7 @@ class ActuationAppService(OutputSession[ActuationProcess]):
                     if settle_error is not None:
                         raise settle_error
                     await self._host.close_peer(self.role)
-                elif await self._keep_external_online_async(snapshot, release):
+                elif await self._keep_external_online(snapshot, release):
                     with self._state_lock:
                         if self._last_fault is not None and self._last_fault.get("quarantined"):
                             self._last_fault = None
@@ -420,90 +372,22 @@ class ActuationAppService(OutputSession[ActuationProcess]):
                 raise
             self._clear()
 
-    def _stop(self, *, release):
-        with self._admission.stop_transition_sync(self.role):
-            snapshot = self.applied_snapshot
-            if snapshot is None:
-                self._clear()
-                return
-            managed = snapshot_is_auto_spawn(snapshot, self.role)
-            if release and not managed and self.is_connected:
-                raise ConfigProfileConflictError("Disconnect the settled external Actuation node before replacement")
-            with self._state_lock:
-                self._enabled = False
-                self._enabled_connection = None
-                self._activation = None
-            try:
-                if managed:
-                    settle_error = None
-                    try:
-                        if self.process_alive and self.is_connected:
-                            self._settle(snapshot)
-                    except BaseException as exc:
-                        settle_error = exc
-                    try:
-                        if self._process_manager:
-                            self._process_manager.stop()
-                    except BaseException as stop_exc:
-                        if settle_error is not None:
-                            settle_error.add_note(f"Actuation process stop also failed: {stop_exc}")
-                            raise settle_error
-                        raise
-                    if settle_error is not None:
-                        raise settle_error
-                    self._host.close_peer_sync(self.role)
-                elif self._keep_external_online(snapshot, release):
-                    with self._state_lock:
-                        if self._last_fault is not None and self._last_fault.get("quarantined"):
-                            self._last_fault = None
-                    self._admission.clear_quarantine(self.role)
-                    self._notify_state_changed()
-                    return
-            except BaseException as exc:
-                self._admission.quarantine(str(exc), self.role)
-                raise
-            self._clear()
+    async def _settle(self, snapshot: RuntimeSnapshot):
+        await self._control(EventType.SettleActuation, snapshot, "paused", "execution_complete", "outputs_settled")
 
-    def _settle(self, snapshot: RuntimeSnapshot):
-        self._control(EventType.SettleActuation, snapshot, "paused", "execution_complete", "outputs_settled")
-
-    async def _settle_async(self, snapshot: RuntimeSnapshot):
-        await self._control_async(EventType.SettleActuation, snapshot, "paused", "execution_complete", "outputs_settled")
-
-    async def _keep_external_online_async(self, snapshot: RuntimeSnapshot, release: bool):
-        if await self._host.cancel_unaccepted_peer_async(self.role):
+    async def _keep_external_online(self, snapshot: RuntimeSnapshot, release: bool):
+        if await self._host.cancel_unaccepted_peer(self.role):
             return False
         connection = self._host.peer_connection_token(self.role)
         if connection is None:
-            if self._stop_confirmed and await self._host.close_settled_peer_async(self.role, self._settled_connection):
+            if self._stop_confirmed and await self._host.close_settled_peer(self.role, self._settled_connection):
                 return False
             raise RuntimeError("Reconnect the external Actuation node to confirm settlement")
         if release:
             raise ConfigProfileConflictError("Disconnect the external Actuation node before replacement")
         if not self._stop_confirmed or self._settled_connection != connection:
             self._stop_confirmed = False
-            await self._settle_async(snapshot)
-            if self._host.peer_connection_token(self.role) != connection:
-                raise RuntimeError("Actuation connection changed during settlement")
-            with self._state_lock:
-                self._settled_connection = connection
-                self._stop_confirmed = True
-                self._unsettled = False
-        return True
-
-    def _keep_external_online(self, snapshot: RuntimeSnapshot, release: bool):
-        if self._host.cancel_unaccepted_peer(self.role):
-            return False
-        connection = self._host.peer_connection_token(self.role)
-        if connection is None:
-            if self._stop_confirmed and self._host.close_settled_peer(self.role, self._settled_connection):
-                return False
-            raise RuntimeError("Reconnect the external Actuation node to confirm settlement")
-        if release:
-            raise ConfigProfileConflictError("Disconnect the external Actuation node before replacement")
-        if not self._stop_confirmed or self._settled_connection != connection:
-            self._stop_confirmed = False
-            self._settle(snapshot)
+            await self._settle(snapshot)
             if self._host.peer_connection_token(self.role) != connection:
                 raise RuntimeError("Actuation connection changed during settlement")
             with self._state_lock:

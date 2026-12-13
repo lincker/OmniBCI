@@ -720,9 +720,12 @@ async def test_processing_module_stage_failure_restores_only_confirmed_old_pipel
             pass
 
 
-@pytest.fixture
-def output_update(rebuild_harness):
-    h = rebuild_harness(actuation=True)
+import pytest_asyncio
+
+@pytest_asyncio.fixture
+async def output_update(rebuild_harness):
+    h = rebuild_harness()
+    await h.start_actuation()
     h.module = "actuation"
     h.owner = h.runtime.actuation
     h.manager = h.owner._process_manager
@@ -786,7 +789,7 @@ async def test_output_address_change_is_local_and_failed_bind_restores_previous_
     actuation = ActuationAppService(ipc, admission=h.engine.admission, external_content_pinner=pin_external)
     h.runtime.actuation = h.runtime.executor.actuation = actuation
     for output in (actuation, stimulation):
-        output.prepare_external(original)
+        await output.prepare_external(original)
     peer = ipc._gateway.peer
     selected = h.previous.modules[module]
     h.plan = h.runtime.plan(module, [{"slot": item.slot, "profile_id": item.profile_id} for item in selected.bindings],

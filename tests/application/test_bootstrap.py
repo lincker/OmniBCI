@@ -603,7 +603,7 @@ async def test_disconnected_actuation_keeps_listener_for_prepare_and_releases_it
                                                            "ACTUATION.server_ip": "127.0.0.1",
                                                            "ACTUATION.server_port": unused_tcp_port}})
             owner = container.actuation_service
-            owner.prepare_external()
+            await owner.prepare_external()
             snapshot = prepared_snapshot(owner.applied_snapshot)
             receipt = execution_receipt(snapshot, "actuation", snapshot["CONFIG.operation_id"])
             node = actuation_client_config("127.0.0.1", unused_tcp_port, receipt=receipt, reconnect=False).transport
@@ -630,7 +630,7 @@ async def test_disconnected_actuation_keeps_listener_for_prepare_and_releases_it
     assert not app.state.shutdown_complete
     restarted = create_app()
     async with restarted.router.lifespan_context(restarted):
-        restarted.state.actuation_service.prepare_external()
+        await restarted.state.actuation_service.prepare_external()
         assert restarted.state.actuation_service.applied_snapshot["ACTUATION.server_port"] == unused_tcp_port
         assert restarted.state.container.ipc_runtime.is_peer_ready("actuation")
 

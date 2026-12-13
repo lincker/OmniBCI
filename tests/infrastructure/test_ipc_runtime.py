@@ -11,7 +11,8 @@ from omnibci.shared.events import Event, EventType
 
 
 @pytest.mark.integration
-def test_runtime_owns_listener_until_explicit_close(unused_tcp_port):
+@pytest.mark.asyncio
+async def test_runtime_owns_listener_until_explicit_close(unused_tcp_port):
     runtime = IpcRuntime()
     event = Signal()
     runtime.subscribe(EventType.StimulationAck, lambda _: event.set())
@@ -20,16 +21,16 @@ def test_runtime_owns_listener_until_explicit_close(unused_tcp_port):
     runtime.start()
     try:
         config = stimulation_peer_config("127.0.0.1", unused_tcp_port)
-        runtime.ensure_peer_sync("stimulation", config, identity_key="session")
+        await runtime.ensure_peer("stimulation", config, identity_key="session")
         with socket.create_connection(("127.0.0.1", unused_tcp_port), timeout=2):
-            runtime.ensure_peer_sync("stimulation", config, identity_key="session")
+            await runtime.ensure_peer("stimulation", config, identity_key="session")
             deadline = time.monotonic() + 2
             while not runtime.is_peer_connected("stimulation") and time.monotonic() < deadline:
                 time.sleep(.005)
             assert runtime.is_peer_connected("stimulation")
             runtime.dispatch(Event(EventType.StimulationAck, {}))
             assert event.wait(2)
-        runtime.close_peer_sync("stimulation")
+        await runtime.close_peer("stimulation")
         assert not runtime.is_peer_ready("stimulation")
         with socket.socket() as listener:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -41,7 +42,8 @@ def test_runtime_owns_listener_until_explicit_close(unused_tcp_port):
 
 
 @pytest.mark.integration
-def test_disconnected_correlated_write_reports_fault_for_its_channel(unused_tcp_port):
+@pytest.mark.asyncio
+async def test_disconnected_correlated_write_reports_fault_for_its_channel(unused_tcp_port):
     from omnibci.application.events import CommandRequest
     received, ready = [], Signal()
     runtime = IpcRuntime()
@@ -51,7 +53,7 @@ def test_disconnected_correlated_write_reports_fault_for_its_channel(unused_tcp_
     runtime.subscribe(EventType.PeerDeliveryFault, observe)
     runtime.start()
     try:
-        runtime.ensure_peer_sync("stimulation", stimulation_peer_config("127.0.0.1", unused_tcp_port), identity_key="session")
+        await runtime.ensure_peer("stimulation", stimulation_peer_config("127.0.0.1", unused_tcp_port), identity_key="session")
         runtime.dispatch(Event(EventType.StartStimTrial, CommandRequest("unsent", {"n_trials": 1, "trial_params": [{}]})))
         assert ready.wait(3)
         fault, = received
@@ -131,6 +133,7 @@ def _external_binding(slot: str, kind: str) -> dict:
     ).to_dict()
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("role,bindings,expected_digests", [
     ("actuation", [_external_binding("actuation.effector", "effector")], "missing"),
     ("actuation", [_external_binding("actuation.effector", "effector")], None),
@@ -142,7 +145,7 @@ def _external_binding(slot: str, kind: str) -> dict:
     ], {"stimulation.paradigm": "e" * 64}),
     ("actuation", [_external_binding("actuation.effector", "effector")], {"actuation.effector": "bad-digest"}),
 ])
-def test_external_listener_rejects_missing_or_incomplete_digests_before_listening(
+async def test_external_listener_rejects_missing_or_incomplete_digests_before_listening(
     monkeypatch, role, bindings, expected_digests,
 ):
     from unittest.mock import AsyncMock
@@ -164,7 +167,7 @@ def test_external_listener_rejects_missing_or_incomplete_digests_before_listenin
         if expected_digests != "missing":
             snapshot["PLUGINS.expected_content_sha256"] = expected_digests
         with pytest.raises(ValueError, match="expected_content_sha256"):
-            runtime.ensure_peer_ready_sync(role, snapshot)
+            await runtime.ensure_peer_ready(role, snapshot)
         start_mock.assert_not_called()
         assert not runtime.is_peer_ready(role)
     finally:

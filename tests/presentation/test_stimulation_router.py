@@ -47,9 +47,12 @@ class TestStimulationStop:
 class TestStimulationTrial:
     @pytest.fixture(autouse=True)
     def enabled(self, stimulation_service, stimulation_host, stimulation_snapshot):
+        import asyncio
         from omnibci.application.commands.stimulation_commands import StartStimulationCommand
         stimulation_host.is_peer_connected.return_value = True
-        stimulation_service.handle_start_stimulation(StartStimulationCommand(), settings_snapshot=stimulation_snapshot)
+        asyncio.run(
+            stimulation_service.handle_start_stimulation(StartStimulationCommand(), settings_snapshot=stimulation_snapshot)
+        )
 
     def test_trial_start_returns_200(self, api_client, mock_engine):
         resp = api_client.post("/api/v1/stimulation/trial/start", json={"trial_params": [{"event_id": 0}]})
@@ -76,7 +79,7 @@ class TestStimulationTrial:
     def test_renderer_rejection_is_not_reported_as_started(
         self, api_client, stimulation_service
     ):
-        stimulation_service.handle_start_trial = MagicMock(side_effect=
+        stimulation_service.handle_start_trial = AsyncMock(side_effect=
             CommandRejectedError(CommandResult(
                 command_id="stim-command",
                 command="StartStimTrial",
@@ -141,17 +144,17 @@ def test_stimulation_prepare_targets_only_stimulation_module(api_client, stimula
     with patch.object(stimulation_service, "prepare_external") as operation:
         response = api_client.post("/api/v1/stimulation/prepare")
     assert response.status_code == 200
-    operation.assert_called_once_with()
+    operation.assert_awaited_once_with()
 
 
 def test_stimulation_stop_targets_only_stimulation_module(api_client, stimulation_service):
     with patch.object(stimulation_service, "stop") as operation:
         response = api_client.post("/api/v1/stimulation/stop")
     assert response.status_code == 200
-    operation.assert_called_once_with()
+    operation.assert_awaited_once_with()
 
 
-def _make_async_stimulation_app(*, timeout_s: float = 0.2):
+async def _make_async_stimulation_app(*, timeout_s: float = 0.2):
     import asyncio
     from omnibci.application.commands.stimulation_commands import StartStimulationCommand
     from omnibci.application.events import CommandResult
@@ -178,13 +181,10 @@ def _make_async_stimulation_app(*, timeout_s: float = 0.2):
         def is_peer_ready(self, role):
             return role == "stimulation"
 
-        async def cancel_unaccepted_peer_async(self, _role):
+        async def cancel_unaccepted_peer(self, _role):
             return False
 
         async def close_peer(self, _role):
-            pass
-
-        def ensure_peer_ready_sync(self, _role, _snapshot):
             pass
 
         async def ensure_peer_ready(self, _role, _snapshot):
@@ -202,7 +202,7 @@ def _make_async_stimulation_app(*, timeout_s: float = 0.2):
         "STIMULATION.auto_spawn": False,
     }
     service = StimulationAppService(host, None, broker, admission, snapshot_provider=lambda: snapshot)
-    service.handle_start_stimulation(StartStimulationCommand(), settings_snapshot=snapshot)
+    await service.handle_start_stimulation(StartStimulationCommand(), settings_snapshot=snapshot)
 
     app = create_app()
     app.dependency_overrides[get_stimulation_service] = lambda: service
@@ -234,7 +234,7 @@ async def test_cancelled_trial_request_stays_tracked_until_receipt_before_allowi
     import asyncio
     import httpx
 
-    app, _service, broker, admission, dispatched, wait_dispatched, complete = _make_async_stimulation_app(timeout_s=0.5)
+    app, _service, broker, admission, dispatched, wait_dispatched, complete = await _make_async_stimulation_app(timeout_s=0.5)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         req1 = asyncio.create_task(
             client.post("/api/v1/stimulation/trial/start", json={"n_trials": 1, "trial_params": [{"event_id": 1}]}),
@@ -270,7 +270,7 @@ async def test_cancelled_trial_request_timeout_quarantines_and_blocks_subsequent
     import asyncio
     import httpx
 
-    app, _service, broker, admission, dispatched, wait_dispatched, _complete = _make_async_stimulation_app(timeout_s=0.1)
+    app, _service, broker, admission, dispatched, wait_dispatched, _complete = await _make_async_stimulation_app(timeout_s=0.1)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         req1 = asyncio.create_task(
             client.post("/api/v1/stimulation/trial/start", json={"n_trials": 1, "trial_params": [{"event_id": 1}]}),
@@ -298,7 +298,7 @@ async def test_queued_trial_cancelled_before_dispatch_never_sends_command():
     import asyncio
     import httpx
 
-    app, _service, broker, admission, dispatched, wait_dispatched, complete = _make_async_stimulation_app(timeout_s=0.5)
+    app, _service, broker, admission, dispatched, wait_dispatched, complete = await _make_async_stimulation_app(timeout_s=0.5)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         req1 = asyncio.create_task(
             client.post("/api/v1/stimulation/trial/start", json={"n_trials": 1, "trial_params": [{"event_id": 1}]}),
@@ -330,7 +330,7 @@ async def test_cancelled_trial_timeout_quarantines_alone_and_stop_waits_for_sett
     import httpx
     from omnibci.shared.events import EventType
 
-    app, _service, broker, admission, dispatched, wait_dispatched, complete = _make_async_stimulation_app(timeout_s=0.12)
+    app, _service, broker, admission, dispatched, wait_dispatched, complete = await _make_async_stimulation_app(timeout_s=0.12)
     quarantine_events: list[dict] = []
     admission.add_state_listener(lambda: quarantine_events.append(dict(admission.recovery_status)))
 

@@ -342,10 +342,11 @@ def test_running_external_node_requires_preparation_operation(runtime, operation
         project_node_configuration(runtime, "actuation")
 
 
-def test_prepared_publication_uses_pinned_copy_without_reading_saved_files(actuation_service, runtime):
+@pytest.mark.asyncio
+async def test_prepared_publication_uses_pinned_copy_without_reading_saved_files(actuation_service, runtime):
     from unittest.mock import Mock
     runtime["ACTUATION.auto_spawn"] = False
-    actuation_service.prepare_external(runtime)
+    await actuation_service.prepare_external(runtime)
     selected = Mock(side_effect=AssertionError("must not read saved configuration"))
     state, snapshot = actuation_service.node_configuration_snapshot(selected)
     assert state == "running"
@@ -388,11 +389,12 @@ def test_node_endpoint_rejects_unowned_roles(role, snapshot, message):
         NodeConfigurationService(Mock(), stimulation=owner, actuation=owner).configuration(role)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("operation", [None, "different"])
-def test_external_publication_requires_the_pinned_operation(actuation_service, actuation_host, runtime, operation):
+async def test_external_publication_requires_the_pinned_operation(actuation_service, actuation_host, runtime, operation):
     from omnibci.application.configuration.errors import ConfigProfileConflictError
     runtime["ACTUATION.auto_spawn"] = False
-    actuation_service.prepare_external(runtime)
+    await actuation_service.prepare_external(runtime)
     snapshot = actuation_service.applied_snapshot
     actuation_host.node_operation_id.side_effect = None
     actuation_host.node_operation_id.return_value = operation

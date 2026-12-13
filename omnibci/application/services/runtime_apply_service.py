@@ -26,7 +26,6 @@ from omnibci.application.source_checkpoint import checkpoint_for_restore, checkp
 from omnibci.application.services.command_result_service import (
     CommandRejectedError,
     CommandTimeoutError,
-    call_service_async,
     request_command_async,
 )
 from omnibci.application.services.runtime_configuration_service import (
@@ -86,8 +85,7 @@ class RuntimeApplyCoordinator:
             snapshot = self.profiles.materialize(ActivationSet(stored.candidates, None))
             if module == "actuation":
                 return await self.actuation.start(snapshot)
-            return await call_service_async(
-                self.stimulation, "handle_start_stimulation_async", "handle_start_stimulation",
+            return await self.stimulation.handle_start_stimulation(
                 StartStimulationCommand(), settings_snapshot=snapshot,
             )
         engine_settings = self.repository.get_engine()
@@ -330,13 +328,12 @@ class RuntimeApplyCoordinator:
 
         async def restore(snapshot):
             if not snapshot_is_auto_spawn(snapshot, role):
-                await call_service_async(owner, "prepare_external_async", "prepare_external", snapshot)
+                await owner.prepare_external(snapshot)
             elif active:
                 if role == "actuation":
                     await owner.start(snapshot)
                 else:
-                    await call_service_async(
-                        owner, "handle_start_stimulation_async", "handle_start_stimulation",
+                    await owner.handle_start_stimulation(
                         StartStimulationCommand(), settings_snapshot=snapshot,
                     )
 
@@ -344,12 +341,12 @@ class RuntimeApplyCoordinator:
             if role == "actuation":
                 await owner.release()
             else:
-                await call_service_async(owner, "stop_async", "stop")
+                await owner.stop()
 
         if role == "stimulation" and active:
             progress("pausing_output")
             try:
-                response = await call_service_async(owner, "request_async", "request", EventType.PauseStimulation)
+                response = await owner.request(EventType.PauseStimulation)
                 self._receipt(response.data, before, "paused", "renderer_stopped", module=role)
             except Exception as exc:
                 raise RuntimeApplyFailure(f"Stimulation pause unconfirmed: {exc}", recovery_required=True) from exc

@@ -141,10 +141,10 @@ class Stimulation:
     is_active = False
     process_alive = False
 
-    def handle_start_stimulation(self, command, *, settings_snapshot=None):
+    async def handle_start_stimulation(self, command, *, settings_snapshot=None):
         self.is_active = self.process_alive = True
 
-    def handle_stop_stimulation(self, command):
+    async def handle_stop_stimulation(self, command):
         self.is_active = self.process_alive = False
 
 
@@ -187,7 +187,7 @@ class Commands:
 def harness(tmp_path, monkeypatch, actuation_host):
     monkeypatch.setenv("OMNIBCI_PLUGIN_DIR", str(tmp_path / "no-user-plugins"))
 
-    def create(*, actuation=False):
+    def create():
         profiles = ConfigurationService(TomlConfigurationRepository(tmp_path / "profiles"),
                                         CatalogConfigurationAdapter())
         previous = accept_profiles(profiles, [
@@ -219,8 +219,6 @@ def harness(tmp_path, monkeypatch, actuation_host):
                 "module_revision": snapshot["CONFIG.module_revisions"]["actuation"], "paused": True,
                 "execution_complete": True, "outputs_settled": True})
         output_commands.request.side_effect = settle
-        if actuation:
-            owner._start(profiles.materialize(profiles.selected_configuration(("actuation",))))
         executor = RuntimeApplyCoordinator(engine, profiles, acquisition, Stimulation(), commands,
                                            actuation=owner, repository=profiles.repository)
         runtime = RuntimeConfigurationService(profiles, engine, executor=executor, actuation=owner)
@@ -233,7 +231,10 @@ def harness(tmp_path, monkeypatch, actuation_host):
         assert plan.strategy == "rebuild"
         return SimpleNamespace(engine=engine, profiles=profiles, previous=previous, plan=plan,
                                acquisition=acquisition, commands=commands,
-                               runtime=runtime, log=log, module="acquisition")
+                               runtime=runtime, log=log, module="acquisition",
+                               start_actuation=lambda: owner.start(
+                                   profiles.materialize(profiles.selected_configuration(("actuation",)))
+                               ))
 
     return create
 
@@ -292,7 +293,9 @@ async def test_idle_selection_rechecks_unreleased_resources_before_persistence(h
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owned_unready", [False, True])
 async def test_idle_effector_validation_uses_owned_resources_not_history(harness, monkeypatch, owned_unready):
-    h = harness(actuation=owned_unready)
+    h = harness()
+    if owned_unready:
+        await h.start_actuation()
     h.engine.is_engine_ready = False
     h.engine.owned_unready = owned_unready
     h.module = "actuation"
@@ -413,7 +416,8 @@ def assert_quarantined(harness):
 
 @pytest.mark.asyncio
 async def test_acquisition_start_failure_rolls_back_without_recreating_active_outputs(harness):
-    h = harness(actuation=True)
+    h = harness()
+    await h.start_actuation()
     h.engine.start_failure = h.plan.target_revisions[h.module]
     operation = await apply(h)
     assert operation["status"] == "failed"
@@ -443,7 +447,8 @@ async def test_failed_artifact_preparation_preserves_the_running_source(harness,
 
 @pytest.mark.asyncio
 async def test_engine_rebuild_preserves_actuation_without_sending_settlement(harness):
-    h = harness(actuation=True)
+    h = harness()
+    await h.start_actuation()
     owner = h.runtime.actuation
     previous = owner.owner_identity()
     settings = {**h.previous.settings(), "debug": True}
@@ -539,7 +544,8 @@ async def test_unknown_stream_start_never_rolls_back_or_rewinds(harness):
 
 @pytest.mark.asyncio
 async def test_acquisition_persistence_failure_rolls_back_without_settling_outputs(harness, monkeypatch):
-    h = harness(actuation=True)
+    h = harness()
+    await h.start_actuation()
     h.commands.settle_failure = h.plan.target_revisions[h.module]
 
     def fail_save(*args, **kwargs):
