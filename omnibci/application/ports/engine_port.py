@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from typing import Callable, Protocol
 
+from omnibci.application.configuration.definitions import RuntimeSnapshot
 from omnibci.shared.events import Event
 
 # Shared name used by application admission checks and peer routing.
@@ -73,6 +74,6 @@ class EnginePort(ABC):
         return self.is_engine_ready
 
     @property
-    def applied_snapshot(self) -> dict | None:
+    def applied_snapshot(self) -> RuntimeSnapshot | None:
         """A copy of the acknowledged foundation and module configuration."""
         return None

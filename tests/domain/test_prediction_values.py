@@ -1,5 +1,6 @@
 """Direct result construction agrees with the decoder execution contract."""
 from datetime import datetime, timedelta, timezone, tzinfo
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -50,13 +51,22 @@ def test_results_reject_non_real_confidence(result_factory, confidence):
         result_factory(target_id=1, confidence=confidence)
 
 
-@pytest.mark.parametrize("confidence", [-0.1, 1.1, np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("confidence", [
+    -0.1,
+    1.1,
+    np.nan,
+    np.inf,
+    -np.inf,
+    Fraction(2**54 + 1, 2**54),
+    Fraction(-1, 2**1076),
+    np.nextafter(np.longdouble(1), np.longdouble(2)),
+])
 def test_results_reject_nonfinite_or_out_of_range_confidence(result_factory, confidence):
     with pytest.raises(ValueError, match="confidence"):
         result_factory(target_id=1, confidence=confidence)
 
 
-@pytest.mark.parametrize("confidence", [0, 1, 0.5, np.float32(0.5), np.float64(0.5)])
+@pytest.mark.parametrize("confidence", [0, 1, 0.5, Fraction(1, 2), np.float32(0.5), np.float64(0.5)])
 def test_results_normalize_real_confidence(result_factory, confidence):
     result = result_factory(target_id=1, confidence=confidence)
 

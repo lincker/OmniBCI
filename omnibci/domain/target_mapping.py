@@ -10,8 +10,7 @@ _ACTION_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
 def _target_id(value: object) -> None:
-    integer(value, "target_id")
-    if value > MAX_SAFE_TARGET_ID:
+    if integer(value, "target_id") > MAX_SAFE_TARGET_ID:
         raise ValueError(f"target_id must be <= {MAX_SAFE_TARGET_ID}")
 
 

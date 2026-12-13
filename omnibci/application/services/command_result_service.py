@@ -22,8 +22,9 @@ from omnibci.application.command_contracts import CommandContract, command_contr
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Protocol
+from typing import Any, Protocol
 
 from omnibci.application.events import (
     CommandFailureKind,
@@ -97,6 +98,7 @@ class _PendingCommand:
     event_type: EventType
     command: str
     contract: CommandContract
+    parse_result: Callable[[Any], Any]
     loop: asyncio.AbstractEventLoop
     async_wake: asyncio.Event
     peer: str | None = None
@@ -138,7 +140,8 @@ class CommandResultBroker:
             raise ValueError("command timeout must be greater than zero")
 
         contract = command_contract(event_type)
-        if contract.parse_result is None:
+        parse_result = contract.parse_result
+        if parse_result is None:
             raise ValueError("This command uses its own result event")
         payload = contract.parse_payload(payload)
         command_id = str(uuid.uuid4())
@@ -148,6 +151,7 @@ class CommandResultBroker:
             event_type=event_type,
             command=command_name,
             contract=contract,
+            parse_result=parse_result,
             loop=asyncio.get_running_loop(),
             async_wake=asyncio.Event(),
             peer=peer,
@@ -322,7 +326,7 @@ class CommandResultBroker:
                 )
             elif result.ok:
                 try:
-                    result = replace(result, data=pending.contract.parse_result(result.data))
+                    result = replace(result, data=pending.parse_result(result.data))
                 except (TypeError, ValueError) as exc:
                     result = CommandResult(
                         command_id=result.command_id, command=pending.command, ok=False,

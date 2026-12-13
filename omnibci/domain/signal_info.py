@@ -16,15 +16,17 @@ def fingerprint(value: dict) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def integer(value: object, name: str, minimum: int = 0) -> None:
+def integer(value: object, name: str, minimum: int = 0) -> int:
     if type(value) is not int or value < minimum:
         raise ValueError(f"{name} must be an integer >= {minimum}")
+    return value
 
 
-def safe_integer(value: object, name: str, minimum: int = 0) -> None:
-    integer(value, name, minimum)
-    if value > MAX_SAFE_INT:
+def safe_integer(value: object, name: str, minimum: int = 0) -> int:
+    parsed = integer(value, name, minimum)
+    if parsed > MAX_SAFE_INT:
         raise ValueError(f"{name} must be <= {MAX_SAFE_INT}")
+    return parsed
 
 
 def positive_finite_float(value: object, name: str) -> float:
@@ -39,9 +41,10 @@ def positive_finite_float(value: object, name: str) -> float:
     return numeric
 
 
-def name(value: object, field: str) -> None:
+def name(value: object, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field} must be a nonempty string")
+    return value
 
 
 def record(value: object, field: str, allowed: set[str]) -> dict:

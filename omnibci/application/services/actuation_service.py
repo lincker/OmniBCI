@@ -157,7 +157,7 @@ class ActuationAppService(OutputSession[ActuationProcess]):
                 try:
                     if self._process_manager is None:
                         raise RuntimeError("No managed Actuation process is available")
-                    await asyncio.to_thread(self._process_manager.start, settings_snapshot=snapshot)
+                    await asyncio.to_thread(self._process_manager.start, settings_snapshot=dict(snapshot))
                 except BaseException as exc:
                     try:
                         await self._release_session()

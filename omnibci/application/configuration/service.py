@@ -1,8 +1,10 @@
 """Manage Server settings, module configuration and independent plugin profiles."""
+from collections.abc import Callable
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from threading import RLock
+from typing import Any
 from uuid import uuid4
 
 from omnibci.application.configuration.definitions import (
@@ -69,7 +71,7 @@ class ConfigurationService:
         self._active_server = (server_startup_settings(active_server_settings)
                                if active_server_settings is not None else None)
         self._server_lock = RLock()
-        self._change_listeners = []
+        self._change_listeners: list[Callable[[], Any]] = []
 
     def add_change_listener(self, callback) -> None:
         """Register a non-blocking callback invoked after configuration mutations."""
@@ -86,11 +88,16 @@ class ConfigurationService:
             except Exception:
                 pass
 
+    def _require_catalog(self) -> PluginConfigurationCatalog:
+        if self.catalog is None:
+            raise RuntimeError("Plugin configuration catalog is not configured")
+        return self.catalog
+
     def list_plugin_configurations(self, kind: str) -> list[PluginConfiguration]:
-        return self.catalog.list(kind)
+        return self._require_catalog().list(kind)
 
     def get_plugin_configuration(self, kind: str, selection: PluginSelection) -> PluginConfiguration:
-        return self.catalog.get(kind, selection)
+        return self._require_catalog().get(kind, selection)
 
     def selected_configuration(self, modules=MODULES) -> ActivationSet:
         """Read selected modules and the Engine settings needed by graph-owned modules."""
@@ -154,7 +161,7 @@ class ConfigurationService:
         return sorted(clean), any(entry["restart_required"] for entry in entries), revision
 
     def _parameters(self, kind, selection, parameters, configuration_version=None):
-        definition = self.catalog.get(kind, selection)
+        definition = self._require_catalog().get(kind, selection)
         if definition.schema is None:
             raise PluginSchemaError("This plugin has no editable configuration schema")
         if (configuration_version is not None
@@ -217,7 +224,7 @@ class ConfigurationService:
         if package.error:
             raise PluginPackageError(package.error)
         definition = self._profile_versions.configuration(source.kind, selection)
-        if definition.schema is None:
+        if definition.schema is None or definition.configuration_version is None:
             raise PluginSchemaError("Target contribution requires an available configuration schema")
         values = validate_parameters(definition.schema, source.parameters if parameters is None else parameters)
         # Reuse profile validation for names and portable JSON values without saving anything.
@@ -398,7 +405,7 @@ class ConfigurationService:
             if binding.kind == "acquisition":
                 result.update({f"ACQUISITION.{key}": value for key, value in binding.parameters.items()})
         result["CONFIG.module_revisions"] = {
-            module: activation_set.modules[module].revision if activation_set.modules[module] else None
+            module: activation.revision if (activation := activation_set.modules[module]) is not None else None
             for module in MODULES
         }
         result["CONFIG.engine_revision"] = activation_set.engine.revision if activation_set.engine is not None else None

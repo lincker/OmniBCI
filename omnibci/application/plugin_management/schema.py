@@ -149,7 +149,7 @@ def _validate_value(schema: dict, value: Any, path: str, *,
         unknown = sorted(set(value) - set(properties))
         if unknown:
             _fail(_field(path, unknown[0]), "unknown parameter")
-        result = {}
+        result: Any = {}
         for key, child in properties.items():
             field_path = _field(path, key)
             if key in value:

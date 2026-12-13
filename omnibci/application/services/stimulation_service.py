@@ -56,7 +56,7 @@ class StimulationAppService(OutputSession[StimulationProcess]):
                 try:
                     if self._process_manager is None:
                         raise RuntimeError("No managed Stimulation process is configured")
-                    await asyncio.to_thread(self._process_manager.start, settings_snapshot=snapshot)
+                    await asyncio.to_thread(self._process_manager.start, settings_snapshot=dict(snapshot))
                 except BaseException as exc:
                     try:
                         await self.stop()

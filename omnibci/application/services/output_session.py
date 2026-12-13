@@ -1,8 +1,9 @@
 """Session identity, external preparation and retained ownership shared by output services."""
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from copy import deepcopy
 from threading import RLock
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 from uuid import uuid4
 
 from omnibci.application.configuration.definitions import (
@@ -38,8 +39,8 @@ class OutputSession(ABC, Generic[Process]):
         self._external_content_pinner = external_content_pinner
         self._snapshot_provider = snapshot_provider
         self._state_lock = RLock()
-        self._state_listeners = []
-        self._snapshot = None
+        self._state_listeners: list[Callable[[], Any]] = []
+        self._snapshot: RuntimeSnapshot | None = None
         self._enabled = False
         self._stop_confirmed = False
         set_exit_listener = getattr(self._process_manager, "set_exit_listener", None)
@@ -149,14 +150,14 @@ class OutputSession(ABC, Generic[Process]):
             same_revision = snapshot_module_revision(current, self.role) == revision
             managed_exited = snapshot_is_auto_spawn(current, self.role) and self._enabled and not self.process_alive
             if same_revision and not managed_exited:
-                await self._host.ensure_peer_ready(self.role, current)
+                await self._host.ensure_peer_ready(self.role, dict(current))
                 return current
             await self._release_session()
         snapshot = self._build_prepared_snapshot(selected)
         with self._state_lock:
             self._snapshot = snapshot
         try:
-            await self._host.ensure_peer_ready(self.role, snapshot)
+            await self._host.ensure_peer_ready(self.role, dict(snapshot))
         except BaseException as exc:
             try:
                 await self._release_session()

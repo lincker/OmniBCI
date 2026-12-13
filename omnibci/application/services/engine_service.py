@@ -66,9 +66,9 @@ class NeuroEngineService(EnginePort):
         self,
         engine_factory: EngineFactory,
         *,
-        snapshot_provider: Callable[[], dict] | None = None,
+        snapshot_provider: Callable[[], RuntimeSnapshot] | None = None,
         admission: RuntimeAdmission | None = None,
-        plugin_preparer: Callable[[dict, tuple[str, ...]], dict] | None = None,
+        plugin_preparer: Callable[[RuntimeSnapshot, tuple[str, ...]], RuntimeSnapshot] | None = None,
     ) -> None:
         # The composition root supplies a fresh graph factory and, for managed
         # configuration, the snapshot to pin before constructing any worker.
@@ -76,8 +76,8 @@ class NeuroEngineService(EnginePort):
         self._admission = admission or RuntimeAdmission()
         self._snapshot_provider = snapshot_provider
         self._plugin_preparer = plugin_preparer
-        self._graph_snapshot: dict | None = None
-        self._applied_snapshot: dict | None = None
+        self._graph_snapshot: RuntimeSnapshot | None = None
+        self._applied_snapshot: RuntimeSnapshot | None = None
         self._actuation = None
         self._stimulation = None
         self._acquisition = None
@@ -85,7 +85,7 @@ class NeuroEngineService(EnginePort):
         self._signal_setup = None
         self._module_snapshot_provider = None
         self._lifecycle_tasks: dict[tuple[str, str], asyncio.Task] = {}
-        self._recovery_snapshots: dict[str, dict] = {}
+        self._recovery_snapshots: dict[str, RuntimeSnapshot] = {}
         self._engine: Optional[EngineHandle] = None
         self._initialized = False
         self._engine_thread: Optional[Thread] = None
@@ -172,7 +172,7 @@ class NeuroEngineService(EnginePort):
         await self._owned_lifecycle("start", "engine", lambda: self._start_engine_locked(cmd))
 
     async def _start_engine_locked(
-        self, cmd: StartEngineCommand, *, settings_snapshot: dict | None = None,
+        self, cmd: StartEngineCommand, *, settings_snapshot: RuntimeSnapshot | None = None,
     ) -> None:
         if self._running:
             logger.warning("Engine already running — ignoring StartEngineCommand")
@@ -200,7 +200,7 @@ class NeuroEngineService(EnginePort):
                 raise ValueError("settings_snapshot must be a configuration dictionary")
             snapshot = deepcopy(snapshot)
             snapshot["CONFIG.generation"] = str(uuid4())
-            self._engine = self._engine_factory(deepcopy(snapshot))
+            self._engine = self._engine_factory(dict(deepcopy(snapshot)))
             set_exit = getattr(self._engine, "set_module_exit_listener", None)
             if callable(set_exit):
                 set_exit(self._on_unexpected_module_exit)
@@ -217,7 +217,7 @@ class NeuroEngineService(EnginePort):
         # thread.  Starting the OS thread is not readiness: wait for the engine's
         # explicit barrier so parent-loop IPC/listener bind failures reach this
         # caller. Output modules acknowledge their own readiness when used.
-        exited = Future()
+        exited: Future[None] = Future()
         self._engine_thread = Thread(target=self._run_engine, args=(exited,), daemon=True, name="neuro-engine")
         self._thread_exit = exited
         self._engine_thread.start()
@@ -271,11 +271,12 @@ class NeuroEngineService(EnginePort):
             return bool(self._stimulation and self._stimulation.is_active)
         if module == "actuation":
             return bool(self._actuation and self._actuation.is_active)
-        if not self.is_engine_ready:
+        engine = self._engine
+        if not self.is_engine_ready or engine is None:
             return False
         if module not in ("acquisition", "processing"):
             raise ValueError(f"Unknown module: {module}")
-        return self._engine.is_module_running(module)
+        return engine.is_module_running(module)
 
     def is_command_ready(self, event_type) -> bool:
         owner = command_contract(event_type).owner
@@ -289,7 +290,7 @@ class NeuroEngineService(EnginePort):
             notify(scope)
 
     def selected_module_snapshot(self, module) -> RuntimeSnapshot:
-        snapshot = self.applied_snapshot or {}
+        snapshot: RuntimeSnapshot = self.applied_snapshot or {}
         if self._module_snapshot_provider is not None:
             selected = self._module_snapshot_provider(module)
             if snapshot_engine_revision(selected) != snapshot_engine_revision(snapshot):
@@ -414,7 +415,7 @@ class NeuroEngineService(EnginePort):
         if (not self._admission.is_transition_owner or not self._admission.owns(module)
                 or not self.is_engine_ready):
             raise RuntimeError("A running transition must own module startup")
-        await self._engine.start_module(module, deepcopy(snapshot))
+        await self._engine.start_module(module, dict(deepcopy(snapshot)))
         if module == "processing" and self._signal_setup is not None:
             self._signal_setup.reset()
         self._notify_state_changed(module)
@@ -540,9 +541,10 @@ class NeuroEngineService(EnginePort):
         """
         event = command_event(event)
         with self._admission.command(command_contract(event.type).scopes):
-            if not self.is_engine_ready:
+            engine = self._engine
+            if not self.is_engine_ready or engine is None:
                 raise RuntimeError("NeuroEngine is not running")
-            self._engine.dispatch(event)
+            engine.dispatch(event)
 
     @property
     def admission(self):
@@ -567,21 +569,21 @@ class NeuroEngineService(EnginePort):
             raise RuntimeError("A runtime configuration transition must own this operation")
         await self._stop_engine_locked(StopEngineCommand())
 
-    async def start_for_configuration(self, snapshot: dict):
+    async def start_for_configuration(self, snapshot: RuntimeSnapshot):
         if not self._admission.is_transition_owner or not self._admission.owns("engine"):
             raise RuntimeError("A runtime configuration transition must own this operation")
         await self._start_engine_locked(StartEngineCommand(), settings_snapshot=snapshot)
 
-    def acknowledge_configuration(self, snapshot: dict, *, modules=None):
+    def acknowledge_configuration(self, snapshot: RuntimeSnapshot, *, modules=None):
         scopes = "engine" if modules is None else modules
         if not self._admission.is_transition_owner or not self._admission.owns(scopes) or not self.is_engine_ready:
             raise RuntimeError("A running configuration transition must own this operation")
         with self._configuration_lock:
-            snapshot = (deepcopy(snapshot) if modules is None else
-                        merge_module_settings(self._applied_snapshot or {}, snapshot, modules))
-            snapshot["CONFIG.generation"] = self.generation
-            self._applied_snapshot = snapshot
-            self._graph_snapshot = deepcopy(snapshot)
+            updated: RuntimeSnapshot = (deepcopy(snapshot) if modules is None else
+                                        merge_module_settings(self._applied_snapshot or {}, snapshot, modules))
+            updated["CONFIG.generation"] = self.generation
+            self._applied_snapshot = updated
+            self._graph_snapshot = deepcopy(updated)
         self._notify_state_changed(None)
 
     @property
@@ -607,7 +609,7 @@ class NeuroEngineService(EnginePort):
         return bool(self._actuation and self._actuation.process_alive)
 
     @property
-    def applied_snapshot(self) -> dict | None:
+    def applied_snapshot(self) -> RuntimeSnapshot | None:
         """Return a detached copy; saved edits cannot mutate a running graph."""
         with self._configuration_lock:
             return deepcopy(self._applied_snapshot)
@@ -620,7 +622,7 @@ class NeuroEngineService(EnginePort):
             return bool(self._running or self._restart_blocked or thread is not None and thread.is_alive())
 
     @property
-    def runtime_package_snapshots(self) -> tuple[dict, ...]:
+    def runtime_package_snapshots(self) -> tuple[RuntimeSnapshot, ...]:
         """Retain both acknowledged and attempted graph packages until ownership ends."""
         with self._configuration_lock:
             snapshots = [snapshot for module, snapshot in self._recovery_snapshots.items()
@@ -631,7 +633,7 @@ class NeuroEngineService(EnginePort):
             return tuple(deepcopy(snapshot) for snapshot in snapshots)
 
     @property
-    def applied_revisions(self) -> dict[str, str] | None:
+    def applied_revisions(self) -> dict[str, str | None] | None:
         with self._configuration_lock:
             if self._applied_snapshot is None:
                 return None
@@ -678,7 +680,10 @@ class NeuroEngineService(EnginePort):
 
     def _run_engine(self, exited: Future[None]):
         try:
-            self._engine.run()
+            engine = self._engine
+            if engine is None:
+                raise RuntimeError("NeuroEngine is not initialised")
+            engine.run()
         except BaseException as exc:
             # Startup failures also cross the explicit readiness barrier. Keep
             # the thread exception contained so recovery owns the failed graph.

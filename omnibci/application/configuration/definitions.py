@@ -2,7 +2,7 @@
 from copy import deepcopy
 from dataclasses import dataclass
 import math
-from typing import Any, Callable, Mapping, TypedDict
+from typing import Any, Callable, Mapping, TypedDict, cast
 
 from omnibci.application.configuration.errors import (
     ConfigKeyNotAllowedError, ConfigValidationError, PluginProfileValidationError,
@@ -45,6 +45,7 @@ RuntimeSnapshot = TypedDict(
         "CONFIG.node_role": str,
         "PLUGINS.bindings": list[PluginBindingSnapshot],
         "PLUGINS.artifacts": dict[str, dict[str, Any]],
+        "PLUGINS.expected_content_sha256": dict[str, Any],
         "NEUROENGINE.queue_size": int,
         "NEUROENGINE.startup_timeout_s": float,
         "debug": bool,
@@ -84,7 +85,7 @@ ENGINE_SETTING_DEFAULTS = {
     "debug": False,
 }
 
-MODULE_SETTING_DEFAULTS = {
+MODULE_SETTING_DEFAULTS: dict[str, dict[str, Any]] = {
     "acquisition": {},
     "processing": {"ALGORITHM.baseline_duration": 0.0},
     "stimulation": {
@@ -274,7 +275,7 @@ def snapshot_matches_receipt(
 
 def merge_module_settings(current: RuntimeSnapshot, selected: RuntimeSnapshot, modules) -> RuntimeSnapshot:
     """Replace owned module values without overwriting concurrent module updates."""
-    result = deepcopy(current)
+    result: dict[str, Any] = dict(deepcopy(current))
     for module in modules:
         keys = SECTION_SETTING_KEYS[module]
 
@@ -296,7 +297,7 @@ def merge_module_settings(current: RuntimeSnapshot, selected: RuntimeSnapshot, m
         result.setdefault("CONFIG.module_revisions", {})[module] = snapshot_module_revision(selected, module)
     result["PLUGINS.bindings"] = sorted(result.get("PLUGINS.bindings", ()),
                                        key=lambda binding: MODULES.index(binding["slot"].split(".", 1)[0]))
-    return result
+    return cast(RuntimeSnapshot, result)
 
 
 def module_runtime_settings(snapshot: RuntimeSnapshot, module: str) -> RuntimeSnapshot:
@@ -306,8 +307,8 @@ def module_runtime_settings(snapshot: RuntimeSnapshot, module: str) -> RuntimeSn
     modules = ("acquisition", "processing") if module == "processing" else (module,)
     prefixes = tuple("ALGORITHM." if name == "processing" else name.upper() + "." for name in modules)
     shared = {"CONFIG.generation", "CONFIG.engine_revision", "CONFIG.operation_id", "debug"}
-    result = {key: deepcopy(value) for key, value in snapshot.items()
-              if key in shared or key.startswith(prefixes)}
+    result: dict[str, Any] = {key: deepcopy(value) for key, value in snapshot.items()
+                              if key in shared or key.startswith(prefixes)}
     result["CONFIG.module_revisions"] = {
         name: snapshot_module_revision(snapshot, name) for name in modules
     }
@@ -323,4 +324,4 @@ def module_runtime_settings(snapshot: RuntimeSnapshot, module: str) -> RuntimeSn
                 slot: deepcopy(digest) for slot, digest in raw_expected.items()
                 if isinstance(slot, str) and slot.startswith(module + ".")
             }
-    return result
+    return cast(RuntimeSnapshot, result)

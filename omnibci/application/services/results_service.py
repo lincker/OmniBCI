@@ -3,9 +3,10 @@ from collections import deque
 from copy import deepcopy
 from itertools import islice
 from threading import RLock
-from typing import Callable
+from typing import Any, Callable
 
 from omnibci.application.events import EpochProcessed, TrialOutcome
+from omnibci.shared.events import Event
 
 MAX_TRIALS = 200
 MAX_EPOCHS = 2000
@@ -16,13 +17,13 @@ class ResultsService:
         if type(max_epochs) is not int or not 1 <= max_epochs <= MAX_EPOCHS:
             raise ValueError(f"max_epochs must be an integer between 1 and {MAX_EPOCHS}")
         self._generation_provider = generation
-        self._generation = None
-        self._trials = deque(maxlen=MAX_TRIALS)
-        self._epochs = deque(maxlen=max_epochs)
+        self._generation: str | None = None
+        self._trials: deque[TrialOutcome] = deque(maxlen=MAX_TRIALS)
+        self._epochs: deque[dict[str, Any]] = deque(maxlen=max_epochs)
         self._last_epoch_number = 0
         self._lock = RLock()
 
-    def on_trial_completed(self, event):
+    def on_trial_completed(self, event: Event) -> None:
         result = event.data
         if not isinstance(result, TrialOutcome):
             return
@@ -34,7 +35,7 @@ class ResultsService:
                 return
             self._trials.append(result)
 
-    def on_epoch_processed(self, event):
+    def on_epoch_processed(self, event: Event) -> None:
         record = event.data
         if not isinstance(record, EpochProcessed):
             return
@@ -72,7 +73,7 @@ class ResultsService:
                 "error": record.error,
             })
 
-    def _refresh(self):
+    def _refresh(self) -> None:
         generation = self._generation_provider()
         if generation != self._generation:
             self._generation = generation

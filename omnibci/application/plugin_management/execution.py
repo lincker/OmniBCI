@@ -76,10 +76,10 @@ class PluginExecutionReceipt:
                 _text(artifact["verified_repository"], "verified_repository")
             elif artifact["verified_repository"] is not None:
                 raise ValueError("Only verified market artifacts may name a repository")
-        for name, value in (("module", module), ("operation_id", operation_id), ("generation", generation),
-                            ("module_revision", module_revision), ("engine_revision", engine_revision),
-                            ("node_id", node_id), ("target", target), ("environment_sha256", environment_sha256)):
-            object.__setattr__(self, name, value)
+        for attr, attr_value in (("module", module), ("operation_id", operation_id), ("generation", generation),
+                                 ("module_revision", module_revision), ("engine_revision", engine_revision),
+                                 ("node_id", node_id), ("target", target), ("environment_sha256", environment_sha256)):
+            object.__setattr__(self, attr, attr_value)
         object.__setattr__(self, "_artifacts_json", json.dumps(artifacts, sort_keys=True, separators=(",", ":")))
 
     @property

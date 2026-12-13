@@ -6,13 +6,14 @@ Keeps acquisition routing and result-waiting logic out of the routers.
 """
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 import logging
 from threading import RLock
 from types import MappingProxyType
+from typing import Any
 from uuid import uuid4
 from omnibci.application.acquisition_preview import PreviewSelection
 from omnibci.application.configuration.errors import ProfileRevisionConflict
@@ -133,7 +134,7 @@ class AcquisitionAppService:
         self._owner_guard = None
         self._preview_provider = preview_provider
         self._generation_provider = generation_provider
-        self._state_listeners = []
+        self._state_listeners: list[Callable[[], Any]] = []
 
     def add_state_listener(self, callback) -> None:
         """Register a non-blocking callback invoked when acquisition state or metadata changes."""
