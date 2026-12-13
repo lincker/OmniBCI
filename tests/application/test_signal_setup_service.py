@@ -41,7 +41,14 @@ def signal_service(tmp_path):
     profiles = SimpleNamespace(selected_configuration=lambda modules: ActivationSet({}, None),
                                materialize=lambda activation: {},
                                get_plugin_configuration=lambda *args: SimpleNamespace(channel_requirements=None))
-    acquisition = SimpleNamespace(lifecycle_lock=asyncio.Lock(), cached_descriptor=deepcopy(metadata),
+    acq_lock = asyncio.Lock()
+
+    async def run_serialized(operation):
+        async with acq_lock:
+            return await operation()
+
+    acquisition = SimpleNamespace(_lifecycle_lock=acq_lock, run_serialized=run_serialized,
+                                  cached_descriptor=deepcopy(metadata),
                                   handle_get_status=lambda query: SimpleNamespace(streaming=False, connected=True))
     acquisition.cached_descriptor_for = lambda binding: deepcopy(acquisition.cached_descriptor)
 
@@ -813,7 +820,7 @@ async def test_min_sample_rate_enforced_in_preview_and_preparation(signal_servic
 async def test_non_reentrant_input_lock_handles_all_internal_detach_paths(signal_service):
     service, metadata, _, calls = signal_service
     assert isinstance(service._input_lock, asyncio.Lock)
-    assert isinstance(service.acquisition.lifecycle_lock, asyncio.Lock)
+    assert isinstance(service.acquisition._lifecycle_lock, asyncio.Lock)
 
     # 1. Initial prepare succeeds.
     first = await service.prepare()
@@ -881,7 +888,7 @@ async def test_prepare_and_detach_serialize_under_asyncio_lock_and_clean_up_canc
     assert drain is not None
     assert service._receipt is None
     assert not service._input_lock.locked()
-    assert not service.acquisition.lifecycle_lock.locked()
+    assert not service.acquisition._lifecycle_lock.locked()
     with service.engine.admission.transition("processing"):
         assert service.engine.admission.owns("processing")
     assert [event for event, _ in calls] == [

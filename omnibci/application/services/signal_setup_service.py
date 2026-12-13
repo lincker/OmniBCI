@@ -276,7 +276,7 @@ class SignalSetupService:
         return receipt
 
     async def _detach_input(self):
-        async with self.acquisition.lifecycle_lock:
+        async def detach_locked():
             config = self._active_config() or PreparedModuleConfig()
             if not self.engine.is_module_running("acquisition"):
                 if self._receipt is not None and self.engine.is_module_running("processing"):
@@ -289,6 +289,8 @@ class SignalSetupService:
                 "drain": self.engine.is_module_running("processing"),
             })
             return self._validate_detach_receipt(result.data, config)
+
+        return await self.acquisition.run_serialized(detach_locked)
 
     @admitted(scopes="processing")
     async def prepare(self):

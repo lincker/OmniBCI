@@ -13,7 +13,6 @@ from omnibci.application.configuration.models import ActivationSet, ModuleActiva
 from omnibci.application.configuration.errors import ProfileRevisionConflict
 from omnibci.application.plugin_management.schema import PluginSchemaError
 from omnibci.application.processing_source import processing_input
-from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
 from omnibci.application.services.command_result_service import CommandDeliveryError, CommandTimeoutError
 from omnibci.domain.target_mapping import TargetMapping
 
@@ -420,7 +419,7 @@ class RuntimeConfigurationService:
                 if required - {binding.slot for binding in candidate.bindings}:
                     raise PluginSchemaError("Missing required selections: " + ", ".join(sorted(required)))
                 if module == "acquisition":
-                    status = self.executor.acquisition.handle_get_status(GetAcquisitionStatusQuery())
+                    status = self.executor.acquisition_status()
                     if status.connected or status.streaming:
                         raise ProfileRevisionConflict("Stop reading and disconnect before connecting the source")
                     if (previous is None or previous.revision != candidate.revision) and self.engine.is_module_running(module):

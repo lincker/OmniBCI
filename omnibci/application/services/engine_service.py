@@ -313,6 +313,17 @@ class NeuroEngineService(EnginePort):
     def prepare_plugins(self, snapshot: PreparedModuleConfig | RuntimeSnapshot, modules) -> RuntimeSnapshot:
         return self.prepare_module_config(snapshot, modules).to_runtime_snapshot()
 
+    async def _try_prepare_processing(self):
+        if self._signal_setup is not None:
+            try:
+                return await self._signal_setup.try_prepare()
+            except Exception as exc:
+                logger.warning("Processing input remains unavailable: %s", exc)
+                return None
+        if self._acquisition is not None:
+            return await self._acquisition.prepare_processing()
+        return None
+
     async def start_reading(self, *, expected_revision, generation, connection_id):
         """Validate the connection inside the same ownership interval as Start."""
         pending = self._lifecycle_tasks.get(("read", "acquisition"))
@@ -330,7 +341,7 @@ class NeuroEngineService(EnginePort):
             await self._acquisition.handle_start_stream(StartStreamCommand(), prepare_processing=False)
         await self._owned_lifecycle(
             "read", "acquisition", start,
-            after_transition=lambda: self._acquisition.prepare_processing(),
+            after_transition=self._try_prepare_processing,
         )
 
     async def _owned_lifecycle(self, operation, scope, action, *, after_transition=None):

@@ -12,7 +12,7 @@ from typing import Callable, ClassVar, Iterable
 from omnibci.shared.events import EventType
 from omnibci.application.configuration.definitions import ENGINE_SETTING_DEFAULTS
 from omnibci.application.configuration.models import MODULE_KINDS
-from omnibci.application.processing_source import binding_for
+from omnibci.application.ports.runtime_view import EngineRuntimeView, RuntimeStateView
 from omnibci.application.services.engine_service import NeuroEngineService
 from omnibci.application.services.acquisition_service import AcquisitionAppService
 from omnibci.application.services.actuation_service import ActuationAppService
@@ -225,6 +225,7 @@ def assemble(
     external_content_pinner=None,
     stimulation_snapshot=None,
     actuation_snapshot=None,
+    runtime_view: RuntimeStateView | None = None,
 ) -> AppContainer:
     """Wire services around an existing engine without I/O."""
     command_timeout_s = (
@@ -232,7 +233,8 @@ def assemble(
         if settings is not None
         else 10.0
     )
-    admission = admission or engine_service.admission
+    view = runtime_view if runtime_view is not None else EngineRuntimeView(engine_service)
+    admission = admission or view.admission
     command_results = CommandResultBroker(
         engine_service,
         timeout_s=command_timeout_s,
@@ -243,7 +245,7 @@ def assemble(
         settings=acquisition_settings if acquisition_settings is not None else settings,
         admission=admission,
         preview_provider=engine_service.read_acquisition_preview,
-        generation_provider=lambda: engine_service.generation,
+        runtime_view=view,
     )
     process_manager = stimulation_process_manager or StimulationProcessManager()
     ipc_runtime = ipc_runtime or IpcRuntime()
@@ -277,7 +279,7 @@ def assemble(
         acquisition_service=acquisition_service,
         stimulation_service=stimulation,
         stimulation_process_manager=process_manager,
-        results_service=ResultsService(lambda: engine_service.generation),
+        results_service=ResultsService(lambda: view.generation),
         actuation_process_manager=actuation_process_manager,
         actuation_service=actuation,
         command_results=command_results,
@@ -346,8 +348,9 @@ async def _build_container_services(host_settings, allow_process_termination, pa
         plugin_preparer=prepare_plugins,
     )
     await engine_service.startup()
+    runtime_view = EngineRuntimeView(engine_service)
     container = assemble(engine_service,
-                         settings=host_settings, acquisition_settings=_RuntimeSettings(engine_service, configuration),
+                         settings=host_settings, acquisition_settings=_RuntimeSettings(runtime_view, configuration),
                          actuation_process_manager=actuation_manager,
                          stimulation_process_manager=stimulation_manager,
                          ipc_runtime=IpcRuntime(record_execution=execution_history.record),
@@ -355,18 +358,12 @@ async def _build_container_services(host_settings, allow_process_termination, pa
                          external_content_pinner=pin_external_plugins,
                          stimulation_snapshot=lambda: configuration.materialize(configuration.selected_configuration(("stimulation",))),
                          actuation_snapshot=lambda: configuration.materialize(configuration.selected_configuration(("actuation",))),
-                         admission=engine_service.admission)
+                         admission=engine_service.admission,
+                         runtime_view=runtime_view)
     container.configuration_service = configuration
-    container.acquisition_service.set_metadata_binding(
-        lambda: _acquisition_binding(engine_service),
-        owner_guard=engine_service.acquisition_owner_guard,
-    )
     container.signal_setup_service = SignalSetupService(
-        configuration, engine_service, container.acquisition_service,
+        configuration, runtime_view, container.acquisition_service,
         container.command_results,
-    )
-    container.acquisition_service.set_signal_preparer(
-        container.signal_setup_service.try_prepare,
     )
     engine_service.configure_modules(
         container.acquisition_service, container.command_results, container.signal_setup_service,
@@ -384,7 +381,8 @@ async def _build_container_services(host_settings, allow_process_termination, pa
                                           container.command_results, repository=repository,
                                           actuation=container.actuation_service,
                                           signal_preparer=container.signal_setup_service.prepare,
-                                          signal_detacher=container.signal_setup_service.detach),
+                                          signal_detacher=container.signal_setup_service.detach,
+                                          signal_try_preparer=container.signal_setup_service.try_prepare),
     )
     packages = PluginPackageService(
         package_store, configuration_references=configuration.package_references,
@@ -404,7 +402,7 @@ async def _build_container_services(host_settings, allow_process_termination, pa
 
 def _acquisition_binding(engine):
     """Resolve the running source, never a saved selection awaiting Apply."""
-    return binding_for(engine.applied_snapshot, "acquisition.source")
+    return EngineRuntimeView(engine).acquisition_binding()
 
 
 class _RuntimeSettings:

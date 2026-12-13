@@ -423,8 +423,14 @@ class TestPreparedModuleConfig:
         engine.applied_snapshot = initial_config.to_runtime_snapshot()
 
         import asyncio
+        acq_lock = asyncio.Lock()
+
+        async def run_serialized(operation):
+            async with acq_lock:
+                return await operation()
+
         acquisition = MagicMock()
-        acquisition.lifecycle_lock = asyncio.Lock()
+        acquisition.run_serialized = AsyncMock(side_effect=run_serialized)
         acquisition.handle_get_status.return_value = MagicMock(connected=True, streaming=False, connection_id="conn-1")
         acquisition.get_descriptor = AsyncMock(return_value=descriptor)
         acquisition.cached_descriptor_for.return_value = descriptor

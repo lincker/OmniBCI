@@ -778,7 +778,8 @@ async def test_descriptor_lookup_returns_independent_copy_for_owning_binding_and
     from dataclasses import replace
 
     service, _, _, binding, metadata, response = _metadata_service()
-    assert isinstance(service.lifecycle_lock, asyncio.Lock)
+    assert isinstance(service._lifecycle_lock, asyncio.Lock)
+    assert not hasattr(service, "lifecycle_lock")
     metadata["source_id"] = "test.source/default@1"
     response["source_id"] = "test.source/default@1"
     response["descriptor"]["source_id"] = "test.source/default@1"

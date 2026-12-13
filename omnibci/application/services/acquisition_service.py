@@ -6,17 +6,18 @@ Keeps acquisition routing and result-waiting logic out of the routers.
 """
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 import logging
 from threading import RLock
 from types import MappingProxyType
-from typing import Any
+from typing import Any, TypeVar
 from uuid import uuid4
 from omnibci.application.acquisition_preview import PreviewSelection
 from omnibci.application.configuration.errors import ProfileRevisionConflict
+from omnibci.application.ports.runtime_view import RuntimeStateView
 from omnibci.application.runtime_admission import admitted
 from omnibci.application.processing_source import acquisition_binding_key, binding_selection_id, source_id_for
 from omnibci.application.source_expectations import compare_source_expectations
@@ -41,6 +42,7 @@ from omnibci.application.services.command_result_service import (
 from omnibci.application.source_metadata import descriptor_layout, metadata_receipt
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 
 def _freeze_value(value):
@@ -119,22 +121,34 @@ class AcquisitionAppService:
         *,
         preview_provider=None,
         generation_provider=None,
+        runtime_view: RuntimeStateView | None = None,
     ) -> None:
         self._admission = admission
         # Use injected settings only for optional device status metadata.
         self._settings = settings
         self._command_executor = command_executor
         # Atomic projection of worker-reported device state (AcquisitionState)
-        # and confirmed source metadata; read without acquiring lifecycle_lock.
+        # and confirmed source metadata; read without acquiring _lifecycle_lock.
         self._state_lock = RLock()
         self._observation = AcquisitionObservation()
-        self.lifecycle_lock = asyncio.Lock()
+        self._lifecycle_lock = asyncio.Lock()
         self._prepare_signal = None
-        self._metadata_binding = None
-        self._owner_guard = None
+        self._metadata_binding = runtime_view.acquisition_binding if runtime_view is not None else None
+        self._owner_guard = runtime_view.acquisition_owner_guard if runtime_view is not None else None
         self._preview_provider = preview_provider
-        self._generation_provider = generation_provider
+        self._generation_provider = (
+            generation_provider
+            if generation_provider is not None
+            else (lambda: runtime_view.generation)
+            if runtime_view is not None
+            else None
+        )
         self._state_listeners: list[Callable[[], Any]] = []
+
+    async def run_serialized(self, operation: Callable[[], Awaitable[_T]]) -> _T:
+        """Serialize a worker-bound operation with Acquisition lifecycle commands."""
+        async with self._lifecycle_lock:
+            return await operation()
 
     def add_state_listener(self, callback) -> None:
         """Register a non-blocking callback invoked when acquisition state or metadata changes."""
@@ -196,7 +210,7 @@ class AcquisitionAppService:
 
     async def handle_connect(self, cmd: ConnectDataProviderCommand, *, prepare_processing=True) -> None:
         with self._admission.command("acquisition") if self._admission is not None else nullcontext():
-            async with self.lifecycle_lock:
+            async with self._lifecycle_lock:
                 await self._command_executor.request(EventType.ConnectDataProvider, None)
         await self._capture_descriptor()
         if prepare_processing:
@@ -208,11 +222,11 @@ class AcquisitionAppService:
         try:
             if self._admission is not None:
                 async with self._admission.stop_transition("acquisition"):
-                    async with self.lifecycle_lock:
+                    async with self._lifecycle_lock:
                         cleared = self._clear_metadata(invalidate=True)
                         await self._command_executor.request(EventType.DisconnectDataProvider, None)
             else:
-                async with self.lifecycle_lock:
+                async with self._lifecycle_lock:
                     cleared = self._clear_metadata(invalidate=True)
                     await self._command_executor.request(EventType.DisconnectDataProvider, None)
         finally:
@@ -223,7 +237,7 @@ class AcquisitionAppService:
     async def handle_start_stream(self, cmd: StartStreamCommand, *, prepare_processing=True) -> None:
         await self._capture_descriptor()
         with self._admission.command("acquisition") if self._admission is not None else nullcontext():
-            async with self.lifecycle_lock:
+            async with self._lifecycle_lock:
                 await self._command_executor.request(EventType.StartStream, None)
         if prepare_processing:
             await self.prepare_processing()
@@ -259,7 +273,7 @@ class AcquisitionAppService:
         self, *, timeout_s: float | None = None,
     ) -> StreamDrainReceipt:
         """Wait for processing evidence after acquisition joins its producer."""
-        async with self.lifecycle_lock:
+        async with self._lifecycle_lock:
             result = await self._command_executor.request(
                 EventType.StopAndDrain, timeout_s=timeout_s,
             )
@@ -334,7 +348,7 @@ class AcquisitionAppService:
         """Read plugin metadata for the current connection without saving a profile."""
         changed = False
         try:
-            async with self.lifecycle_lock:
+            async with self._lifecycle_lock:
                 context, cleared = self._begin_metadata_read()
                 changed = cleared
                 result = await self._command_executor.request(
@@ -354,7 +368,7 @@ class AcquisitionAppService:
         """Return the internal signal description required to prepare processing."""
         changed = False
         try:
-            async with self.lifecycle_lock:
+            async with self._lifecycle_lock:
                 context, cleared = self._begin_metadata_read()
                 changed = cleared
                 result = await self._command_executor.request(
@@ -511,7 +525,7 @@ class AcquisitionAppService:
             raise ValueError("A pinned configuration revision is required")
         if not isinstance(connection_id, str) or not connection_id:
             raise ValueError("A source connection ID is required")
-        async with self.lifecycle_lock:
+        async with self._lifecycle_lock:
             result = await self._preview_request(EventType.StartAcquisitionPreview, {
                 "generation": generation, "expected_revision": expected_revision,
                 "connection_id": connection_id, "capture_id": uuid4().hex,
@@ -522,7 +536,7 @@ class AcquisitionAppService:
     async def get_preview(self, *, generation: str, capture_id: str | None = None) -> dict:
         if capture_id is not None:
             self._require_capture_id(capture_id)
-        async with self.lifecycle_lock:
+        async with self._lifecycle_lock:
             payload = {"generation": generation}
             if capture_id is not None:
                 payload["capture_id"] = capture_id
@@ -534,7 +548,7 @@ class AcquisitionAppService:
         self._require_capture_id(capture_id)
         if type(sequence_id) is not int or sequence_id < 0:
             raise ValueError("sequence_id must be a non-negative integer")
-        async with self.lifecycle_lock:
+        async with self._lifecycle_lock:
             result = await self._preview_request(EventType.GetAcquisitionPreview,
                                                  {"generation": generation, "capture_id": capture_id})
             cached = self._read_preview_cache(generation, capture_id, sequence_id)

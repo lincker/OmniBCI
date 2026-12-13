@@ -902,7 +902,7 @@ def current_action():
     )
     executor = SimpleNamespace(
         active_kinds=lambda _: {"acquisition"},
-        acquisition=SimpleNamespace(handle_get_status=lambda _: SimpleNamespace(connected=False, streaming=False)),
+        acquisition_status=lambda: SimpleNamespace(connected=False, streaming=False),
         execute=AsyncMock(return_value={"outcome": "no_change"}),
         execute_current_action=AsyncMock(return_value="connected"),
         prepare_processing=AsyncMock(),

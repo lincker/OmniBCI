@@ -311,8 +311,10 @@ async def test_stream_prepares_only_processing_and_keeps_receipt(monkeypatch):
     try:
         container.actuation_process_manager.start = Mock()
 
-        assert await container.acquisition_service._prepare_signal() == plan
-        assert calls == ["processing"]
+        assert container.acquisition_service._prepare_signal is None
+        assert await container.runtime_configuration.executor.prepare_processing() == plan
+        assert await container.engine_service._try_prepare_processing() == plan
+        assert calls == ["processing", "processing"]
         container.actuation_process_manager.start.assert_not_called()
     finally:
         await container.engine_service.shutdown()
