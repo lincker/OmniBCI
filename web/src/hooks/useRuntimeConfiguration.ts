@@ -15,6 +15,7 @@ type RequestError = string | { key: TranslationKey; params?: TranslationParams }
 type Attempt = {
   reviewing?: boolean; submitting?: boolean; uncertain?: boolean; requestError?: RequestError;
   submission?: { planId?: string; operationId: string }; tracked?: string | null;
+  submittedAfterSeq?: number;
   operation?: RuntimeOperation; completed?: RuntimeOperation;
   restoration?: { planId: string; module: ConfigurationModule };
   onApplied?: (operation: RuntimeOperation) => void;
@@ -32,23 +33,23 @@ export interface ProjectedRuntimeConfiguration {
   status: RuntimeStatus | null;
   error: string | null;
   refresh: () => Promise<RuntimeStatus | null>;
+  observationSeq?: number;
+  markWriteStart?: () => number;
 }
 
-export function useRuntimeConfiguration(projected?: ProjectedRuntimeConfiguration) {
+export function useRuntimeConfiguration(projected: ProjectedRuntimeConfiguration) {
   const { t } = useI18n();
-  const [status, setStatus] = useState<RuntimeStatus | null>(null);
-  const statusRef = useRef(status);
+  const statusRef = useRef<RuntimeStatus | null>(projected.status);
   const [plan, setPlan] = useState<RuntimePlan | null>(null);
   const [attempts, setAttempts] = useState<Partial<Record<ConfigurationSection, Attempt>>>({});
   const values = useRef(attempts);
-  const [error, setError] = useState<string | null>(null);
   const [completedRestorations, setCompletedRestorations] = useState<Partial<Record<ConfigurationModule, ModuleRestoration>>>({});
   const alive = useRef(true);
   const refreshSequence = useRef(0);
   const projectedRef = useRef(projected);
   projectedRef.current = projected;
-  const activeStatus = projected ? projected.status : status;
-  const activeError = projected ? projected.error : error;
+  const activeStatus = projected.status;
+  const activeError = projected.error;
   statusRef.current = activeStatus;
   const update = useCallback((module: ConfigurationSection, changes: Partial<Attempt>) => {
     values.current = { ...values.current, [module]: { ...values.current[module], ...changes } };
@@ -69,11 +70,20 @@ export function useRuntimeConfiguration(projected?: ProjectedRuntimeConfiguratio
         : { ...previous, [module]: { module, operationId: result.operation_id, revision: result.target_revisions[module] } });
     }
   }, [update]);
-  useEffect(() => {
-    const current = projected?.status;
+  const reconcileFromStatus = useCallback((
+    current: RuntimeStatus | null | undefined,
+    observedSeq?: number,
+  ) => {
     if (!current?.operations) return;
     for (const [module, entry] of Object.entries(values.current)) {
       if (!entry?.tracked) continue;
+      if (
+        entry.submittedAfterSeq !== undefined
+        && observedSeq !== undefined
+        && observedSeq < entry.submittedAfterSeq
+      ) {
+        continue;
+      }
       const op = current.operations[module as ConfigurationSection];
       if (!op || op.operation_id !== entry.tracked) continue;
       update(module as ConfigurationSection, {
@@ -84,13 +94,16 @@ export function useRuntimeConfiguration(projected?: ProjectedRuntimeConfiguratio
       });
       recordCompletion(op);
     }
-  }, [projected?.status, recordCompletion, update]);
-  const refresh = useCallback(async (): Promise<RuntimeStatus | null> => {
-    const sequence = ++refreshSequence.current;
+  }, [recordCompletion, update]);
+  useEffect(() => {
+    reconcileFromStatus(projected.status, projected.observationSeq);
+  }, [projected.status, projected.observationSeq, reconcileFromStatus]);
+  const reconcileTracked = useCallback(async () => {
     const pending = Object.entries(values.current).filter(([, entry]) => entry.tracked);
+    if (!pending.length) return;
     const observed = await Promise.allSettled(pending.map(async ([module, entry]) =>
       [module as ConfigurationSection, await api.operation(entry.tracked!)] as const));
-    if (!alive.current) return null;
+    if (!alive.current) return;
     for (const result of observed) {
       if (result.status !== "fulfilled") continue;
       const [module, operation] = result.value;
@@ -99,29 +112,19 @@ export function useRuntimeConfiguration(projected?: ProjectedRuntimeConfiguratio
         tracked: operationActive(operation) ? operation.operation_id : null });
       recordCompletion(operation);
     }
-    if (projectedRef.current) {
-      const current = await projectedRef.current.refresh();
-      if (!alive.current || sequence !== refreshSequence.current) return statusRef.current;
-      if (current) statusRef.current = current;
-      return current;
-    }
-    try {
-      const current = await api.status();
-      if (!alive.current || sequence !== refreshSequence.current) return statusRef.current;
-      statusRef.current = current; setStatus(current); setError(null);
-      return current;
-    } catch (cause) {
-      if (alive.current && sequence === refreshSequence.current) setError(errorMessage(cause));
-      return null;
-    }
   }, [recordCompletion, update]);
+  const refresh = useCallback(async (): Promise<RuntimeStatus | null> => {
+    const sequence = ++refreshSequence.current;
+    await reconcileTracked();
+    if (!alive.current || sequence !== refreshSequence.current) return statusRef.current;
+    const current = await projectedRef.current.refresh();
+    if (!alive.current || sequence !== refreshSequence.current) return statusRef.current;
+    return current;
+  }, [reconcileTracked]);
   useEffect(() => {
     alive.current = true;
-    if (!projectedRef.current) {
-      void refresh();
-    }
     return () => { alive.current = false; };
-  }, [refresh]);
+  }, []);
 
   const state = (module: ConfigurationSection) => {
     const current = statusRef.current;
@@ -162,7 +165,9 @@ export function useRuntimeConfiguration(projected?: ProjectedRuntimeConfiguratio
     const previous = values.current[module]?.submission;
     const submission = previous?.planId === target.plan_id ? previous
       : { planId: target.plan_id, operationId: crypto.randomUUID() };
-    update(module, { submitting: true, requestError: null, submission, tracked: submission.operationId, uncertain: true });
+    refreshSequence.current += 1;
+    const submittedAfterSeq = projectedRef.current.markWriteStart?.();
+    update(module, { submitting: true, requestError: null, submission, tracked: submission.operationId, uncertain: true, submittedAfterSeq });
     try {
       const result = await api.apply(target.plan_id, submission.operationId);
       update(module, { operation: result, uncertain: false });
@@ -183,7 +188,9 @@ export function useRuntimeConfiguration(projected?: ProjectedRuntimeConfiguratio
     onApplied?: (operation: RuntimeOperation) => void): Promise<RuntimeOperation> => {
     if (state(module).blocked || values.current[module]?.reviewing) throw new Error(t("feedback.runtimeUnavailable"));
     const operationId = crypto.randomUUID();
-    update(module, { submitting: true, uncertain: true, tracked: operationId,
+    refreshSequence.current += 1;
+    const submittedAfterSeq = projectedRef.current.markWriteStart?.();
+    update(module, { submitting: true, uncertain: true, tracked: operationId, submittedAfterSeq,
       submission: { operationId }, restoration: undefined, requestError: null, onApplied });
     try {
       const result = await send({ operation_id: operationId, configuration });
@@ -204,6 +211,7 @@ export function useRuntimeConfiguration(projected?: ProjectedRuntimeConfiguratio
     const entry = values.current[module];
     const pending = entry?.submission;
     if (!pending || entry.submitting) return;
+    refreshSequence.current += 1;
     update(module, { submitting: true });
     try {
       let result: RuntimeOperation;
@@ -211,6 +219,9 @@ export function useRuntimeConfiguration(projected?: ProjectedRuntimeConfiguratio
       catch (cause) {
         if (!(cause instanceof ApiError) || cause.status !== 404) throw cause;
         if (!pending.planId) throw cause;
+        refreshSequence.current += 1;
+        const retryAfterSeq = projectedRef.current.markWriteStart?.();
+        update(module, { submittedAfterSeq: retryAfterSeq });
         result = await api.apply(pending.planId, pending.operationId);
       }
       update(module, { operation: result, uncertain: false, requestError: null, tracked: operationActive(result) ? result.operation_id : null });
@@ -223,7 +234,7 @@ export function useRuntimeConfiguration(projected?: ProjectedRuntimeConfiguratio
     } finally { update(module, { submitting: false }); }
   };
   return { status: activeStatus, plan, error: activeError, state, completedRestorations, inProgress: state("engine").inProgress,
-    blocked: state("engine").blocked, review, apply, execute, refresh, retryUnconfirmed,
+    blocked: state("engine").blocked, review, apply, execute, refresh, reconcileTracked, retryUnconfirmed,
     reviewPlan: (target: RuntimePlan, restoreModule?: ConfigurationModule) => {
       if (state(target.module).blocked || values.current[target.module]?.reviewing) return;
       update(target.module, { restoration: restoreModule ? { planId: target.plan_id, module: restoreModule } : undefined,

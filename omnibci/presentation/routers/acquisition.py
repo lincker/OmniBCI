@@ -27,7 +27,6 @@ from omnibci.application.commands.acquisition_commands import (
 )
 from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
 from omnibci.application.services.acquisition_service import AcquisitionAppService
-from omnibci.application.services.command_result_service import call_service_async
 from omnibci.application.services.engine_service import NeuroEngineService
 
 router = APIRouter(prefix="/acquisition", tags=["Acquisition"])
@@ -56,9 +55,7 @@ async def disconnect(svc: AcquisitionAppService = Depends(get_acquisition_servic
     with command_errors():
         try:
             if engine.is_module_running("acquisition"):
-                await call_service_async(
-                    svc, "handle_disconnect_async", "handle_disconnect", DisconnectDataProviderCommand(),
-                )
+                await svc.handle_disconnect(DisconnectDataProviderCommand())
         finally:
             await engine.stop_module("acquisition")
             svc.reset()
@@ -85,7 +82,7 @@ async def start_stream(body: StartReadingRequest, engine: NeuroEngineService = D
 )
 async def stop_stream(svc: AcquisitionAppService = Depends(get_acquisition_service)):
     with command_errors():
-        await call_service_async(svc, "handle_stop_stream_async", "handle_stop_stream", StopStreamCommand())
+        await svc.handle_stop_stream(StopStreamCommand())
         return ApiResponse(message="Stream stopped")
 
 
@@ -101,7 +98,7 @@ def get_status(svc: AcquisitionAppService = Depends(get_acquisition_service)):
 
 async def _metadata_response(svc: AcquisitionAppService, *, refresh: bool = False):
     with command_errors():
-        data = await call_service_async(svc, "get_metadata_async", "get_metadata", refresh=refresh)
+        data = await svc.get_metadata(refresh=refresh)
         return ApiResponse(data=data)
 
 
@@ -121,11 +118,10 @@ async def refresh_metadata(svc: AcquisitionAppService = Depends(get_acquisition_
     return await _metadata_response(svc, refresh=True)
 
 
-async def _preview_response(svc: AcquisitionAppService, async_name: str, sync_name: str, *args, **kwargs):
+async def _preview_response(call):
     with command_errors():
         try:
-            data = await call_service_async(svc, async_name, sync_name, *args, **kwargs)
-            return ApiResponse(data=data)
+            return ApiResponse(data=await call)
         except LookupError as exc:
             raise ApiError(404, ErrorCode.NOT_FOUND, str(exc)) from exc
         except ValueError as exc:
@@ -136,7 +132,7 @@ async def _preview_response(svc: AcquisitionAppService, async_name: str, sync_na
              responses=COMMAND_EXECUTION_RESPONSES, summary="Capture a bounded or rolling selection of signal chunks")
 async def start_preview(body: StartAcquisitionPreviewRequest,
                         svc: AcquisitionAppService = Depends(get_acquisition_service)):
-    return await _preview_response(svc, "start_preview_async", "start_preview", **body.model_dump())
+    return await _preview_response(svc.start_preview(**body.model_dump()))
 
 
 @router.get("/preview", response_model=ApiResponse[AcquisitionPreviewResponse],
@@ -144,7 +140,7 @@ async def start_preview(body: StartAcquisitionPreviewRequest,
 async def get_preview(generation: str = Query(min_length=1, max_length=128),
                       capture_id: str | None = Query(default=None, min_length=1, max_length=128),
                       svc: AcquisitionAppService = Depends(get_acquisition_service)):
-    return await _preview_response(svc, "get_preview_async", "get_preview", generation=generation, capture_id=capture_id)
+    return await _preview_response(svc.get_preview(generation=generation, capture_id=capture_id))
 
 
 @router.get("/preview/chunks/{sequence_id}", response_model=ApiResponse[AcquisitionPreviewChunkResponse],
@@ -154,6 +150,5 @@ async def get_preview_chunk(sequence_id: int = Path(ge=0),
                             capture_id: str = Query(min_length=1, max_length=128),
                             svc: AcquisitionAppService = Depends(get_acquisition_service)):
     return await _preview_response(
-        svc, "get_preview_chunk_async", "get_preview_chunk",
-        sequence_id, generation=generation, capture_id=capture_id,
+        svc.get_preview_chunk(sequence_id, generation=generation, capture_id=capture_id),
     )

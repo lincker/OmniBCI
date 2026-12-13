@@ -49,6 +49,127 @@ export function runtimeController(value = {}) {
   };
 }
 
+export function projectedRuntimeFixture({
+  instanceId = "test-instance",
+  revision = 1,
+  engine = { running: false, acquisition_alive: false, processor_alive: false, stimulation_connected: false, actuation_connected: false },
+  acquisition = { connected: false, streaming: false, connection_id: null },
+  stimulation = { active: false, process_alive: false, connected: false, engine_linked: false, engine_connected: false, paradigm: null },
+  actuation = { active: false, process_alive: false, connected: false, engine_linked: false, engine_connected: false, effector: null, last_fault: null, last_state: null },
+  runtime = { running: false, generation: null, accepted: {}, applied: null, operations: {}, recovery: {}, errors: {} },
+  signal = null,
+  error = null,
+  onRefresh = null,
+} = {}) {
+  let snapshot = {
+    instance_id: instanceId,
+    revision,
+    engine,
+    acquisition,
+    stimulation,
+    actuation,
+    runtime,
+    signal,
+  };
+  let currentError = error;
+  let refreshCount = 0;
+  let observationSequence = 0;
+  let currentObservationSeq = 0;
+
+  const markWriteStart = () => ++observationSequence;
+  const setSnapshot = (next) => {
+    snapshot = typeof next === "function"
+      ? next(snapshot)
+      : { ...snapshot, ...next, revision: next?.revision ?? (snapshot?.revision ?? 0) + 1 };
+    currentObservationSeq = ++observationSequence;
+    return snapshot;
+  };
+  const setError = (next) => {
+    currentError = next;
+  };
+  const refreshSnapshot = async () => {
+    refreshCount += 1;
+    const startedSeq = ++observationSequence;
+    if (onRefresh) {
+      try {
+        const result = await onRefresh(snapshot);
+        if (result === null) return null;
+        if (result && typeof result === "object") {
+          snapshot = {
+            ...snapshot,
+            ...result,
+            revision: result.revision ?? (snapshot?.revision ?? 0) + 1,
+          };
+          currentObservationSeq = startedSeq;
+          currentError = null;
+        }
+      } catch (cause) {
+        currentError = cause instanceof Error ? cause : new Error(String(cause));
+        return null;
+      }
+    } else if (startedSeq > currentObservationSeq) {
+      currentObservationSeq = startedSeq;
+    }
+    return snapshot;
+  };
+
+  const view = () => {
+    const rev = snapshot?.revision ?? 0;
+    const err = currentError;
+    const outputs = {
+      stimulation: { data: snapshot?.stimulation ?? null, error: err, revision: rev, refresh: async () => (await refreshSnapshot())?.stimulation ?? null },
+      actuation: { data: snapshot?.actuation ?? null, error: err, revision: rev, refresh: async () => (await refreshSnapshot())?.actuation ?? null },
+      signal: { data: snapshot?.signal ?? null, error: err, revision: rev, refresh: async () => (await refreshSnapshot())?.signal ?? null },
+    };
+    return {
+      engine: { data: snapshot?.engine ?? null, error: err, revision: rev, refresh: async () => (await refreshSnapshot())?.engine ?? null },
+      runtime: {
+        status: snapshot?.runtime ?? null,
+        error: err ? err.message : null,
+        refresh: async () => (await refreshSnapshot())?.runtime ?? null,
+        observationSeq: currentObservationSeq,
+        markWriteStart,
+      },
+      acquisition: { data: snapshot?.acquisition ?? null, error: err, revision: rev, refresh: async () => (await refreshSnapshot())?.acquisition ?? null },
+      outputs,
+      liveTelemetry: {
+        actuationFault: null,
+        actuationState: null,
+        refreshSnapshot,
+        projected: outputs,
+      },
+      feed: {
+        connection: "open",
+        generation: snapshot?.runtime?.generation ?? null,
+        trials: [],
+        acks: [],
+        stimulationStatus: snapshot?.stimulation ?? null,
+        runtimeSnapshot: snapshot,
+        runtimeObservationSeq: currentObservationSeq,
+        runtimeError: err,
+        instanceVersion: 0,
+        refreshRuntimeSnapshot: refreshSnapshot,
+        markRuntimeWriteStart: markWriteStart,
+        actuationFault: null,
+        actuationState: null,
+        error: null,
+      },
+    };
+  };
+
+  return {
+    get snapshot() { return snapshot; },
+    get error() { return currentError; },
+    get refreshCount() { return refreshCount; },
+    resetRefreshCount() { refreshCount = 0; },
+    markWriteStart,
+    setSnapshot,
+    setError,
+    refreshSnapshot,
+    view,
+  };
+}
+
 export function currentController(activation, value = {}) {
   const selected = activation?.modules ? activation : moduleConfiguration(activation ?? {});
   return { entries: {}, filterOrder: [], settings: Object.fromEntries(moduleNames.map((module) => [module, selected.modules[module].settings])), acknowledge: () => {}, setSetting: () => {},

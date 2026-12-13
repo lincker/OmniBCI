@@ -4,14 +4,14 @@ import type { EngineStatus } from "../api/client";
 import type { SessionRunnerController } from "../features/session/useSessionRunner";
 import type { AcquisitionController } from "../hooks/useAcquisition";
 import type { CurrentConfigurationController } from "../hooks/useCurrentConfiguration";
-import type { usePoll } from "../hooks/usePoll";
+import type { ProjectedStatusController } from "../hooks/usePoll";
 import type { ResultsFeed } from "../hooks/useResultsFeed";
 import type { RuntimeConfiguration } from "../hooks/useRuntimeConfiguration";
 import type { RuntimeControls } from "../hooks/useRuntimeControls";
 
 export interface ConsoleContextValue {
   connected: boolean;
-  engine: ReturnType<typeof usePoll<EngineStatus>>;
+  engine: ProjectedStatusController<EngineStatus>;
   runtime: RuntimeConfiguration;
   current: CurrentConfigurationController;
   acquisition: AcquisitionController;

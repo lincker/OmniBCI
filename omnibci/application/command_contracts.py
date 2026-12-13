@@ -2,16 +2,25 @@
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
-
-from omnibci.application.plugin_management.identity import valid_engine_revision
 from typing import Callable
 
 from omnibci.application.acquisition_preview import PreviewSelection, limits
 from omnibci.application.commands.actuation_commands import validate_actuation_command
 from omnibci.application.commands.stimulation_commands import StartStimTrialCommand
-from omnibci.application.events import CommandRequest, SignalPreparationReceipt, StreamDrainReceipt
+from omnibci.application.events import (
+    ActuationResumeReceipt,
+    ActuationSettleReceipt,
+    CommandRequest,
+    ProcessingAttachmentReceipt,
+    ProcessingConfigurationReceipt,
+    ProcessingResetReceipt,
+    SignalPreparationReceipt,
+    SourceCheckpointReceipt,
+    SourceRestoreReceipt,
+    StimulationPauseReceipt,
+    StreamDrainReceipt,
+)
 from omnibci.application.plugin_management.schema import validate_parameters
-from omnibci.application.source_checkpoint import checkpoint_from_receipt
 from omnibci.application.source_metadata import metadata_receipt
 from omnibci.domain.channel_mapping import ResolvedSignalPlan
 from omnibci.domain.ports.acquisition import SourceCheckpoint
@@ -63,17 +72,16 @@ def _metadata_request(value):
     return data
 
 
+def _wire_receipt(value, receipt_type):
+    if not isinstance(value, dict):
+        raise ValueError("Command receipt must be a dict")
+    return receipt_type.from_value(value).to_dict()
+
+
 def _source_receipt(value, *, restore=False):
-    fields = {"generation", "engine_revision", "acquisition_revision"}
-    data = _record(value, fields | ({"restored"} if restore else {"resume_mode", "checkpoint"}))
-    for key in fields:
-        _text(data[key])
     if restore:
-        if data["restored"] is not True:
-            raise ValueError("Source did not confirm checkpoint restoration")
-    else:
-        checkpoint_from_receipt(data)
-    return data
+        return _wire_receipt(value, SourceRestoreReceipt)
+    return _wire_receipt(value, SourceCheckpointReceipt)
 
 
 def _preview_request(value, *, action):
@@ -137,13 +145,7 @@ def _preparation_receipt(value):
 
 
 def _attachment_receipt(value):
-    fields = set(SignalPreparationReceipt.__dataclass_fields__)
-    data = _record(value, fields | {"attached", "last_sequence"})
-    SignalPreparationReceipt.from_value({key: data[key] for key in fields})
-    _integer(data["last_sequence"], -1)
-    if data["attached"] is not True:
-        raise ValueError("Processing did not confirm input attachment")
-    return data
+    return _wire_receipt(value, ProcessingAttachmentReceipt)
 
 
 def _detach_input_request(value):
@@ -167,12 +169,7 @@ def reset_input_request(value):
 
 
 def _reset_receipt(value):
-    data = _record(value, {"generation", "engine_revision", "processing_revision", "attached"})
-    for key in ("generation", "engine_revision", "processing_revision"):
-        _text(data[key])
-    if data["attached"] is not False:
-        raise ValueError("Processing did not confirm input reset")
-    return data
+    return _wire_receipt(value, ProcessingResetReceipt)
 
 
 def stage_configuration_request(value):
@@ -191,12 +188,7 @@ def cancel_configuration_request(value):
 
 
 def _configuration_receipt(value):
-    data = _record(value, {"status", "command_id", "applied_revision", "generation", "engine_revision"})
-    for key in ("command_id", "applied_revision", "generation", "engine_revision"):
-        _text(data[key])
-    if data["status"] not in {"applied", "cancelled"}:
-        raise ValueError("Invalid processing configuration outcome")
-    return data
+    return _wire_receipt(value, ProcessingConfigurationReceipt)
 
 
 def stimulation_trial_request(value):
@@ -205,19 +197,16 @@ def stimulation_trial_request(value):
     return {"n_trials": command.n_trials, "trial_params": command.trial_params}
 
 
-def _output_receipt(value, *, flags, counts=(), role="actuation"):
-    fields = {"generation", "module_revision", "engine_revision"}
-    data = _record(value, fields | set(flags) | set(counts))
-    for key in ("generation", "module_revision"):
-        _text(data[key])
-    if not valid_engine_revision(role, data["engine_revision"]):
-        raise ValueError("Invalid output Engine revision")
-    for key, expected in flags.items():
-        if data[key] is not expected:
-            raise ValueError(f"Output did not confirm {key}")
-    for key in counts:
-        _integer(data[key])
-    return data
+def _stimulation_pause_receipt(value):
+    return _wire_receipt(value, StimulationPauseReceipt)
+
+
+def _actuation_settle_receipt(value):
+    return _wire_receipt(value, ActuationSettleReceipt)
+
+
+def _actuation_resume_receipt(value):
+    return _wire_receipt(value, ActuationResumeReceipt)
 
 
 @dataclass(frozen=True)
@@ -246,13 +235,10 @@ _CONTRACTS = {
     EventType.ResetProcessingInput: CommandContract("processing", ("processing",), reset_input_request, _reset_receipt),
     EventType.StartStimTrial: CommandContract("stimulation", ("stimulation",), stimulation_trial_request, _none),
     EventType.StopStimulation: CommandContract("stimulation", ("stimulation",), _none, _none),
-    EventType.PauseStimulation: CommandContract("stimulation", ("stimulation",), _none,
-        partial(_output_receipt, role="stimulation", flags={"paused": True, "renderer_stopped": True}, counts=("cancelled_trials",))),
+    EventType.PauseStimulation: CommandContract("stimulation", ("stimulation",), _none, _stimulation_pause_receipt),
     EventType.ActuationCommand: CommandContract("actuation", ("actuation",), validate_actuation_command, None),
-    EventType.SettleActuation: CommandContract("actuation", ("actuation",), _none,
-        partial(_output_receipt, flags={"paused": True, "execution_complete": True, "outputs_settled": True}, counts=("pending_cancelled",))),
-    EventType.ResumeActuation: CommandContract("actuation", ("actuation",), _none,
-        partial(_output_receipt, flags={"resumed": True, "paused": False})),
+    EventType.SettleActuation: CommandContract("actuation", ("actuation",), _none, _actuation_settle_receipt),
+    EventType.ResumeActuation: CommandContract("actuation", ("actuation",), _none, _actuation_resume_receipt),
 }
 
 

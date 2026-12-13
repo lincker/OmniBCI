@@ -79,6 +79,18 @@ markers = [
 ]
 
 # ============================================================================
+# mypy (D2 type gate: omnibci.domain + omnibci.sdk + omnibci.application)
+#
+# Run locally with:
+#   mypy -p omnibci.domain -p omnibci.sdk -p omnibci.application
+# ============================================================================
+[tool.mypy]
+python_version = "3.14"
+show_error_codes = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+# ============================================================================
 # import-linter architecture contracts
 #
 # Run locally with: lint-imports

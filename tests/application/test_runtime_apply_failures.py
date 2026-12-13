@@ -4,13 +4,13 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
 
 from omnibci.application.events import CommandResult, StreamDrainReceipt
-from omnibci.application.configuration.definitions import merge_module_settings
+from omnibci.application.configuration.definitions import PreparedModuleConfig, merge_module_settings
 from omnibci.application.configuration.models import ActivationSet, ModuleActivation
 from omnibci.application.configuration.errors import ProfileRevisionConflict
 from tests.plugin_configuration_helpers import accept_profiles
@@ -46,11 +46,13 @@ class Engine:
         return self.is_engine_ready and self.modules.get(module, False)
 
     def acknowledge_configuration(self, snapshot, *, modules=None):
-        self.applied_snapshot = (deepcopy(snapshot) if modules is None else
-                                 merge_module_settings(self.applied_snapshot, snapshot, modules))
+        incoming = snapshot.to_dict() if isinstance(snapshot, PreparedModuleConfig) else snapshot
+        self.applied_snapshot = (deepcopy(incoming) if modules is None else
+                                 merge_module_settings(self.applied_snapshot, incoming, modules))
 
     async def start_module_for_configuration(self, module, snapshot):
-        revision = snapshot["CONFIG.module_revisions"][module]
+        incoming = snapshot.to_dict() if isinstance(snapshot, PreparedModuleConfig) else snapshot
+        revision = incoming["CONFIG.module_revisions"][module]
         self.log.append(("start_module", module, revision))
         self.starts.append(revision)
         if revision == self.start_failure:
@@ -88,13 +90,14 @@ class Engine:
             yield
 
     async def start_for_configuration(self, snapshot):
-        revision = snapshot["CONFIG.module_revisions"]["acquisition"]
+        incoming = snapshot.to_dict() if isinstance(snapshot, PreparedModuleConfig) else snapshot
+        revision = incoming["CONFIG.module_revisions"]["acquisition"]
         self.log.append(("start_graph", revision))
         self.starts.append(revision)
         if revision == self.start_failure:
             self.is_engine_ready = False
             raise RuntimeError("candidate startup failed")
-        self.applied_snapshot = {**deepcopy(snapshot), "CONFIG.generation": f"generation-{len(self.starts)}"}
+        self.applied_snapshot = {**deepcopy(incoming), "CONFIG.generation": f"generation-{len(self.starts)}"}
         self.is_engine_ready = True
 
     async def stop_for_configuration(self):
@@ -114,7 +117,7 @@ class Acquisition:
     def handle_get_status(self, query):
         return AcquisitionStatusResult(self.connected, self.streaming)
 
-    def handle_stop_and_drain(self):
+    async def handle_stop_and_drain(self):
         self.log.append(("drain", self.engine.generation))
         self.streaming = False
         receipt = StreamDrainReceipt(self.engine.generation, self.engine.applied_revisions["acquisition"],
@@ -126,10 +129,10 @@ class Acquisition:
         self.connected = self.streaming = False
         self.cursor = 0
 
-    def handle_connect(self, command):
+    async def handle_connect(self, command, *, prepare_processing=True):
         self.connected = True
 
-    def handle_start_stream(self, command):
+    async def handle_start_stream(self, command, *, prepare_processing=True):
         self.starts.append((self.engine.applied_revisions["acquisition"], self.cursor))
         self.log.append(("start_stream", self.engine.applied_revisions["acquisition"], self.cursor))
         self.streaming = True
@@ -141,10 +144,10 @@ class Stimulation:
     is_active = False
     process_alive = False
 
-    def handle_start_stimulation(self, command, *, settings_snapshot=None):
+    async def handle_start_stimulation(self, command, *, settings_snapshot=None):
         self.is_active = self.process_alive = True
 
-    def handle_stop_stimulation(self, command):
+    async def handle_stop_stimulation(self, command):
         self.is_active = self.process_alive = False
 
 
@@ -154,7 +157,7 @@ class Commands:
         self.settle_failure = None
         self.restores = []
 
-    def request(self, event_type, payload=None, **kwargs):
+    async def request(self, event_type, payload=None, **kwargs):
         revision = self.engine.applied_revisions["acquisition"]
         self.log.append((event_type.name, revision))
         identity = {"generation": self.engine.generation, "acquisition_revision": revision,
@@ -187,7 +190,7 @@ class Commands:
 def harness(tmp_path, monkeypatch, actuation_host):
     monkeypatch.setenv("OMNIBCI_PLUGIN_DIR", str(tmp_path / "no-user-plugins"))
 
-    def create(*, actuation=False):
+    def create():
         profiles = ConfigurationService(TomlConfigurationRepository(tmp_path / "profiles"),
                                         CatalogConfigurationAdapter())
         previous = accept_profiles(profiles, [
@@ -218,9 +221,7 @@ def harness(tmp_path, monkeypatch, actuation_host):
             return SimpleNamespace(data={"generation": snapshot["CONFIG.generation"], "engine_revision": None,
                 "module_revision": snapshot["CONFIG.module_revisions"]["actuation"], "paused": True,
                 "execution_complete": True, "outputs_settled": True})
-        output_commands.request.side_effect = settle
-        if actuation:
-            owner._start(profiles.materialize(profiles.selected_configuration(("actuation",))))
+        output_commands.request = AsyncMock(side_effect=settle)
         executor = RuntimeApplyCoordinator(engine, profiles, acquisition, Stimulation(), commands,
                                            actuation=owner, repository=profiles.repository)
         runtime = RuntimeConfigurationService(profiles, engine, executor=executor, actuation=owner)
@@ -233,7 +234,10 @@ def harness(tmp_path, monkeypatch, actuation_host):
         assert plan.strategy == "rebuild"
         return SimpleNamespace(engine=engine, profiles=profiles, previous=previous, plan=plan,
                                acquisition=acquisition, commands=commands,
-                               runtime=runtime, log=log, module="acquisition")
+                               runtime=runtime, log=log, module="acquisition",
+                               start_actuation=lambda: owner.start(
+                                   profiles.materialize(profiles.selected_configuration(("actuation",)))
+                               ))
 
     return create
 
@@ -292,7 +296,9 @@ async def test_idle_selection_rechecks_unreleased_resources_before_persistence(h
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owned_unready", [False, True])
 async def test_idle_effector_validation_uses_owned_resources_not_history(harness, monkeypatch, owned_unready):
-    h = harness(actuation=owned_unready)
+    h = harness()
+    if owned_unready:
+        await h.start_actuation()
     h.engine.is_engine_ready = False
     h.engine.owned_unready = owned_unready
     h.module = "actuation"
@@ -386,8 +392,9 @@ async def test_inactive_selection_acknowledgement_failure_restores_or_quarantine
     before = deepcopy(h.engine.applied_snapshot)
 
     def acknowledge(snapshot, *, modules=None):
-        h.engine.applied_snapshot = merge_module_settings(h.engine.applied_snapshot, snapshot, modules)
-        if restoration_fails or snapshot["CONFIG.module_revisions"]["acquisition"] == h.plan.target_revisions["acquisition"]:
+        incoming = snapshot.to_dict() if isinstance(snapshot, PreparedModuleConfig) else snapshot
+        h.engine.applied_snapshot = merge_module_settings(h.engine.applied_snapshot, incoming, modules)
+        if restoration_fails or incoming["CONFIG.module_revisions"]["acquisition"] == h.plan.target_revisions["acquisition"]:
             raise RuntimeError("Runtime configuration acknowledgement failed")
 
     h.engine.acknowledge_configuration = acknowledge
@@ -413,7 +420,8 @@ def assert_quarantined(harness):
 
 @pytest.mark.asyncio
 async def test_acquisition_start_failure_rolls_back_without_recreating_active_outputs(harness):
-    h = harness(actuation=True)
+    h = harness()
+    await h.start_actuation()
     h.engine.start_failure = h.plan.target_revisions[h.module]
     operation = await apply(h)
     assert operation["status"] == "failed"
@@ -443,7 +451,8 @@ async def test_failed_artifact_preparation_preserves_the_running_source(harness,
 
 @pytest.mark.asyncio
 async def test_engine_rebuild_preserves_actuation_without_sending_settlement(harness):
-    h = harness(actuation=True)
+    h = harness()
+    await h.start_actuation()
     owner = h.runtime.actuation
     previous = owner.owner_identity()
     settings = {**h.previous.settings(), "debug": True}
@@ -451,7 +460,7 @@ async def test_engine_rebuild_preserves_actuation_without_sending_settlement(har
     operation = await apply(h)
     assert operation["status"] == "succeeded", operation
     assert owner.owner_identity() == previous and owner.is_active
-    owner._command_results.request.assert_not_called()
+    owner._command_results.request.assert_not_awaited()
     assert h.acquisition.streaming
 
 
@@ -539,7 +548,8 @@ async def test_unknown_stream_start_never_rolls_back_or_rewinds(harness):
 
 @pytest.mark.asyncio
 async def test_acquisition_persistence_failure_rolls_back_without_settling_outputs(harness, monkeypatch):
-    h = harness(actuation=True)
+    h = harness()
+    await h.start_actuation()
     h.commands.settle_failure = h.plan.target_revisions[h.module]
 
     def fail_save(*args, **kwargs):

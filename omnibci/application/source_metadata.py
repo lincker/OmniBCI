@@ -1,8 +1,15 @@
 """Host metadata projection; plugin signal layouts contain no connection identity."""
 from copy import deepcopy
+from typing import Literal, TypeIs
 
 from omnibci.domain.ports.acquisition import SourceObservation
 from omnibci.domain.signal_info import SignalInfo, fingerprint, integer, name, record
+
+_AcquisitionProvenance = Literal["device-reported", "file-reported", "protocol-defined", "user-declared"]
+
+
+def _is_provenance(value: object) -> TypeIs[_AcquisitionProvenance]:
+    return value in ("device-reported", "file-reported", "protocol-defined", "user-declared")
 
 
 def source_descriptor(observation: SourceObservation, *, source_id: str, connection_id: str) -> dict | None:
@@ -24,8 +31,12 @@ def descriptor_layout(value: dict) -> SignalInfo:
     name(data.get("source_id"), "source_id")
     name(data.get("connection_id"), "connection_id")
     info = SignalInfo.from_dict({key: data.get(key) for key in ("sample_rate", "channels")})
+    native_event = name(data.get("native_event"), "native_event")
+    provenance = data.get("provenance")
+    if not _is_provenance(provenance):
+        raise ValueError("Invalid acquisition provenance")
     SourceObservation(native_text="", signal_info=info,
-                      native_event=data.get("native_event"), provenance=data.get("provenance"))
+                      native_event=native_event, provenance=provenance)
     expected = {
         "trigger_row_index": info.signal_channel_count,
         "signal_channel_count": info.signal_channel_count,

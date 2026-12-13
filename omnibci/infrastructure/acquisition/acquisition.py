@@ -9,7 +9,7 @@ import logging
 import time
 from uuid import uuid4
 from enum import Enum
-from queue import Empty, Full
+from queue import Empty
 from typing import Optional, Protocol
 
 from omnibci.application.command_contracts import command_contract
@@ -18,18 +18,19 @@ from omnibci.application.events import (
     CommandFailureKind,
     CommandRequest,
     CommandResult,
-    ProcessingInputStart,
     SignalPreparationReceipt,
     StreamBarrier,
-    StreamDrainReceipt,
 )
-from omnibci.application.source_metadata import source_descriptor, source_fingerprint
 from omnibci.domain.ports.acquisition import SignalSource, SourceCheckpoint, SourceChunk, SourceObservation
 from omnibci.domain.signal import SignalChunk
-from omnibci.domain.signal_info import SignalInfo
 from omnibci.application.acquisition_preview import PreviewSelection
+from omnibci.infrastructure.acquisition.metadata_inspector import (
+    AcquisitionCommandRejected as AcquisitionCommandRejected,
+    MetadataInspector,
+)
 from omnibci.infrastructure.acquisition.preprocessing import ChunkPreprocessor, TriggerEdgePreprocessor
 from omnibci.infrastructure.acquisition.preview_capture import PreviewCapture
+from omnibci.infrastructure.acquisition.processing_attachment import ProcessingAttachmentController
 from omnibci.shared.events import Event, EventType
 
 logger = logging.getLogger(__name__)
@@ -63,14 +64,6 @@ class AcquisitionCommand(Enum):
     attach_processing = 'attach processing input'
     detach_processing = 'detach processing input'
     flush_processing_queue = 'flush processing queue'
-
-
-class AcquisitionCommandRejected(RuntimeError):
-    """A control command was valid but could not be applied in current state."""
-
-    def __init__(self, code: str, message: str) -> None:
-        self.code = code
-        super().__init__(message)
 
 
 _COMMAND_RESULT_NAMES = {
@@ -142,21 +135,69 @@ class AcquisitionRuntime:
         self._stop_event = stop_event
         self.source_id = source_id
         self.processing_active = processing_active
-        self._processing_receipt = None
-        self._processing_failed = False
         self.generation = generation
         self.acquisition_revision = acquisition_revision
         self.engine_revision = engine_revision
         self._runtime_counters = runtime_counters
         self._last_sequence = runtime_counters[2] if runtime_counters is not None else -1
-        self._last_processing_sequence = self._last_sequence
         self.stream_chunk_count = 0
         self.stream_sample_count = 0
         self._stream_sample_dtype: np.dtype | None = None
         self._fetch_failure: str | None = None
         self.preview = PreviewCapture(preview_queue)
-        self._clear_metadata()
+        self.metadata = MetadataInspector(
+            lambda: self.data_source,
+            source_id_provider=lambda: self.source_id,
+            provenance_provider=lambda: self._provenance,
+            connection_id_provider=lambda: self.connection_id,
+        )
+        self.processing = ProcessingAttachmentController(
+            data_manager_provider=lambda: self.data_manager,
+            event_bus_provider=lambda: self.event_bus,
+            processing_active_provider=lambda: self.processing_active,
+            emit_result=self._emit_command_result,
+            stop_requested=self._stop_requested,
+            generation_provider=lambda: self.generation,
+            acquisition_revision_provider=lambda: self.acquisition_revision,
+            engine_revision_provider=lambda: self.engine_revision,
+            initial_sequence=self._last_sequence,
+            barrier_timeout_s=lambda: self.BARRIER_ENQUEUE_TIMEOUT_S,
+            flush_timeout_s=lambda: self.FLUSH_ENQUEUE_TIMEOUT_S,
+            barrier_poll_s=lambda: self._BARRIER_POLL_S,
+        )
         self.connection_id = None
+
+    @property
+    def _observation(self) -> SourceObservation | None:
+        return self.metadata.observation
+
+    @_observation.setter
+    def _observation(self, value: SourceObservation | None) -> None:
+        self.metadata.observation = value
+
+    @property
+    def _processing_receipt(self) -> SignalPreparationReceipt | None:
+        return self.processing.receipt
+
+    @_processing_receipt.setter
+    def _processing_receipt(self, value: SignalPreparationReceipt | None) -> None:
+        self.processing.receipt = value
+
+    @property
+    def _processing_failed(self) -> bool:
+        return self.processing.failed
+
+    @_processing_failed.setter
+    def _processing_failed(self, value: bool) -> None:
+        self.processing.failed = value
+
+    @property
+    def _last_processing_sequence(self) -> int:
+        return self.processing.last_processing_sequence
+
+    @_last_processing_sequence.setter
+    def _last_processing_sequence(self, value: int) -> None:
+        self.processing.last_processing_sequence = value
 
     def run(self) -> None:
         asyncio.run(self.serve())
@@ -177,17 +218,7 @@ class AcquisitionRuntime:
         return self.should_exit or (self._stop_event is not None and self._stop_event.is_set())
 
     async def _put_terminal_barrier(self, barrier: StreamBarrier, *, timeout_s: float | None = None) -> None:
-        """Give a terminal FIFO barrier a bounded async wait after production stops."""
-        budget = self.BARRIER_ENQUEUE_TIMEOUT_S if timeout_s is None else timeout_s
-        deadline = time.monotonic() + budget
-        while True:
-            try:
-                self.data_manager.put_data(barrier)
-                return
-            except Full:
-                if self._stop_requested() or time.monotonic() >= deadline:
-                    raise
-                await asyncio.sleep(min(self._BARRIER_POLL_S, max(0.0, deadline - time.monotonic())))
+        await self.processing.put_terminal_barrier(barrier, timeout_s=timeout_s)
 
     def _supports_blocking_get(self) -> bool:
         try:
@@ -293,28 +324,8 @@ class AcquisitionRuntime:
                 await handler()
             if command is AcquisitionCommand.stop_and_drain:
                 self._require_healthy_stream()
-                if self._processing_failed:
-                    raise AcquisitionCommandRejected(
-                        "PROCESSING_INPUT_FAILED", "Processing input failed; drain was not confirmed",
-                    )
-                if self.processing_active is not None and not self.processing_active.is_set():
-                    data = StreamDrainReceipt(
-                        generation=self.generation, acquisition_revision=self.acquisition_revision,
-                        engine_revision=self.engine_revision, last_sequence=self._last_sequence,
-                        completed_trials=0, interrupted_epoch=False,
-                    ).to_dict()
-                    self._emit_command_result(request, command, ok=True, data=data)
-                    return
-                try:
-                    await self._put_terminal_barrier(StreamBarrier(
-                        request.command_id, self.generation, self.acquisition_revision,
-                        self._last_processing_sequence, engine_revision=self.engine_revision,
-                        input_id=self._processing_receipt.input_id if self._processing_receipt else None,
-                    ))
-                except Full:
-                    self._fail_processing_input("Processing input queue is full; drain was not confirmed")
-                    raise
-                # The processor alone can confirm consumption of prior data.
+                await self.processing.stop_and_drain(request, last_sequence=self._last_sequence)
+                # When attached, the processor alone can confirm consumption of prior data.
                 return
         except asyncio.CancelledError:
             self._emit_state()
@@ -573,157 +584,42 @@ class AcquisitionRuntime:
         refresh = isinstance(payload, dict) and payload.get("refresh") is True
         if self.fetch_task is not None and self.fetch_task.done():
             await self._join_finished_source()
-        if self._streaming or self.fetch_task is not None:
-            if self._observation is not None and not refresh:
-                return self._metadata_response()
-            raise AcquisitionCommandRejected("METADATA_REQUIRES_STOP", "Stop the stream before reading source metadata")
-        if self._observation is None or refresh:
-            self._clear_metadata()
-            try:
-                signal_info = None
-                layout_error = None
-                try:
-                    observed = await asyncio.wait_for(self.data_source.observe(), timeout=3.0)
-                except TimeoutError as exc:
-                    raise AcquisitionCommandRejected("SOURCE_METADATA_TIMEOUT", "Source metadata request timed out") from exc
-                except (ValueError, NotImplementedError) as exc:
-                    layout_error = str(exc).strip()[:4096] or "Invalid source layout"
-                else:
-                    if not isinstance(observed, SignalInfo):
-                        raise ValueError("Source observe() must return a SignalInfo")
-                    signal_info = observed
-                try:
-                    native_text = self.data_source.native_metadata()
-                except Exception:
-                    logger.warning(
-                        "Failed to read optional diagnostic text from source %s",
-                        self.source_id,
-                        exc_info=True,
-                    )
-                    native_text = ""
-                self._observation = SourceObservation(
-                    native_text=native_text,
-                    signal_info=signal_info,
-                    native_event=self.data_source.trigger_mode,
-                    provenance=self._provenance,
-                    layout_error=layout_error,
-                )
-            finally:
-                if self._processing_receipt is not None:
-                    descriptor = self._metadata_response()["descriptor"] if self._observation is not None else None
-                    if descriptor is None or source_fingerprint(descriptor) != self._processing_receipt.source_fingerprint:
-                        self._fail_processing_input("Source observation changed or failed; prepare processing again")
-        return self._metadata_response()
+        return await self.metadata.inspect(
+            connected=self._connected,
+            streaming=self._streaming,
+            fetch_active=self.fetch_task is not None,
+            refresh=refresh,
+            on_refresh_complete=lambda: self.processing.verify_observation(self.metadata.descriptor),
+        )
 
     def _clear_metadata(self) -> None:
-        self._observation = None
+        self.metadata.clear()
 
     def _metadata_response(self):
-        observation = self._observation
-        return {
-            "source_id": self.source_id,
-            "connection_id": self.connection_id,
-            "metadata": observation.native_text,
-            "descriptor": source_descriptor(observation, source_id=self.source_id, connection_id=self.connection_id),
-            "descriptor_error": observation.layout_error,
-        }
+        return self.metadata.response()
 
     def _validate_signal_receipt(self, value) -> SignalPreparationReceipt:
-        receipt = SignalPreparationReceipt.from_value(value)
-        expected = {
-            "generation": self.generation, "acquisition_revision": self.acquisition_revision,
-            "engine_revision": self.engine_revision, "connection_id": self.connection_id,
-            "source_fingerprint": source_fingerprint(self._metadata_response()["descriptor"])
-                if self._observation and self._observation.signal_info else None,
-        }
-        if (self._observation is None or self._observation.signal_info is None
-                or any(getattr(receipt, key) != value for key, value in expected.items())):
-            raise AcquisitionCommandRejected("SIGNAL_NOT_PREPARED", "Prepare the signal mapping for this source connection before attaching processing")
-        return receipt
+        return self.processing.validate_signal_receipt(
+            value,
+            connection_id=self.connection_id,
+            observation=self.metadata.observation,
+            descriptor_provider=self.metadata.descriptor,
+        )
 
     def _attach_processing_command(self, request):
-        if request is None:
-            return
-        receipt = None
-        try:
-            if self.processing_active is None:
-                raise ValueError("Processing input control is unavailable")
-            receipt = self._validate_signal_receipt(request.payload)
-            if self.processing_active.is_set():
-                raise ValueError("Detach the previous processing input before replacing it")
-            # This command and fetch() run on the same event loop. No await
-            # separates the FIFO marker, local identity and delivery gate.
-            self.data_manager.put_data(ProcessingInputStart(request.command_id, receipt, self._last_sequence))
-            self._last_processing_sequence = self._last_sequence
-            self._processing_receipt = receipt
-            self._processing_failed = False
-            self.processing_active.set()
-        except Full:
-            self._fail_processing_input("Processing input queue is full", receipt=receipt)
-            self._emit_command_result(request, AcquisitionCommand.attach_processing, ok=False,
-                                      message="Processing input queue is full; its boundary was not confirmed",
-                                      error_code="PROCESSING_INPUT_QUEUE_FULL",
-                                      failure_kind=CommandFailureKind.EXECUTION_FAILED)
-        except Exception as exc:
-            self._emit_command_result(request, AcquisitionCommand.attach_processing, ok=False, message=str(exc),
-                                      error_code="PROCESSING_INPUT_REJECTED",
-                                      failure_kind=CommandFailureKind.REJECTED)
+        self.processing.attach(
+            request,
+            last_sequence=self._last_sequence,
+            connection_id=self.connection_id,
+            observation=self.metadata.observation,
+            descriptor_provider=self.metadata.descriptor,
+        )
 
     async def _detach_processing_command(self, request):
-        if request is None:
-            return
-        try:
-            if self.processing_active is None:
-                raise ValueError("Processing input control is unavailable")
-            payload = request.payload
-            expected = {"generation": self.generation, "engine_revision": self.engine_revision,
-                        "expected_revision": self.acquisition_revision}
-            if not isinstance(payload, dict) or any(payload.get(key) != value for key, value in expected.items()):
-                raise ValueError("Processing input belongs to another acquisition runtime")
-            if self._processing_failed and payload.get("drain", True):
-                raise ValueError("Processing input failed; drain was not confirmed")
-            # Close producer admission synchronously before any await so fetch()
-            # cannot enqueue further chunks ahead of the detach barrier.
-            attached = self.processing_active.is_set()
-            receipt = self._processing_receipt
-            self.processing_active.clear()
-            self._processing_receipt = None
-            if (attached or receipt is not None) and payload.get("drain", True):
-                await self._put_terminal_barrier(StreamBarrier(
-                    request.command_id, self.generation, self.acquisition_revision,
-                    self._last_processing_sequence, engine_revision=self.engine_revision,
-                    command=EventType.DetachProcessingInput.name,
-                    input_id=receipt.input_id if receipt else None,
-                ))
-            else:
-                data = StreamDrainReceipt(self.generation, self.acquisition_revision,
-                                          self._last_sequence, 0, False,
-                                          engine_revision=self.engine_revision).to_dict()
-                self._emit_command_result(request, AcquisitionCommand.detach_processing, ok=True, data=data)
-        except Full:
-            self._fail_processing_input("Processing input queue is full", receipt=receipt)
-            self._emit_command_result(request, AcquisitionCommand.detach_processing, ok=False,
-                                      message="Processing input queue is full; its boundary was not confirmed",
-                                      error_code="PROCESSING_INPUT_QUEUE_FULL",
-                                      failure_kind=CommandFailureKind.EXECUTION_FAILED)
-        except Exception as exc:
-            self._emit_command_result(request, AcquisitionCommand.detach_processing, ok=False, message=str(exc),
-                                      error_code="PROCESSING_INPUT_REJECTED",
-                                      failure_kind=CommandFailureKind.REJECTED)
+        await self.processing.detach(request, last_sequence=self._last_sequence)
 
     async def _flush_processing_queue(self, token) -> None:
-        """Emit a FIFO cleanup sentinel after closing producer admission on this loop."""
-        if self.processing_active is not None:
-            self.processing_active.clear()
-        self._processing_receipt = None
-        try:
-            await self._put_terminal_barrier(StreamBarrier(
-                token, self.generation, self.acquisition_revision,
-                self._last_processing_sequence, engine_revision=self.engine_revision,
-                command="FlushProcessingQueue",
-            ), timeout_s=self.FLUSH_ENQUEUE_TIMEOUT_S)
-        except Full:
-            logger.warning("Timed out enqueuing processing queue flush sentinel")
+        await self.processing.flush_queue(token)
 
     async def fetch(self) -> None:
         self.stream_chunk_count = 0
@@ -749,7 +645,7 @@ class AcquisitionRuntime:
                         f"Source sample dtype changed mid-stream from {self._stream_sample_dtype} "
                         f"to {source_chunk.samples.dtype}"
                     )
-                info = self._observation.signal_info if self._observation is not None else None
+                info = self.metadata.signal_info()
                 if info is not None and source_chunk.samples.shape[0] != info.signal_channel_count:
                     raise ValueError("Source rows do not match the observed signal layout")
                 chunk = SignalChunk(
@@ -761,19 +657,17 @@ class AcquisitionRuntime:
                     chunk = preprocessor.process(chunk)
                 if self._runtime_counters is not None:
                     self._runtime_counters[2] = chunk.sequence_id
-                if not self._processing_failed:
-                    try:
-                        if self.data_manager.put_data(chunk) is not False:
-                            self._last_processing_sequence = chunk.sequence_id
-                    except Full:
-                        self._fail_processing_input("Processing input queue is full")
+                self.processing.deliver_chunk(chunk)
                 self._last_sequence = chunk.sequence_id
                 self.stream_chunk_count += 1
                 self.stream_sample_count += source_chunk.samples.shape[1]
                 try:
                     if self.preview.active and read_identity == self._preview_identity():
-                        self.preview.offer(chunk, read_identity, descriptor=(
-                            self._metadata_response()["descriptor"] if self._observation is not None else None))
+                        self.preview.offer(
+                            chunk,
+                            read_identity,
+                            descriptor=self.metadata.descriptor(),
+                        )
                 except Exception:
                     self.preview.finish("preview_error")
                     logger.exception("Acquisition preview failed; the signal stream is unaffected")
@@ -837,33 +731,10 @@ class AcquisitionRuntime:
                 self._emit_state()
 
     async def _publish_source_boundary(self, *, detach=False):
-        """End the old stream in FIFO order without waiting for its consumer."""
-        if self.processing_active is not None and self.processing_active.is_set():
-            if detach:
-                self.processing_active.clear()
-            try:
-                await self._put_terminal_barrier(StreamBarrier(
-                    None, self.generation, self.acquisition_revision, self._last_processing_sequence,
-                    engine_revision=self.engine_revision,
-                    command=EventType.DetachProcessingInput.name if detach else EventType.StopAndDrain.name,
-                    input_id=self._processing_receipt.input_id if self._processing_receipt else None,
-                ))
-            except Full:
-                self._fail_processing_input("Processing input queue is full; stream boundary was not confirmed")
+        await self.processing.publish_source_boundary(detach=detach)
 
     def _fail_processing_input(self, reason, *, receipt=None):
-        receipt = self._processing_receipt if receipt is None else receipt
-        if self.processing_active is not None:
-            self.processing_active.clear()
-        self._processing_failed = True
-        self._processing_receipt = None
-        logger.error("Processing input disabled: %s", reason)
-        if self.event_bus is not None:
-            self.event_bus.put_event(Event(EventType.ProcessingInputFault, {
-                "generation": self.generation, "engine_revision": self.engine_revision,
-                "acquisition_revision": self.acquisition_revision,
-                "input_id": receipt.input_id if receipt else None, "reason": reason,
-            }))
+        self.processing.fail(reason, receipt=receipt)
 
     def _emit_state(self) -> None:
         """Publish lifecycle results owned by this runtime."""

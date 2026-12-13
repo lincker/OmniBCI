@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Set as AbstractSet
 from datetime import datetime
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -81,7 +82,7 @@ def _object_data(value: dict, name: str) -> dict:
     return _copy_data(value, name)
 
 
-def _fields(data: dict, required: set[str], optional: set[str] = frozenset()) -> None:
+def _fields(data: dict, required: AbstractSet[str], optional: AbstractSet[str] = frozenset()) -> None:
     if not isinstance(data, dict) or set(data) - required - optional or required - set(data):
         raise PluginProfileValidationError("Document has missing or unknown fields")
 

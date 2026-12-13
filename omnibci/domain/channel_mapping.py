@@ -169,8 +169,8 @@ def compile_processing_plan(
         ChannelBinding(channel.name, source_channel_index=channel.index)
         for channel in descriptor.channels
     )
-    channels = []
-    indices = []
+    channels: list[ChannelDescriptor] = []
+    indices: list[int] = []
     for binding in requested:
         if binding.source_channel_index is not None:
             if binding.source_channel_index >= descriptor.signal_channel_count:
@@ -188,6 +188,8 @@ def compile_processing_plan(
             raise ValueError(f"{channel.signal_type} channel cannot be mapped: {channel.channel_id}")
         if binding.signal_type is not None and channel.signal_type not in {"unknown", binding.signal_type}:
             raise ValueError(f"Declared type conflicts with acquisition channel {channel.channel_id}: {channel.signal_type}")
+        if channel.index is None:
+            raise ValueError(f"Channel {channel.name} has no assigned index")
         indices.append(channel.index)
         channels.append(replace(channel, index=len(channels), name=binding.name,
                                 signal_type=binding.signal_type or channel.signal_type,

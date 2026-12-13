@@ -74,7 +74,7 @@ async def test_failed_renderer_stop_still_stops_engine_and_resume_preserves_ipc(
     runtime = IpcRuntime()
     runtime.start()
     engine = SimpleNamespace(admission=RuntimeAdmission(), shutdown=AsyncMock())
-    stimulation = SimpleNamespace(stop=Mock(side_effect=[RuntimeError("renderer still active"), None]))
+    stimulation = SimpleNamespace(stop=AsyncMock(side_effect=[RuntimeError("renderer still active"), None]))
     actuation = SimpleNamespace(stop=AsyncMock())
     service = ServerShutdownService(engine=engine, configuration=None, stimulation=stimulation, actuation=actuation)
     try:
@@ -82,7 +82,7 @@ async def test_failed_renderer_stop_still_stops_engine_and_resume_preserves_ipc(
         actuation.stop.assert_awaited_once()
         assert engine.shutdown.await_count == 1 and runtime.is_ready
         service.resume()
-        assert runtime.is_ready and stimulation.stop.call_count == 1
+        assert runtime.is_ready and stimulation.stop.await_count == 1
         assert await service.prepare() == [] and runtime.is_ready
     finally:
         runtime.stop()

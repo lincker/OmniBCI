@@ -2,7 +2,7 @@
 import type { AcquisitionStatus, ActuationStatus, EngineStatus, StimulationStatus } from "../api/client";
 import type { ConfigurationModule, ModuleActivation, PluginProfile, PluginSelection } from "../api/plugin-config";
 import type { ModuleConfigurationRequest, RuntimeStatus } from "../api/runtime-config";
-import type { ProcessingInput } from "../api/signal-config";
+import type { ProcessingInput, SignalConfiguration } from "../api/signal-config";
 import type { Translate, TranslationKey } from "../i18n";
 import { schemaErrors, type ConfigurationSchema } from "./schema-validation";
 import { processingInputErrors } from "./processing-input";
@@ -84,6 +84,28 @@ export function recordingPathMissing(
   return (
     source?.selection.package_id === "omnibci.file_reader" &&
     !(typeof source.parameters.data_file_path === "string" && source.parameters.data_file_path.trim())
+  );
+}
+
+/** Verify that a signal readiness receipt matches the active generation, connection, and revisions. */
+export function signalReadinessMatches(
+  signal: SignalConfiguration | null | undefined,
+  expected: {
+    generation: string;
+    connectionId: string;
+    acquisitionRevision: string;
+    processingRevision: string;
+  },
+): boolean {
+  const receipt = signal?.readiness?.receipt;
+  return Boolean(
+    signal?.readiness?.ready
+    && !signal.source_error
+    && receipt
+    && receipt.generation === expected.generation
+    && receipt.connection_id === expected.connectionId
+    && receipt.acquisition_revision === expected.acquisitionRevision
+    && receipt.processing_revision === expected.processingRevision,
   );
 }
 

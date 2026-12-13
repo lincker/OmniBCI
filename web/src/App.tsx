@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef, type ReactNode } from "react";
-import { api, errorMessage } from "./api/client";
+import { errorMessage } from "./api/client";
 import { configurationModules, type ConfigurationModule } from "./api/plugin-config";
 import { ConsoleProvider } from "./app/ConsoleProvider";
 import { formatHashRoute, parseHashRoute, type RouteState, type SettingsPageId, type WorkspaceSpace } from "./app/routes";
@@ -82,6 +82,8 @@ export default function App({
     status: snapshot?.runtime ?? null,
     error: snapshotError ? errorMessage(snapshotError) : null,
     refresh: async () => (await feed.refreshRuntimeSnapshot())?.runtime ?? null,
+    observationSeq: feed.runtimeObservationSeq,
+    markWriteStart: feed.markRuntimeWriteStart,
   };
   const projectedAcquisition = {
     data: snapshot?.acquisition ?? null,
@@ -109,12 +111,11 @@ export default function App({
       refresh: async () => (await feed.refreshRuntimeSnapshot())?.signal ?? null,
     },
   };
-  const engine = useProjectedStatus(api.engineStatus, projectedEngine);
+  const engine = useProjectedStatus(projectedEngine);
   const runtime = useRuntimeConfiguration(projectedRuntime);
   const current = useCurrentConfiguration(runtime.status?.accepted, runtime.completedRestorations);
-  const acquisition = useAcquisition(runtime, engine.refresh, current, projectedAcquisition);
+  const acquisition = useAcquisition(runtime, current, projectedAcquisition);
   const runtimeControls = useRuntimeControls(runtime, current, acquisition, engine, {
-    stimulationStatus: feed.stimulationStatus,
     actuationFault: feed.actuationFault,
     actuationState: feed.actuationState,
     refreshSnapshot: feed.refreshRuntimeSnapshot,

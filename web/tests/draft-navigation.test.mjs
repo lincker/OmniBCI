@@ -95,7 +95,7 @@ async function withApp(action, { desktopMode = false, applying = false, connecte
   const originalSnapshot = api.runtimeSnapshot;
   const originalModule = pluginConfigApi.module;
   pluginConfigApi.module = async (module) => moduleConfiguration().modules[module];
-  const listeners = new Map(), editorStates = [], resultSubscriptions = [];
+  const listeners = new Map(), editorStates = [], resultSubscriptions = [], resultListeners = [];
   const location = { hash: "#acquisition", protocol: "http:", host: "localhost" };
   const localStorage = { getItem: () => null, setItem: () => {} };
   const state = { running: false, accepted: revisionMap(null), applied: null, generation: null, recovery: {},
@@ -123,13 +123,20 @@ async function withApp(action, { desktopMode = false, applying = false, connecte
   }
   if (desktopMode) {
     desktop.setDesktopConnection({ id: "server", kind: "owned", status: "ready" });
-    window.omnibciDesktop = { subscribeResults: (id) => { resultSubscriptions.push(id); return () => {}; }, setEditorState: (value) => editorStates.push(value) };
+    window.omnibciDesktop = {
+      subscribeResults: (id, listener) => {
+        resultSubscriptions.push(id);
+        if (listener) resultListeners.push(listener);
+        return () => {};
+      },
+      setEditorState: (value) => editorStates.push(value),
+    };
   }
   const focusEvents = [];
   const heading = { setAttribute: (name, value) => { heading[name] = value; }, focus: () => focusEvents.push(location.hash) };
   const content = { querySelector: () => heading, focus: () => focusEvents.push("main") };
   const h = harness(App, { connected }, (tree) => { elements(tree).find((item) => item.type === "main").ref.current = content; });
-  try { await h.settle(); await action({ h, listeners, editorStates, state, focusEvents, heading, resultSubscriptions }); }
+  try { await h.settle(); await action({ h, listeners, editorStates, state, focusEvents, heading, resultSubscriptions, resultListeners }); }
   finally { h.dispose(); runtimeConfigApi.status = originalStatus; api.runtimeSnapshot = originalSnapshot; pluginConfigApi.module = originalModule; Object.assign(globalThis, original); }
 }
 
@@ -294,7 +301,7 @@ const currentRequest = () => ({ settings: {}, expected_revision: "rev-1", bindin
   slot: "acquisition.source", selection: currentSource.selection, parameters: {},
 }] });
 
-async function withSharedAcquisition(action) {
+async function withSharedAcquisition(action, options = {}) {
   const original = { ...api }, originalRuntime = { ...runtimeConfigApi };
   const source = { connected: false, streaming: false, connection_id: null }, calls = [];
   const server = { status: async () => ({ ...source }) };
@@ -317,7 +324,7 @@ async function withSharedAcquisition(action) {
     };
   };
   try {
-    await withApp(async ({ h, state, listeners }) => {
+    await withApp(async ({ h, state, listeners, resultListeners }) => {
       engineState = state;
       Object.assign(state, { running: true, generation: "engine-1", accepted: revisionMap("rev-1"), applied: revisionMap("rev-1") });
       pluginConfigApi.module = async (module) => moduleConfiguration({ revision: "rev-1", bindings: [{ slot: "acquisition.source",
@@ -338,8 +345,8 @@ async function withSharedAcquisition(action) {
       api.acqStreamStop = async () => { calls.push("stop"); source.streaming = false; };
       const controller = () => consoleCtx(h).acquisition;
       await controller().refresh(); await h.settle();
-      await action({ h, source, calls, controller, server, state, listeners });
-    }, { keepRuntimeSnapshot: true });
+      await action({ h, source, calls, controller, server, state, listeners, resultListeners });
+    }, { keepRuntimeSnapshot: true, ...options });
   } finally { Object.assign(api, original); Object.assign(runtimeConfigApi, originalRuntime); }
 }
 
@@ -422,6 +429,34 @@ for (const unavailable of [false, true]) test(`Disconnect rejects a changed or u
     assert.deepEqual(calls, ["connect"]);
     assert.match(controller().disconnect.error, unavailable ? /status is unavailable/ : /connection changed/);
   });
+});
+
+test("Disconnect rejects instead of acting on stale cached connection when WebSocket reconnects during status check", async () => {
+  await withSharedAcquisition(async ({ h, source, calls, controller, server, resultListeners }) => {
+    api.results = async () => ({ generation: "engine-1", trials: [] });
+    await controller().connect.run(currentRequest()); await h.settle();
+    assert.equal(controller().data.connection_id, "source-1");
+    const heldCheck = Promise.withResolvers();
+    let checkStarted = false;
+    server.status = () => {
+      if (!checkStarted) {
+        checkStarted = true;
+        return heldCheck.promise;
+      }
+      return Promise.resolve({ connected: true, streaming: false, connection_id: "source-2" });
+    };
+    const disconnecting = controller().disconnect.run();
+    await h.settle();
+    assert.equal(checkStarted, true);
+    // Fire a real results-socket open event to advance the snapshot epoch while Disconnect's GET is in flight.
+    source.connection_id = "source-2";
+    resultListeners.at(-1)({ type: "open" });
+    heldCheck.resolve({ connected: true, streaming: false, connection_id: "source-2" });
+    await disconnecting;
+    await h.settle();
+    assert.deepEqual(calls, ["connect"], "Disconnect must not be sent against the replacement connection");
+    assert.match(controller().disconnect.error, /status is unavailable/);
+  }, { desktopMode: true });
 });
 
 test("module stop ownership survives navigation and rejects duplicate Stop", async () => {

@@ -4,12 +4,14 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import asdict
+import inspect
 import logging
 from threading import Lock
 from typing import Any, Callable
 
 from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
 from omnibci.application.queries.engine_queries import GetEngineStatusQuery
+from omnibci.application.services.acquisition_service import AcquisitionObservation
 
 logger = logging.getLogger(__name__)
 
@@ -62,31 +64,124 @@ class RuntimeStateProjection:
         with self._refresh_lock:
             return self._revision
 
-    def _collect_state(self) -> dict[str, Any]:
-        engine_status = asdict(self._engine.handle_get_status(GetEngineStatusQuery()))
-        engine_ready = bool(self._engine.is_engine_ready)
-        acquisition_status = asdict(self._acquisition.handle_get_status(GetAcquisitionStatusQuery()))
-        stimulation_status = self._stimulation.status(engine_ready)
-        actuation_status = self._actuation.status(engine_ready)
-        runtime_status = (
-            self._runtime_configuration.status()
-            if self._runtime_configuration is not None
-            else None
+    @staticmethod
+    def _acquisition_changed(before, after) -> bool:
+        return (
+            before.connected != after.connected
+            or before.connection_id != after.connection_id
+            or before.invalidation_epoch != after.invalidation_epoch
         )
-        signal_status = None
-        if self._signal_setup is not None:
+
+    def _read_signal_setup(self, acq_observation):
+        read_fn = self._signal_setup.read
+        if acq_observation is not None:
             try:
-                signal_status = self._signal_setup.read()
-            except Exception:
-                logger.debug("Signal setup read failed during runtime projection", exc_info=True)
-        return {
-            "engine": engine_status,
-            "acquisition": acquisition_status,
-            "stimulation": stimulation_status,
-            "actuation": actuation_status,
-            "runtime": runtime_status,
-            "signal": signal_status,
-        }
+                params = inspect.signature(read_fn).parameters
+            except (TypeError, ValueError):
+                params = {}
+            accepts_kw = (
+                "acquisition_observation" in params
+                or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+            )
+            if accepts_kw:
+                return read_fn(acquisition_observation=acq_observation)
+        return read_fn()
+
+    @staticmethod
+    def _reconcile_signal_consistency(
+        acquisition_status: dict[str, Any],
+        signal_status: dict[str, Any] | None,
+        *,
+        force_not_ready: bool = False,
+    ) -> dict[str, Any] | None:
+        if not isinstance(signal_status, dict):
+            return signal_status
+        reconciled = deepcopy(signal_status)
+        acq_connected = bool(acquisition_status.get("connected"))
+        acq_connection_id = acquisition_status.get("connection_id")
+        valid_connection = acq_connected and isinstance(acq_connection_id, str) and bool(acq_connection_id)
+
+        descriptor = reconciled.get("acquisition_descriptor")
+        if isinstance(descriptor, dict):
+            if not valid_connection or descriptor.get("connection_id") != acq_connection_id:
+                reconciled["acquisition_descriptor"] = None
+                source_binding = reconciled.get("source_binding")
+                if isinstance(source_binding, dict):
+                    source_binding["metadata_origin"] = "unavailable"
+        elif descriptor is not None:
+            reconciled["acquisition_descriptor"] = None
+
+        readiness = reconciled.get("readiness")
+        if isinstance(readiness, dict):
+            receipt = readiness.get("receipt")
+            current_descriptor = reconciled.get("acquisition_descriptor")
+            descriptor_matches = (
+                isinstance(current_descriptor, dict)
+                and current_descriptor.get("connection_id") == acq_connection_id
+            )
+            receipt_matches = (
+                isinstance(receipt, dict)
+                and receipt.get("connection_id") == acq_connection_id
+            )
+            if force_not_ready or not (
+                readiness.get("ready") is True
+                and valid_connection
+                and descriptor_matches
+                and receipt_matches
+            ):
+                reconciled["readiness"] = {"ready": False, "receipt": None}
+        return reconciled
+
+    def _collect_state(self) -> dict[str, Any]:
+        observe = getattr(self._acquisition, "observe", None)
+        status_from_obs = getattr(self._acquisition, "status_from_observation", None)
+        max_attempts = 2
+        for attempt in range(max_attempts):
+            engine_status = asdict(self._engine.handle_get_status(GetEngineStatusQuery()))
+            engine_ready = bool(self._engine.is_engine_ready)
+            acq_observation = None
+            if callable(observe) and callable(status_from_obs):
+                candidate = observe()
+                if isinstance(candidate, AcquisitionObservation):
+                    acq_observation = candidate
+            if acq_observation is not None and callable(status_from_obs):
+                acquisition_status = asdict(status_from_obs(acq_observation))
+            else:
+                acquisition_status = asdict(self._acquisition.handle_get_status(GetAcquisitionStatusQuery()))
+            stimulation_status = self._stimulation.status(engine_ready)
+            actuation_status = self._actuation.status(engine_ready)
+            runtime_status = (
+                self._runtime_configuration.status()
+                if self._runtime_configuration is not None
+                else None
+            )
+            signal_status = None
+            if self._signal_setup is not None:
+                try:
+                    signal_status = self._read_signal_setup(acq_observation)
+                except Exception:
+                    logger.debug("Signal setup read failed during runtime projection", exc_info=True)
+            changed = False
+            if acq_observation is not None and callable(observe):
+                latest = observe()
+                if isinstance(latest, AcquisitionObservation):
+                    changed = self._acquisition_changed(acq_observation, latest)
+            if changed and attempt + 1 < max_attempts:
+                continue
+            signal_status = self._reconcile_signal_consistency(
+                acquisition_status,
+                signal_status,
+                force_not_ready=changed,
+            )
+            return {
+                "engine": engine_status,
+                "acquisition": acquisition_status,
+                "stimulation": stimulation_status,
+                "actuation": actuation_status,
+                "runtime": runtime_status,
+                "signal": signal_status,
+            }
+        raise AssertionError("Unreachable projection attempt loop")
 
     def refresh(self) -> tuple[dict[str, Any], bool]:
         """Recompute state and advance ``revision`` only if projected fields changed."""

@@ -1,5 +1,5 @@
 /** Live results and revisioned runtime state: REST snapshots reconcile WebSocket pushes. */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, errorMessage, type RuntimeSnapshot, type StimulationStatus, type Trial } from "../api/client";
 import {
   isWsMessage,
@@ -58,9 +58,11 @@ export interface ResultsFeed {
   acks: StimulationAckMessage[];
   stimulationStatus: StimulationStatus | null;
   runtimeSnapshot: RuntimeSnapshot | null;
+  runtimeObservationSeq: number;
   runtimeError: Error | null;
   instanceVersion: number;
   refreshRuntimeSnapshot: () => Promise<RuntimeSnapshot | null>;
+  markRuntimeWriteStart: () => number;
   actuationFault: ActuationFaultMessage | null;
   actuationState: ActuationStateMessage | null;
   error: string | null;
@@ -77,16 +79,22 @@ export function useResultsFeed(enabled = true): ResultsFeed {
   const [trials, setTrials] = useState<Trial[]>([]);
   const [acks, setAcks] = useState<StimulationAckMessage[]>([]);
   const [runtimeSnapshot, setRuntimeSnapshot] = useState<RuntimeSnapshot | null>(null);
+  const [runtimeObservationSeq, setRuntimeObservationSeq] = useState(0);
   const [runtimeError, setRuntimeError] = useState<Error | null>(null);
   const [instanceVersion, setInstanceVersion] = useState(0);
   const [actuationFault, setActuationFault] = useState<ActuationFaultMessage | null>(null);
   const [actuationState, setActuationState] = useState<ActuationStateMessage | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const observationSequenceRef = useRef(0);
+  const currentObservationSeqRef = useRef(0);
   const [refreshHolder] = useState<{ fn: () => Promise<RuntimeSnapshot | null> }>(() => ({
     fn: async () => null,
   }));
   const [refreshRuntimeSnapshot] = useState<() => Promise<RuntimeSnapshot | null>>(
     () => () => refreshHolder.fn(),
+  );
+  const [markRuntimeWriteStart] = useState<() => number>(
+    () => () => ++observationSequenceRef.current,
   );
 
   useEffect(() => {
@@ -136,7 +144,8 @@ export function useResultsFeed(enabled = true): ResultsFeed {
     const applyRuntimeSnapshot = (
       incoming: RuntimeSnapshot,
       source: "push" | "get",
-      requestEpoch?: number,
+      requestEpoch: number | undefined,
+      startedSeq: number,
     ): RuntimeSnapshot | null => {
       const { next, accepted, instanceChanged } = reconcileRuntimeSnapshot(
         runtimeState,
@@ -144,12 +153,27 @@ export function useResultsFeed(enabled = true): ResultsFeed {
         source,
         requestEpoch,
       );
-      if (!accepted) return runtimeState.snapshot;
+      if (!accepted) {
+        const previous = runtimeState.snapshot;
+        if (
+          previous !== null
+          && incoming.instance_id === previous.instance_id
+          && incoming.revision === previous.revision
+          && (source === "push" || (requestEpoch ?? runtimeState.epoch) >= runtimeState.epoch)
+          && startedSeq > currentObservationSeqRef.current
+        ) {
+          currentObservationSeqRef.current = startedSeq;
+          setRuntimeObservationSeq(startedSeq);
+        }
+        return runtimeState.snapshot;
+      }
       const previousGeneration = runtimeState.snapshot?.runtime?.generation ?? null;
       const hadSnapshot = runtimeState.snapshot !== null;
       runtimeState = next;
+      currentObservationSeqRef.current = startedSeq;
       if (source === "push") runtimeFetchSequence += 1;
       setRuntimeSnapshot(incoming);
+      setRuntimeObservationSeq(startedSeq);
       setRuntimeError(null);
       if (instanceChanged) {
         setInstanceVersion((count) => count + 1);
@@ -169,10 +193,11 @@ export function useResultsFeed(enabled = true): ResultsFeed {
     const fetchRuntimeSnapshot = async (): Promise<RuntimeSnapshot | null> => {
       const requestEpoch = runtimeState.epoch;
       const sequence = ++runtimeFetchSequence;
+      const startedSeq = ++observationSequenceRef.current;
       try {
         const snapshot = await api.runtimeSnapshot();
-        if (!alive || !snapshot) return runtimeState.snapshot;
-        return applyRuntimeSnapshot(snapshot, "get", requestEpoch);
+        if (!alive || !snapshot || requestEpoch < runtimeState.epoch) return null;
+        return applyRuntimeSnapshot(snapshot, "get", requestEpoch, startedSeq);
       } catch (cause) {
         if (alive && sequence === runtimeFetchSequence && requestEpoch >= runtimeState.epoch) {
           setRuntimeError(cause instanceof Error ? cause : new Error(errorMessage(cause)));
@@ -244,7 +269,7 @@ export function useResultsFeed(enabled = true): ResultsFeed {
             setAcks((previous) => [msg, ...previous].slice(0, MAX_ACKS));
             break;
           case "RuntimeStateChanged":
-            applyRuntimeSnapshot(msg.data, "push");
+            applyRuntimeSnapshot(msg.data, "push", undefined, ++observationSequenceRef.current);
             break;
           case "ActuationFault":
             setActuationFault(msg);
@@ -276,9 +301,11 @@ export function useResultsFeed(enabled = true): ResultsFeed {
     acks,
     stimulationStatus: runtimeSnapshot?.stimulation ?? null,
     runtimeSnapshot,
+    runtimeObservationSeq,
     runtimeError,
     instanceVersion,
     refreshRuntimeSnapshot,
+    markRuntimeWriteStart,
     actuationFault,
     actuationState,
     error,

@@ -1,18 +1,14 @@
 """Session identity, external preparation and retained ownership shared by output services."""
 from abc import ABC, abstractmethod
-import asyncio
-from copy import deepcopy
+from collections.abc import Callable
 from threading import RLock
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 from uuid import uuid4
 
 from omnibci.application.configuration.definitions import (
+    PreparedModuleConfig,
+    RuntimeIdentity,
     RuntimeSnapshot,
-    module_runtime_settings,
-    snapshot_generation,
-    snapshot_is_auto_spawn,
-    snapshot_module_revision,
-    snapshot_operation_id,
 )
 from omnibci.application.configuration.errors import ConfigProfileConflictError
 from omnibci.application.ports.ipc_port import PeerHostPort
@@ -39,8 +35,8 @@ class OutputSession(ABC, Generic[Process]):
         self._external_content_pinner = external_content_pinner
         self._snapshot_provider = snapshot_provider
         self._state_lock = RLock()
-        self._state_listeners = []
-        self._snapshot = None
+        self._state_listeners: list[Callable[[], Any]] = []
+        self._config: PreparedModuleConfig | None = None
         self._enabled = False
         self._stop_confirmed = False
         set_exit_listener = getattr(self._process_manager, "set_exit_listener", None)
@@ -71,14 +67,24 @@ class OutputSession(ABC, Generic[Process]):
         self._notify_state_changed()
 
     @property
+    def applied_config(self) -> PreparedModuleConfig | None:
+        with self._state_lock:
+            return self._config
+
+    @property
+    def runtime_identity(self) -> RuntimeIdentity | None:
+        with self._state_lock:
+            return self._config.identity if self._config is not None else None
+
+    @property
     def applied_snapshot(self) -> RuntimeSnapshot | None:
         with self._state_lock:
-            return deepcopy(self._snapshot)
+            return self._config.to_runtime_snapshot() if self._config is not None else None
 
     def _observe_managed_exit(self, *, process_alive: bool) -> bool:
         with self._state_lock:
-            exited = (self._snapshot is not None
-                      and snapshot_is_auto_spawn(self._snapshot, self.role)
+            exited = (self._config is not None
+                      and self._config.is_auto_spawn(self.role)
                       and self._enabled and not process_alive)
         if exited and not self._admission.requires_recovery(self.role):
             self._admission.quarantine(
@@ -90,19 +96,19 @@ class OutputSession(ABC, Generic[Process]):
 
     def owner_identity(self):
         with self._state_lock:
-            snapshot = self._snapshot
+            config = self._config
             enabled = self._enabled
-        if snapshot is None:
+        if config is None:
             return "stopped", None, None
-        if snapshot_is_auto_spawn(snapshot, self.role):
+        if config.is_auto_spawn(self.role):
             alive = self.process_alive
             if enabled and alive:
-                return "active", snapshot_generation(snapshot), snapshot_module_revision(snapshot, self.role)
+                return "active", config.generation, config.module_revision(self.role)
             if enabled and not alive:
                 self._observe_managed_exit(process_alive=False)
             return "stopped", None, None
-        return ("active" if self.is_active else "prepared", snapshot_generation(snapshot),
-                snapshot_module_revision(snapshot, self.role))
+        return ("active" if self.is_active else "prepared", config.generation,
+                config.module_revision(self.role))
 
     @property
     def runtime_package_snapshots(self):
@@ -116,9 +122,9 @@ class OutputSession(ABC, Generic[Process]):
     @property
     def is_active(self):
         with self._state_lock:
-            if not self._enabled or self._snapshot is None:
+            if not self._enabled or self._config is None:
                 return False
-            managed = snapshot_is_auto_spawn(self._snapshot, self.role)
+            managed = self._config.is_auto_spawn(self.role)
         if managed:
             alive = self.process_alive
             if not alive:
@@ -130,114 +136,88 @@ class OutputSession(ABC, Generic[Process]):
     def process_alive(self):
         return self._process_manager is not None and self._process_manager.is_alive
 
-    def _build_prepared_snapshot(self, selected: RuntimeSnapshot) -> RuntimeSnapshot:
-        snapshot = module_runtime_settings(selected, self.role)
-        snapshot.update({"CONFIG.generation": str(uuid4()), "CONFIG.operation_id": uuid4().hex,
-                         "CONFIG.engine_revision": None})
-        if snapshot_is_auto_spawn(snapshot, self.role):
+    def _build_prepared_config(self, selected: PreparedModuleConfig | RuntimeSnapshot) -> PreparedModuleConfig:
+        config = PreparedModuleConfig.from_snapshot(selected).for_module(self.role).with_identity(
+            generation=str(uuid4()),
+            operation_id=uuid4().hex,
+            engine_revision=None,
+        )
+        if config.is_auto_spawn(self.role):
             if self._plugin_preparer is not None:
-                snapshot = self._plugin_preparer(snapshot, (self.role,))
+                config = PreparedModuleConfig.from_snapshot(
+                    self._plugin_preparer(config.to_runtime_snapshot(), (self.role,))
+                )
         elif self._external_content_pinner is not None:
-            snapshot = self._external_content_pinner(snapshot, (self.role,))
-        return snapshot
+            config = PreparedModuleConfig.from_snapshot(
+                self._external_content_pinner(config.to_runtime_snapshot(), (self.role,))
+            )
+        return config
 
-    def _prepare(self, selected: RuntimeSnapshot) -> RuntimeSnapshot:
-        revision = snapshot_module_revision(selected, self.role)
+    async def _prepare(self, selected: PreparedModuleConfig | RuntimeSnapshot) -> PreparedModuleConfig:
+        revision = RuntimeIdentity.from_snapshot(selected).module_revision(self.role)
         if not revision:
             raise ConfigProfileConflictError(f"Select {self.role.title()} configuration before preparation")
-        current = self.applied_snapshot
+        current = self.applied_config
         if current is not None:
-            same_revision = snapshot_module_revision(current, self.role) == revision
-            managed_exited = snapshot_is_auto_spawn(current, self.role) and self._enabled and not self.process_alive
+            same_revision = current.module_revision(self.role) == revision
+            managed_exited = current.is_auto_spawn(self.role) and self._enabled and not self.process_alive
             if same_revision and not managed_exited:
-                self._host.ensure_peer_ready_sync(self.role, current)
+                await self._host.ensure_peer_ready(self.role, current.to_dict())
                 return current
-            self._release_session()
-        snapshot = self._build_prepared_snapshot(selected)
+            await self._release_session()
+        config = self._build_prepared_config(selected)
         with self._state_lock:
-            self._snapshot = snapshot
+            self._config = config
         try:
-            self._host.ensure_peer_ready_sync(self.role, snapshot)
+            await self._host.ensure_peer_ready(self.role, config.to_dict())
         except BaseException as exc:
             try:
-                self._release_session()
+                await self._release_session()
             except BaseException as cleanup:
                 exc.add_note(f"{self.role.title()} cleanup also failed: {cleanup}")
             raise
         self._notify_state_changed()
-        return snapshot
+        return config
 
-    async def _prepare_async(self, selected: RuntimeSnapshot) -> RuntimeSnapshot:
-        revision = snapshot_module_revision(selected, self.role)
-        if not revision:
-            raise ConfigProfileConflictError(f"Select {self.role.title()} configuration before preparation")
-        current = self.applied_snapshot
-        if current is not None:
-            same_revision = snapshot_module_revision(current, self.role) == revision
-            managed_exited = snapshot_is_auto_spawn(current, self.role) and self._enabled and not self.process_alive
-            if same_revision and not managed_exited:
-                await self._host.ensure_peer_ready(self.role, current)
-                return current
-            await self._release_session_async()
-        snapshot = self._build_prepared_snapshot(selected)
-        with self._state_lock:
-            self._snapshot = snapshot
-        try:
-            await self._host.ensure_peer_ready(self.role, snapshot)
-        except BaseException as exc:
-            try:
-                await self._release_session_async()
-            except BaseException as cleanup:
-                exc.add_note(f"{self.role.title()} cleanup also failed: {cleanup}")
-            raise
-        self._notify_state_changed()
-        return snapshot
-
-    def _resolve_external_snapshot(self, snapshot: RuntimeSnapshot | None) -> RuntimeSnapshot:
+    def _resolve_external_config(self, snapshot: PreparedModuleConfig | RuntimeSnapshot | None) -> PreparedModuleConfig:
         if self._admission.requires_recovery(self.role):
-            snapshot = self.applied_snapshot
-            if snapshot is None:
+            config = self.applied_config
+            if config is None:
                 raise ConfigProfileConflictError(f"No retained external {self.role.title()} session to recover")
         elif snapshot is None:
             if self._snapshot_provider is None:
                 raise ConfigProfileConflictError(f"Select an external {self.role.title()} configuration before preparation")
-            snapshot = self._snapshot_provider()
-        if snapshot_is_auto_spawn(snapshot, self.role):
+            config = PreparedModuleConfig.from_snapshot(self._snapshot_provider())
+        else:
+            config = PreparedModuleConfig.from_snapshot(snapshot)
+        if config.is_auto_spawn(self.role):
             raise ConfigProfileConflictError(f"{self.role.title()} is managed by the server")
-        return snapshot
+        return config
 
-    def prepare_external(self, snapshot=None):
+    async def prepare_external(self, snapshot=None):
         with self._admission.transition(self.role, recovery=True):
-            self._prepare(self._resolve_external_snapshot(snapshot))
-
-    async def prepare_external_async(self, snapshot=None):
-        with self._admission.transition(self.role, recovery=True):
-            await self._prepare_async(self._resolve_external_snapshot(snapshot))
+            await self._prepare(self._resolve_external_config(snapshot))
 
     def node_configuration_snapshot(self, selected_snapshot):
         with self._admission.command(self.role, recovery=True):
-            snapshot = self.applied_snapshot
-            if snapshot is None:
+            config = self.applied_config
+            if config is None:
                 if self._admission.requires_recovery(self.role):
                     raise ConfigProfileConflictError(f"Stop {self.role.title()} before preparing an external session")
                 return "selected", selected_snapshot()
             if (not self._host.is_peer_ready(self.role) or
-                    not snapshot_is_auto_spawn(snapshot, self.role) and
-                    self._host.node_operation_id(self.role) != snapshot_operation_id(snapshot)):
+                    not config.is_auto_spawn(self.role) and
+                    self._host.node_operation_id(self.role) != config.operation_id):
                 raise ConfigProfileConflictError(f"Prepare the retained {self.role.title()} session before reconnecting")
-            return "running", snapshot
+            return "running", config.to_runtime_snapshot()
 
     @abstractmethod
-    def _release_session(self):
+    async def _release_session(self):
         """Retire this session and release its listener before preparing another."""
-
-    async def _release_session_async(self):
-        """Async release hook; subclasses with async stop override this."""
-        await asyncio.to_thread(self._release_session)
 
     def _clear(self):
         with self._state_lock:
-            self._snapshot = None
+            self._config = None
             self._enabled = False
             self._stop_confirmed = False
         self._admission.clear_quarantine(self.role)
@@ -254,9 +234,9 @@ class OutputSession(ABC, Generic[Process]):
 
     @property
     def execution_receipt(self):
-        snapshot = self.applied_snapshot
-        if snapshot is None:
+        config = self.applied_config
+        if config is None:
             return None
-        if snapshot.get(self.auto_spawn_key, True):
+        if config.is_auto_spawn(self.role):
             return self._process_manager.execution_receipt if self._process_manager else None
         return self._host.execution_receipt(self.role)

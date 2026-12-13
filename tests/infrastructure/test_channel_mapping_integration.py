@@ -112,16 +112,16 @@ async def test_cnt_processing_attaches_independently_and_rejects_stale_connectio
         assert engine.is_engine_ready
         assert "SIGNAL.setup" not in engine.applied_snapshot
         assert signal.read()["readiness"]["ready"] is False
-        await asyncio.to_thread(container.acquisition_service.handle_connect, ConnectDataProviderCommand())
+        await container.acquisition_service.handle_connect(ConnectDataProviderCommand())
 
         # Reading remains available while Processing is detached.
-        await asyncio.to_thread(signal.detach)
-        await asyncio.to_thread(container.command_results.request, EventType.StartStream)
+        await signal.detach()
+        await container.command_results.request(EventType.StartStream)
         assert container.acquisition_service.is_streaming
         assert signal.read()["readiness"]["ready"] is False
-        await asyncio.to_thread(container.acquisition_service.handle_stop_stream, StopStreamCommand())
+        await container.acquisition_service.handle_stop_stream(StopStreamCommand())
         assert profiles.repository.list_profiles("acquisition") == []
-        metadata = await asyncio.to_thread(container.acquisition_service.get_metadata)
+        metadata = await container.acquisition_service.get_metadata()
         assert isinstance(metadata["metadata"], str)
         assert "O2" in metadata["metadata"]
         assert "signal_channel_count" not in metadata["metadata"]
@@ -131,11 +131,11 @@ async def test_cnt_processing_attaches_independently_and_rejects_stale_connectio
         assert metadata["descriptor"]["channels"][8]["channel_id"] == "O2"
         assert metadata["comparison"]["status"] == "unconfirmed"
         assert profiles.repository.list_profiles("acquisition") == []
-        await asyncio.to_thread(container.acquisition_service.handle_start_stream, StartStreamCommand())
+        await container.acquisition_service.handle_start_stream(StartStreamCommand())
         observed_plan = active_plan()
         assert observed_plan["source"]["sample_rate"] == metadata["descriptor"]["sample_rate"]
         assert ResolvedSignalPlan.from_dict(observed_plan).source.signal_channel_count == metadata["descriptor"]["signal_channel_count"]
-        await asyncio.to_thread(container.acquisition_service.handle_stop_stream, StopStreamCommand())
+        await container.acquisition_service.handle_stop_stream(StopStreamCommand())
         assert profiles.repository.list_profiles("acquisition") == []
 
         # Optionally pin observed dimensions as expectations for subsequent reads.
@@ -154,11 +154,11 @@ async def test_cnt_processing_attaches_independently_and_rejects_stale_connectio
         result = runtime.operation(operation["operation_id"])
         assert result["status"] == "succeeded", result
         assert profiles.repository.get_module("acquisition").bindings[0].profile_id == saved_source.profile_id
-        metadata = await asyncio.to_thread(container.acquisition_service.get_metadata)
+        metadata = await container.acquisition_service.get_metadata()
         assert metadata["comparison"]["status"] == "matched"
         assert profiles.repository.get_profile(saved_source.profile_id) == saved_source
 
-        await asyncio.to_thread(container.acquisition_service.handle_start_stream, StartStreamCommand())
+        await container.acquisition_service.handle_start_stream(StartStreamCommand())
         readiness = signal.read()["readiness"]
         assert readiness["ready"] is True
         original_receipt = readiness["receipt"]
@@ -177,21 +177,21 @@ async def test_cnt_processing_attaches_independently_and_rejects_stale_connectio
         np.testing.assert_array_equal(mapped.triggers, chunk.triggers)
         assert mapped.timestamp == chunk.timestamp and mapped.sequence_id == chunk.sequence_id
         await asyncio.sleep(0.05)
-        await asyncio.to_thread(container.acquisition_service.handle_stop_stream, StopStreamCommand())
+        await container.acquisition_service.handle_stop_stream(StopStreamCommand())
 
         # Disconnect clears API readiness, and the worker rejects a receipt from that connection.
-        await asyncio.to_thread(container.acquisition_service.handle_disconnect, DisconnectDataProviderCommand())
+        await container.acquisition_service.handle_disconnect(DisconnectDataProviderCommand())
         assert signal.read()["readiness"]["ready"] is False
         assert profiles.repository.get_profile(saved_source.profile_id) == saved_source
-        await asyncio.to_thread(container.acquisition_service.handle_connect, ConnectDataProviderCommand())
-        reconnected = await asyncio.to_thread(container.acquisition_service.get_metadata)
+        await container.acquisition_service.handle_connect(ConnectDataProviderCommand())
+        reconnected = await container.acquisition_service.get_metadata()
         assert reconnected["connection_id"] != metadata["connection_id"]
         with pytest.raises(CommandRejectedError) as stale:
-            await asyncio.to_thread(container.command_results.request, EventType.AttachProcessingInput, original_receipt)
+            await container.command_results.request(EventType.AttachProcessingInput, original_receipt)
         assert stale.value.result.error_code == "PROCESSING_INPUT_REJECTED"
-        await asyncio.to_thread(container.acquisition_service.handle_start_stream, StartStreamCommand())
+        await container.acquisition_service.handle_start_stream(StartStreamCommand())
         assert signal.read()["readiness"]["receipt"]["connection_id"] == reconnected["connection_id"]
-        await asyncio.to_thread(container.acquisition_service.handle_stop_stream, StopStreamCommand())
+        await container.acquisition_service.handle_stop_stream(StopStreamCommand())
         assert original_receipt["connection_id"] == metadata["connection_id"]
 
         # Restart reads each decoder's persisted input instead of a shared global setup.
@@ -208,14 +208,14 @@ async def test_cnt_processing_attaches_independently_and_rejects_stale_connectio
             await engine.handle_start_engine(StartEngineCommand())
             await start_worker("acquisition")
             await start_worker("processing")
-            await asyncio.to_thread(container.acquisition_service.handle_connect, ConnectDataProviderCommand())
-            await asyncio.to_thread(container.acquisition_service.handle_start_stream, StartStreamCommand())
+            await container.acquisition_service.handle_connect(ConnectDataProviderCommand())
+            await container.acquisition_service.handle_start_stream(StartStreamCommand())
             current_plan = active_plan()
             assert [channel["name"] for channel in current_plan["output_channels"]] == outputs
             assert all(channel.get("reference") is None for channel in current_plan["output_channels"])
             transformed = ResolvedSignalPlan.from_dict(current_plan).apply(chunk)
             np.testing.assert_array_equal(transformed.triggers, chunk.triggers)
-            await asyncio.to_thread(container.acquisition_service.handle_stop_stream, StopStreamCommand())
+            await container.acquisition_service.handle_stop_stream(StopStreamCommand())
 
         await engine.handle_stop_engine(StopEngineCommand())
         selections[1] = {"slot": "processing.decoder", "profile_id": missing_decoder.profile_id}
@@ -225,8 +225,8 @@ async def test_cnt_processing_attaches_independently_and_rejects_stale_connectio
         await engine.handle_start_engine(StartEngineCommand())
         await start_worker("acquisition")
         await start_worker("processing")
-        await asyncio.to_thread(container.acquisition_service.handle_connect, ConnectDataProviderCommand())
-        await asyncio.to_thread(container.acquisition_service.handle_start_stream, StartStreamCommand())
+        await container.acquisition_service.handle_connect(ConnectDataProviderCommand())
+        await container.acquisition_service.handle_start_stream(StartStreamCommand())
         assert container.acquisition_service.is_streaming is True
         assert signal.read()["readiness"]["ready"] is False
         assert "Missing acquisition channel: not-present" in signal.read()["source_error"]

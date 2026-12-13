@@ -24,10 +24,11 @@ import signal
 import sys
 from threading import Event, RLock, Thread, current_thread, main_thread
 import time
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 from omnibci.application.configuration.definitions import (
     MODULE_SETTING_DEFAULTS,
+    RuntimeSnapshot,
     module_runtime_settings,
 )
 from omnibci.application.plugin_management.execution import PluginExecutionReceipt
@@ -436,7 +437,7 @@ class ManagedOutputProcessManager:
         self._controller_roots = controller_roots
         self._auto_spawn = True
         self._settings_snapshot: dict | None = None
-        self.execution_receipt = None
+        self.execution_receipt: PluginExecutionReceipt | None = None
         self._startup_timeout_s = float(timeout)
         self._allow_process_termination = allow_process_termination
         self._process: Any = None
@@ -569,44 +570,72 @@ class ManagedOutputProcessManager:
         selection = self._configured_selection(snapshot)
         self._auto_spawn = True
         self._refresh_state_locked()
-        if self._process is not None:
-            process_alive = self._process.is_alive()
-            if (
-                process_alive
-                and self._state is ChildProcessState.READY
-                and selection == self._selection
-                and module_runtime_identity(snapshot, self._MODULE_NAME)
-                == module_runtime_identity(self._settings_snapshot, self._MODULE_NAME)
-            ):
-                logger.debug(
-                    "%s process already running requested %s (pid=%s, %s=%s)",
-                    self._COMPONENT_NAME,
-                    self._SELECTION_LABEL,
-                    self._process.pid,
-                    self._SELECTION_LABEL,
-                    selection or "<config>",
-                )
-                return
-            if process_alive:
-                logger.info(
-                    "%s %s change %s → %s; restarting subprocess",
-                    self._COMPONENT_NAME,
-                    self._SELECTION_LABEL,
-                    self._selection or "<config>",
-                    selection or "<config>",
-                )
-            else:
-                logger.info(
-                    "Reaping exited %s subprocess before restart (pid=%s, exitcode=%s)",
-                    self._COMPONENT_NAME,
-                    self._process.pid,
-                    self._process.exitcode,
-                )
-            # stop() only clears the old handle after confirming exit. If it
-            # cannot stop the process it raises and this method must not spawn a
-            # duplicate output host.
-            self._stop_locked()
+        if self._prepare_existing_process_locked(snapshot, selection):
+            return
+        process, startup_receiver, expected_execution = self._spawn_process_locked(
+            snapshot,
+            selection,
+        )
+        report = self._await_startup_ready_locked(
+            process,
+            startup_receiver,
+            snapshot,
+            expected_execution,
+        )
+        self._mark_process_ready_locked(process, selection, report)
 
+    def _prepare_existing_process_locked(
+        self,
+        snapshot: dict,
+        selection: str | None,
+    ) -> bool:
+        """Reuse an identical READY child or stop/reap a stale one before respawn."""
+        if self._process is None:
+            return False
+        process_alive = self._process.is_alive()
+        if (
+            process_alive
+            and self._state is ChildProcessState.READY
+            and selection == self._selection
+            and module_runtime_identity(snapshot, self._MODULE_NAME)
+            == module_runtime_identity(self._settings_snapshot, self._MODULE_NAME)
+        ):
+            logger.debug(
+                "%s process already running requested %s (pid=%s, %s=%s)",
+                self._COMPONENT_NAME,
+                self._SELECTION_LABEL,
+                self._process.pid,
+                self._SELECTION_LABEL,
+                selection or "<config>",
+            )
+            return True
+        if process_alive:
+            logger.info(
+                "%s %s change %s → %s; restarting subprocess",
+                self._COMPONENT_NAME,
+                self._SELECTION_LABEL,
+                self._selection or "<config>",
+                selection or "<config>",
+            )
+        else:
+            logger.info(
+                "Reaping exited %s subprocess before restart (pid=%s, exitcode=%s)",
+                self._COMPONENT_NAME,
+                self._process.pid,
+                self._process.exitcode,
+            )
+        # stop() only clears the old handle after confirming exit. If it
+        # cannot stop the process it raises and this method must not spawn a
+        # duplicate output host.
+        self._stop_locked()
+        return False
+
+    def _spawn_process_locked(
+        self,
+        snapshot: dict,
+        selection: str | None,
+    ) -> tuple[Any, Any, PluginExecutionReceipt | None]:
+        """Spawn a new managed subprocess and publish its parent-owned handles."""
         runtime_module = self._runtime_module()
         mp_ctx = runtime_module.mp
         if "CONFIG.operation_id" not in snapshot:
@@ -620,7 +649,9 @@ class ManagedOutputProcessManager:
             target=self._process_target(),
             args=(stop_event, startup_sender),
             kwargs={
-                "settings_snapshot": module_runtime_settings(snapshot, self._MODULE_NAME),
+                "settings_snapshot": module_runtime_settings(
+                    cast(RuntimeSnapshot, snapshot), self._MODULE_NAME,
+                ),
                 "controller_roots": self._controller_roots,
             },
             name=self._PROCESS_NAME,
@@ -666,6 +697,16 @@ class ManagedOutputProcessManager:
             self._SELECTION_LABEL,
             selection or "<config>",
         )
+        return process, startup_receiver, expected_execution
+
+    def _await_startup_ready_locked(
+        self,
+        process: Any,
+        startup_receiver: Any,
+        snapshot: dict,
+        expected_execution: PluginExecutionReceipt | None,
+    ) -> StartupReport:
+        """Await the child's READY report, stopping the child on startup failure."""
         try:
             report = wait_for_startup_report(
                 startup_receiver,
@@ -681,6 +722,7 @@ class ManagedOutputProcessManager:
             )
             if self._record_execution is not None:
                 self._record_execution(report.execution)
+            return report
         except BaseException as startup_exc:
             self._state = ChildProcessState.FAILED
             try:
@@ -691,6 +733,12 @@ class ManagedOutputProcessManager:
         finally:
             self._close_startup_receiver()
 
+    def _mark_process_ready_locked(
+        self,
+        process: Any,
+        selection: str | None,
+        report: StartupReport,
+    ) -> None:
         self.execution_receipt = report.execution
         self._state = ChildProcessState.READY
         self._start_exit_watcher_locked(process)
@@ -723,6 +771,11 @@ class ManagedOutputProcessManager:
 
         self._state = ChildProcessState.STOPPING
         pid = process.pid
+        self._terminate_process_locked(process, pid)
+        self._finalize_stopped_process_locked(process, pid, final_state=final_state)
+
+    def _terminate_process_locked(self, process: Any, pid: Any) -> None:
+        """Escalate graceful stop, terminate, and kill without losing live handles."""
         if process.is_alive():
             if self._stop_event is not None:
                 self._stop_event.set()
@@ -768,6 +821,14 @@ class ManagedOutputProcessManager:
             self._state = ChildProcessState.FAILED
             raise RuntimeError(message)
 
+    def _finalize_stopped_process_locked(
+        self,
+        process: Any,
+        pid: Any,
+        *,
+        final_state: ChildProcessState,
+    ) -> None:
+        """Record exit status, close OS handles, and reset lifecycle state."""
         exitcode = process.exitcode
         if exitcode not in (0, CLEAN_FAILURE_EXITCODE):
             self._cleanup_error = (

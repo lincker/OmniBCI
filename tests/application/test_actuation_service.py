@@ -26,7 +26,7 @@ async def test_managed_process_and_listener_own_one_identity_until_stop(actuatio
     owner._process_manager.start.assert_called_once_with(settings_snapshot=first)
     assert await owner.start(selection(True)) == "started" and owner.is_active
     await owner.stop()
-    owner._command_results.request.assert_called_once_with(EventType.SettleActuation)
+    owner._command_results.request.assert_awaited_once_with(EventType.SettleActuation)
     owner._process_manager.stop.assert_called_once()
     assert not owner.is_active and not owner.process_alive and owner.applied_snapshot is None
     await owner.start(selection(True))
@@ -54,7 +54,6 @@ async def test_external_settle_and_resume_keep_identity_and_invalidate_queued_tr
         call(EventType.ResumeActuation), call(EventType.SettleActuation), call(EventType.ResumeActuation)]
     assert owner.applied_snapshot == first
     actuation_host.close_peer.assert_not_awaited()
-    actuation_host.close_peer_sync.assert_not_called()
     owner._process_manager.start.assert_not_called()
     actuation_host.peer_connection_token.side_effect = lambda _: "new-socket"
     assert not owner.is_active
@@ -64,10 +63,10 @@ async def test_external_settle_and_resume_keep_identity_and_invalidate_queued_tr
 @pytest.mark.asyncio
 async def test_prepared_listener_can_be_cancelled_without_command(actuation_service, actuation_host):
     owner = actuation_service
-    owner.prepare_external(selection())
+    await owner.prepare_external(selection())
     await owner.stop()
-    actuation_host.cancel_unaccepted_peer.assert_called_once_with("actuation")
-    owner._command_results.request.assert_not_called()
+    actuation_host.cancel_unaccepted_peer.assert_awaited_once_with("actuation")
+    owner._command_results.request.assert_not_awaited()
     assert owner.owner_identity() == ("stopped", None, None)
 
 
@@ -82,7 +81,7 @@ async def test_disconnected_unsettled_session_pins_configuration_through_recover
     assert owner._admission.recovery_status.keys() == {"actuation"}
     assert owner.runtime_package_snapshots == (original,)
     owner._snapshot_provider = Mock(side_effect=AssertionError("Recovery must use retained settings"))
-    owner.prepare_external()
+    await owner.prepare_external()
     assert owner.node_configuration_snapshot(Mock()) == ("running", original)
     with pytest.raises(ProfileRevisionConflict):
         await owner.start(selection())

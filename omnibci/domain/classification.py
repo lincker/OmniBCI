@@ -24,9 +24,10 @@ MAX_SAFE_TARGET_ID = MAX_SAFE_INT
 def _normalize_target_id(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, Integral):
         raise TypeError("target_id must be an integer scalar")
-    if value < 0 or value > MAX_SAFE_TARGET_ID:
+    normalized = int(value)
+    if normalized < 0 or normalized > MAX_SAFE_TARGET_ID:
         raise ValueError(f"target_id must be between 0 and {MAX_SAFE_TARGET_ID}")
-    return int(value)
+    return normalized
 
 
 def _normalize_confidence(value: object) -> float | None:
@@ -34,9 +35,15 @@ def _normalize_confidence(value: object) -> float | None:
         return None
     if isinstance(value, bool) or not isinstance(value, Real):
         raise TypeError("confidence must be a real number or None")
-    if not 0 <= value <= 1 or not isfinite(value):
+    if value < 0 or not (value <= 1):
         raise ValueError("confidence must be finite and in [0, 1]")
-    return float(value)
+    try:
+        normalized = float(value)
+    except OverflowError as exc:
+        raise ValueError("confidence must be finite and in [0, 1]") from exc
+    if not isfinite(normalized):
+        raise ValueError("confidence must be finite and in [0, 1]")
+    return normalized
 
 
 @dataclass(frozen=True, slots=True)

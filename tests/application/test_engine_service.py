@@ -17,6 +17,7 @@ from omnibci.application.commands.engine_commands import (
 from omnibci.application.queries.engine_queries import GetEngineStatusQuery
 from omnibci.application.services.engine_service import NeuroEngineService
 from omnibci.application.events import CommandResult
+from omnibci.application.configuration.definitions import PreparedModuleConfig
 from omnibci.application.configuration.errors import ProfileRevisionConflict
 from omnibci.application.services.command_result_service import CommandExecutionError, CommandResultBroker, CommandTimeoutError
 from omnibci.shared.events import Event, EventType
@@ -117,8 +118,9 @@ class TestNeuroEngineServicePortState:
 
         assert engine_service.is_engine_ready is False
 
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("worker", ["acquisition_worker", "signal_processing_worker"])
-    def test_worker_exit_keeps_foundation_and_other_module_commands_available(
+    async def test_worker_exit_keeps_foundation_and_other_module_commands_available(
         self, engine_service, mock_engine, worker
     ):
         engine_service._running = True
@@ -138,7 +140,7 @@ class TestNeuroEngineServicePortState:
 
         mock_engine.dispatch.side_effect = dispatch
         try:
-            assert broker.request(EventType.StartStimTrial, {"n_trials": 1, "trial_params": [{}]}).ok
+            assert (await broker.request(EventType.StartStimTrial, {"n_trials": 1, "trial_params": [{}]})).ok
         finally:
             for timer in timers:
                 timer.join()
@@ -156,12 +158,13 @@ class TestNeuroEngineServicePortState:
         assert engine_service.is_engine_ready is True
         mock_engine.signal_processing_worker.is_alive.assert_not_called()
 
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("worker,event_type,payload", [
         ("acquisition_worker", EventType.StartStream, None),
         ("signal_processing_worker", EventType.ResetProcessingInput,
          {"generation": "run", "engine_revision": "engine", "expected_revision": "processing"}),
     ])
-    def test_command_waiter_reports_only_its_failed_module(
+    async def test_command_waiter_reports_only_its_failed_module(
         self, engine_service, mock_engine, worker, event_type, payload,
     ):
         engine_service._running = engine_service._accepting_commands = True
@@ -173,7 +176,7 @@ class TestNeuroEngineServicePortState:
         )
         broker = CommandResultBroker(engine_service, timeout_s=1)
         with pytest.raises(CommandExecutionError) as raised:
-            broker.request(event_type, payload)
+            await broker.request(event_type, payload)
         assert raised.value.result.error_code == "MODULE_STOPPED"
         assert broker.pending_count == 0
         assert engine_service.is_engine_ready
@@ -388,7 +391,7 @@ class TestNeuroEngineServiceStart:
         manager = MagicMock(is_alive=False)
         manager.start.side_effect = RuntimeError("effector unavailable")
         actuation_service._process_manager = manager
-        engine_service._graph_snapshot = {"ACTUATION.auto_spawn": True}
+        engine_service._graph_config = PreparedModuleConfig.from_snapshot({"ACTUATION.auto_spawn": True})
         thread = MagicMock()
         thread.is_alive.return_value = True
 
@@ -443,20 +446,21 @@ def running_modules(engine_service, mock_engine):
     engine_service._running = engine_service._accepting_commands = True
     engine_service._engine_thread = MagicMock()
     engine_service._engine_thread.is_alive.return_value = True
-    engine_service._applied_snapshot = {
+    engine_service._applied_config = PreparedModuleConfig.from_snapshot({
         "CONFIG.generation": "foundation",
         "CONFIG.engine_revision": "engine",
         "CONFIG.module_revisions": {module: module for module in (
             "acquisition", "processing", "stimulation", "actuation",
         )},
         "PLUGINS.bindings": [],
-    }
+    })
     mock_engine.is_peer_connected.return_value = False
     acquisition, commands, signal = MagicMock(), MagicMock(), MagicMock()
+    signal.detach = AsyncMock()
     acquisition.handle_get_status.return_value = SimpleNamespace(connected=True, streaming=False)
     calls = []
-    acquisition.handle_stop_and_drain.side_effect = lambda: calls.append("drain")
-    acquisition.handle_start_stream.side_effect = lambda cmd: calls.append("read")
+    acquisition.handle_stop_and_drain = AsyncMock(side_effect=lambda: calls.append("drain"))
+    acquisition.handle_start_stream = AsyncMock(side_effect=lambda cmd: calls.append("read"))
 
     def request(event, payload=None):
         calls.append(event.name)
@@ -474,7 +478,7 @@ def running_modules(engine_service, mock_engine):
             raise AssertionError(f"Unexpected command: {event}")
         return SimpleNamespace(data=data)
 
-    commands.request.side_effect = request
+    commands.request = AsyncMock(side_effect=request)
 
     async def start_module(module, snapshot):
         calls.append(f"start {module}")
@@ -605,41 +609,82 @@ async def test_module_stop_remains_available_during_runtime_recovery(running_mod
 @pytest.mark.asyncio
 async def test_engine_stop_can_finish_during_external_preparation(running_modules, actuation_service, actuation_host):
     engine, graph, _, _, _, _ = running_modules
-    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    entered, release = asyncio.Event(), asyncio.Event()
     order = []
 
-    def listener_ready(*args):
+    async def listener_ready(*args):
         entered.set()
-        assert release.wait(3)
+        await asyncio.wait_for(release.wait(), timeout=3)
         order.append("listener ready")
-        finished.set()
 
     def stopped(_timeout):
         order.append("foundation stopped")
         engine._engine_thread.is_alive.return_value = False
 
-    actuation_host.ensure_peer_ready_sync.side_effect = listener_ready
+    actuation_host.ensure_peer_ready.side_effect = listener_ready
     engine._engine_thread.join.side_effect = stopped
-    caller = asyncio.create_task(asyncio.to_thread(actuation_service.prepare_external,
+    caller = asyncio.create_task(actuation_service.prepare_external(
         {"ACTUATION.auto_spawn": False, "CONFIG.module_revisions": {"actuation": "a" * 64}}))
     stop = None
     try:
-        assert await asyncio.to_thread(entered.wait, 1)
-        caller.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await caller
+        await asyncio.wait_for(entered.wait(), timeout=1)
         stop = asyncio.create_task(engine.handle_stop_engine(StopEngineCommand()))
         await asyncio.wait_for(stop, 2)
         assert order == ["foundation stopped"]
         release.set()
-        assert await asyncio.to_thread(finished.wait, 1)
+        await asyncio.wait_for(caller, 2)
         assert order == ["foundation stopped", "listener ready"]
         assert not engine.is_engine_ready
     finally:
         release.set()
-        await asyncio.to_thread(finished.wait, 1)
+        await asyncio.gather(caller, return_exceptions=True)
         if stop is not None:
             await asyncio.gather(stop, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["actuation", "stimulation"])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+async def test_external_preparation_cancellation_cleans_up_or_quarantines(
+    role, cleanup_fails, engine_service, actuation_service, actuation_host, stimulation_service, stimulation_host
+):
+    service, host = (actuation_service, actuation_host) if role == "actuation" else (stimulation_service, stimulation_host)
+    entered, blocked = asyncio.Event(), asyncio.Event()
+
+    async def pending_listener(*args):
+        entered.set()
+        await blocked.wait()
+
+    host.ensure_peer_ready.side_effect = pending_listener
+    if cleanup_fails:
+        host.cancel_unaccepted_peer.side_effect = RuntimeError("listener close failed")
+
+    caller = asyncio.create_task(service.prepare_external({
+        f"{role.upper()}.auto_spawn": False,
+        "CONFIG.module_revisions": {role: "a" * 64},
+    }))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    caller.cancel()
+
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await caller
+
+    host.cancel_unaccepted_peer.assert_awaited_once_with(role)
+    if cleanup_fails:
+        notes = getattr(exc_info.value, "__notes__", ())
+        assert any("cleanup also failed: listener close failed" in note for note in notes)
+        assert service.applied_snapshot is not None
+        assert engine_service.admission.requires_recovery(role)
+        assert engine_service.admission.recovery_status[role] == "listener close failed"
+        # Admission reservation itself must be released even when the role stays quarantined.
+        with engine_service.admission.transition(role, recovery=True):
+            pass
+    else:
+        assert not getattr(exc_info.value, "__notes__", ())
+        assert service.applied_snapshot is None
+        assert not engine_service.admission.requires_recovery(role)
+        with engine_service.admission.transition(role):
+            pass
 
 
 @pytest.mark.asyncio
@@ -733,7 +778,7 @@ async def test_unreleased_managed_output_does_not_block_foundation_stop(running_
 @pytest.mark.asyncio
 async def test_engine_stop_preserves_independent_stimulation_recovery(running_modules, stimulation_service, stimulation_snapshot):
     engine, graph, _, _, _, _ = running_modules
-    stimulation_service.prepare_external(stimulation_snapshot)
+    await stimulation_service.prepare_external(stimulation_snapshot)
     retained = stimulation_service.applied_snapshot
     engine.admission.quarantine("External stop unconfirmed", "stimulation")
     engine._engine_thread.join.side_effect = lambda _: setattr(engine._engine_thread.is_alive, "return_value", False)
@@ -987,7 +1032,7 @@ async def test_graph_and_late_outputs_ignore_saved_edits(thread_factory, stimula
     returned["PLUGINS.bindings"][0]["parameters"]["window_duration"] = 12.0
     manager = Mock(auto_spawn=True)
     stimulation = StimulationAppService(stimulation_host, manager)
-    stimulation.handle_start_stimulation(StartStimulationCommand(), settings_snapshot=pinned)
+    await stimulation.handle_start_stimulation(StartStimulationCommand(), settings_snapshot=pinned)
     actuation.start.assert_not_called()
     await actuation_service.start(pinned)
 
@@ -1090,8 +1135,8 @@ def test_paused_or_unresolved_graph_retains_acknowledged_and_attempted_packages(
     from unittest.mock import Mock
 
     service = NeuroEngineService(Mock())
-    service._applied_snapshot = _pkg_snapshot("1.0.0")
-    service._graph_snapshot = _pkg_snapshot("2.0.0")
+    service._applied_config = PreparedModuleConfig.from_snapshot(_pkg_snapshot("1.0.0"))
+    service._graph_config = PreparedModuleConfig.from_snapshot(_pkg_snapshot("2.0.0"))
     service._running = running
     service._restart_blocked = blocked
     service._engine_thread = Mock(is_alive=Mock(return_value=alive))
@@ -1102,8 +1147,8 @@ def test_paused_or_unresolved_graph_retains_acknowledged_and_attempted_packages(
     assert references == (_pkg_snapshot("1.0.0"), _pkg_snapshot("2.0.0"))
     references[0]["PLUGINS.bindings"][0]["selection"]["version"] = "changed"
     references[1]["PLUGINS.bindings"][0]["parameters"]["gain"] = 99
-    assert service._applied_snapshot == _pkg_snapshot("1.0.0")
-    assert service._graph_snapshot == _pkg_snapshot("2.0.0")
+    assert service._applied_config.to_dict() == _pkg_snapshot("1.0.0")
+    assert service._graph_config.to_dict() == _pkg_snapshot("2.0.0")
     assert not service.is_engine_ready
 
 
@@ -1111,8 +1156,8 @@ def test_clean_stopped_engine_does_not_retain_historical_package_snapshots():
     from unittest.mock import Mock
 
     service = NeuroEngineService(Mock())
-    service._applied_snapshot = _pkg_snapshot("1.0.0")
-    service._graph_snapshot = _pkg_snapshot("2.0.0")
+    service._applied_config = PreparedModuleConfig.from_snapshot(_pkg_snapshot("1.0.0"))
+    service._graph_config = PreparedModuleConfig.from_snapshot(_pkg_snapshot("2.0.0"))
     service._engine_thread = Mock(is_alive=Mock(return_value=False))
     assert service.runtime_package_snapshots == ()
     assert service.applied_snapshot == _pkg_snapshot("1.0.0")
@@ -1177,15 +1222,17 @@ def test_preparation_copies_inputs_and_excludes_externally_owned_outputs():
 def test_module_snapshot_is_prepared_before_returning_it_to_a_host():
     from unittest.mock import Mock
 
-    callback = Mock(side_effect=lambda snapshot, modules: {**snapshot, "PLUGINS.artifacts": {"slot": "checked"}})
+    callback = Mock(side_effect=lambda snapshot, modules: {**snapshot, "PLUGINS.artifacts": {"slot": {"pin": "checked"}}})
     engine = NeuroEngineService(Mock(), plugin_preparer=callback)
-    engine._applied_snapshot = {"PLUGINS.bindings": [], "CONFIG.engine_revision": "engine"}
+    engine._applied_config = PreparedModuleConfig.from_snapshot(
+        {"PLUGINS.bindings": [], "CONFIG.engine_revision": "engine"}
+    )
     engine._module_snapshot_provider = lambda module: {
         "PLUGINS.bindings": [], "CONFIG.engine_revision": "engine",
         "CONFIG.module_revisions": {module: "revision"},
     }
     selected = engine.selected_module_snapshot("acquisition")
-    assert selected["PLUGINS.artifacts"] == {"slot": "checked"}
+    assert selected["PLUGINS.artifacts"] == {"slot": {"pin": "checked"}}
     assert callback.call_args.args[1] == ("acquisition",)
     assert "PLUGINS.artifacts" not in engine.applied_snapshot
 
@@ -1215,7 +1262,7 @@ async def test_module_acknowledgement_and_rollback_preserve_concurrent_output_up
             {"slot": "actuation.effector", "parameters": {"value": 0}},
         ],
     }
-    service._applied_snapshot = deepcopy(original)
+    service._applied_config = PreparedModuleConfig.from_snapshot(deepcopy(original))
     first, second = deepcopy(original), deepcopy(original)
     first["CONFIG.module_revisions"]["stimulation"] = "s1"
     first["STIMULATION.renderer"] = "new"
@@ -1245,8 +1292,14 @@ def reading_engine():
     engine._running = engine._accepting_commands = True
     engine._engine = Mock()
     engine._engine_thread = Mock(is_alive=lambda: True)
-    engine._applied_snapshot = {"CONFIG.generation": "generation", "CONFIG.module_revisions": {"acquisition": "revision"}}
-    engine._acquisition = Mock(handle_get_status=lambda _: SimpleNamespace(connected=True, connection_id="connection"))
+    engine._applied_config = PreparedModuleConfig.from_snapshot(
+        {"CONFIG.generation": "generation", "CONFIG.module_revisions": {"acquisition": "revision"}}
+    )
+    engine._acquisition = Mock(
+        handle_get_status=lambda _: SimpleNamespace(connected=True, connection_id="connection"),
+        handle_start_stream=AsyncMock(),
+        prepare_processing=AsyncMock(),
+    )
     return engine
 
 
@@ -1261,19 +1314,42 @@ async def test_reading_rejects_stale_identity_without_dispatching(reading_engine
 
 
 @pytest.mark.asyncio
-async def test_reading_checks_identity_in_owned_task_and_does_not_merge_other_requests(reading_engine):
-    entered, release = threading.Event(), threading.Event()
+async def test_start_reading_rejects_unwired_acquisition_without_leaking_admission():
+    engine = NeuroEngineService(engine_factory=lambda _snapshot: MagicMock())
+    engine._running = engine._accepting_commands = True
+    engine._engine = MagicMock()
+    engine._engine_thread = MagicMock(is_alive=lambda: True)
+    engine._acquisition = None
 
-    def read(*args, **kwargs):
+    with pytest.raises(RuntimeError, match="Start the engine and connect the source before reading"):
+        await engine.start_reading(generation="generation", expected_revision="revision", connection_id="connection")
+
+    assert not engine.admission.owns("acquisition")
+    reservation = engine.admission.reserve_transition("acquisition")
+    engine.admission.release_reservation(reservation)
+
+
+@pytest.mark.asyncio
+async def test_reading_checks_identity_in_owned_task_and_does_not_merge_other_requests(reading_engine):
+    from omnibci.application.commands.acquisition_commands import StartStreamCommand
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    prepared_with_ownership = []
+
+    async def read(*args, **kwargs):
         assert reading_engine.admission.owns("acquisition")
         entered.set()
-        assert release.wait(3)
+        await asyncio.wait_for(release.wait(), timeout=3.0)
+
+    async def prepare():
+        prepared_with_ownership.append(reading_engine.admission.owns("acquisition"))
 
     reading_engine._acquisition.handle_start_stream.side_effect = read
+    reading_engine._acquisition.prepare_processing.side_effect = prepare
     request = asyncio.create_task(reading_engine.start_reading(
         generation="generation", expected_revision="revision", connection_id="connection"))
     try:
-        assert await asyncio.to_thread(entered.wait, 1)
+        await asyncio.wait_for(entered.wait(), timeout=1.0)
         with pytest.raises(ProfileRevisionConflict, match="in progress"):
             await reading_engine.start_reading(generation="stale", expected_revision="revision", connection_id="connection")
         request.cancel()
@@ -1284,8 +1360,11 @@ async def test_reading_checks_identity_in_owned_task_and_does_not_merge_other_re
     finally:
         release.set()
         await reading_engine._lifecycle_tasks[("read", "acquisition")]
-    reading_engine._acquisition.handle_start_stream.assert_called_once()
-    reading_engine._acquisition.prepare_processing.assert_called_once()
+    reading_engine._acquisition.handle_start_stream.assert_awaited_once_with(
+        StartStreamCommand(), prepare_processing=False,
+    )
+    reading_engine._acquisition.prepare_processing.assert_awaited_once_with()
+    assert prepared_with_ownership == [False]
 
 
 @pytest.mark.asyncio
@@ -1297,23 +1376,23 @@ async def test_stop_stream_serializes_concurrent_processing_stop_and_allows_acqu
     engine, graph, _, _, signal, calls = running_modules
     graph.acquisition_worker.is_alive.return_value = True
     graph.signal_processing_worker.is_alive.return_value = True
-    entered, release = threading.Event(), threading.Event()
+    entered, release = asyncio.Event(), asyncio.Event()
     receipt = StreamDrainReceipt("foundation", "acquisition", 5, 1, False)
 
-    def request(event_type, payload=None, *, timeout_s=None):
+    async def request(event_type, payload=None, *, timeout_s=None):
         assert event_type is EventType.StopAndDrain
         entered.set()
-        assert release.wait(3)
+        await asyncio.wait_for(release.wait(), timeout=3)
         calls.append("drain_done")
         return CommandResult("stop-1", "StopAndDrain", True, data=receipt.to_dict())
 
     executor = MagicMock()
-    executor.request.side_effect = request
+    executor.request = AsyncMock(side_effect=request)
     real_acquisition = AcquisitionAppService(executor, admission=engine.admission)
     engine._acquisition = real_acquisition
 
-    stream_stop = asyncio.create_task(asyncio.to_thread(real_acquisition.handle_stop_stream, StopStreamCommand()))
-    assert await asyncio.to_thread(entered.wait, 1.0)
+    stream_stop = asyncio.create_task(real_acquisition.handle_stop_stream(StopStreamCommand()))
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
     processing_stop = asyncio.create_task(engine.stop_module("processing"))
     await asyncio.sleep(0.05)
     assert not processing_stop.done()
@@ -1326,9 +1405,9 @@ async def test_stop_stream_serializes_concurrent_processing_stop_and_allows_acqu
     # Acquisition stop re-enters handle_stop_and_drain inside its own
     # single-scope ("acquisition",) stop transition without nested conflicts.
     graph.acquisition_worker.is_alive.return_value = True
-    executor.request.side_effect = lambda event_type, payload=None, *, timeout_s=None: CommandResult(
+    executor.request = AsyncMock(side_effect=lambda event_type, payload=None, *, timeout_s=None: CommandResult(
         "stop-2", "StopAndDrain", True, data=receipt.to_dict(),
-    )
+    ))
     await engine.stop_module("acquisition")
     assert not engine.is_module_running("acquisition")
     assert not engine.admission.requires_recovery("acquisition")
@@ -1392,6 +1471,7 @@ async def test_processing_stop_drains_abandoned_queue_and_blocks_dirty_restart(r
     eng.acquisition_worker.is_alive.return_value = True
     eng.signal_processing_worker.is_alive.return_value = False
     eng._ready_modules.add("acquisition")
+    eng._loop = asyncio.get_running_loop()
     eng._started = True
     from omnibci.domain.ports.acquisition import SourceChunk
     data.put_data(SignalChunk(0, 0, SourceChunk(samples=np.zeros((1, 2)), events=np.zeros(2, dtype=np.int64))))
@@ -1400,7 +1480,7 @@ async def test_processing_stop_drains_abandoned_queue_and_blocks_dirty_restart(r
     assert await eng._drain_abandoned_processing_queue(timeout_s=0.1) is False
     assert eng.processing_queue_dirty is True
     with pytest.raises(RuntimeError, match="cleanup was not confirmed"):
-        await eng._start_module("processing", {})
+        await eng.start_module("processing", {})
 
     # Discard earlier unconsumed flush command and respond to the next flush request.
     while not cmd_queue.empty():

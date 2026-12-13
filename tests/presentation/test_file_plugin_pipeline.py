@@ -151,6 +151,44 @@ def _wait_for_trials(client, *, minimum=1, timeout_s=30.0):
 
 
 @pytest.mark.integration
+def test_processing_before_connect_decodes_every_event_in_a_single_chunk(tmp_path, monkeypatch):
+    monkeypatch.setenv("OMNIBCI_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "settings.toml").write_text(
+        "[LOGGING]\nfile_path=" + json.dumps(str(tmp_path / "host.log"))
+        + "\n[NEUROENGINE]\ncommand_timeout_s=30.0\n", encoding="utf-8",
+    )
+    # The entire recording fits in the first chunk, so a late attachment loses every event.
+    configs = _cnt_cca_configurations(ManagedPluginPackageStore().catalog, chunk_size=74000)
+    with TestClient(create_app(desktop=True)) as client:
+        assert client.post("/api/v1/engine/start").status_code == 200
+        for module, path in (("processing", "/processing/start"), ("acquisition", "/acquisition/connect")):
+            response = client.post("/api/v1" + path, json={
+                "operation_id": str(uuid4()), "configuration": configs[module],
+            })
+            assert response.status_code == 200, response.text
+            assert response.json()["data"]["status"] == "succeeded", response.text
+        snapshot = client.get("/api/v1/runtime/snapshot").json()["data"]
+        readiness = snapshot["signal"]["readiness"]
+        runtime = snapshot["runtime"]
+        connection = snapshot["acquisition"]["connection_id"]
+        assert readiness["ready"], snapshot["signal"]["source_error"]
+        assert readiness["receipt"]["connection_id"] == connection
+        assert readiness["receipt"]["generation"] == runtime["generation"]
+        for module in ("processing", "acquisition"):
+            assert readiness["receipt"][f"{module}_revision"] == runtime["applied"][module]
+        response = client.post("/api/v1/acquisition/stream/start", json={
+            "expected_revision": runtime["applied"]["acquisition"],
+            "generation": runtime["generation"], "connection_id": connection,
+        })
+        assert response.status_code == 200, response.text
+        _wait_for_trials(client)
+        assert client.post("/api/v1/acquisition/stream/stop").status_code == 200
+        epochs = client.get("/api/v1/results/epochs?limit=100").json()["data"]["epochs"]
+        assert [epoch["event_id"] for epoch in reversed(epochs)] == [1] * 4 + [2] * 4 + [3] * 4 + [4] * 4
+        assert len(client.get("/api/v1/results").json()["data"]["trials"]) == 16
+
+
+@pytest.mark.integration
 def test_cnt_replay_serial_and_raced_stop_sequences_exit_cleanly(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -205,9 +243,9 @@ def test_cnt_replay_serial_and_raced_stop_sequences_exit_cleanly(tmp_path, monke
         drain_entered = Event()
         original_drain = container.acquisition_service.handle_stop_and_drain
 
-        def instrumented_drain(*args, **kwargs):
+        async def instrumented_drain(*args, **kwargs):
             drain_entered.set()
-            return original_drain(*args, **kwargs)
+            return await original_drain(*args, **kwargs)
 
         monkeypatch.setattr(container.acquisition_service, "handle_stop_and_drain", instrumented_drain)
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -272,11 +310,11 @@ def test_cnt_replay_failed_detach_drains_abandoned_queue_before_processing_resta
         original_detach = container.signal_setup_service.detach
         failed_once = {"done": False}
 
-        def fail_detach_once(*args, **kwargs):
+        async def fail_detach_once(*args, **kwargs):
             if not failed_once["done"]:
                 failed_once["done"] = True
                 raise CommandTimeoutError("forced-detach-timeout", "DetachProcessingInput", 0.05)
-            return original_detach(*args, **kwargs)
+            return await original_detach(*args, **kwargs)
 
         monkeypatch.setattr(container.signal_setup_service, "detach", fail_detach_once)
         failed_stop = client.post("/api/v1/processing/stop")

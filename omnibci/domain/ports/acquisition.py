@@ -21,8 +21,13 @@ from omnibci.domain.signal_info import MAX_SAFE_INT, SignalInfo, name
 _EMPTY_PARAMETERS: Mapping[str, object] = MappingProxyType({})
 
 
+class _PluginInstance(Protocol):
+    parameters: dict[str, object]
+    resource_root: Path
+
+
 def _init_plugin_fields(
-    instance: object,
+    instance: _PluginInstance,
     parameters: Mapping[str, object],
     resource_root: Path,
 ) -> None:
@@ -76,8 +81,8 @@ class SourceObservation:
         if self.provenance not in ("device-reported", "file-reported", "protocol-defined", "user-declared"):
             raise ValueError("Invalid acquisition provenance")
         if self.signal_info is None:
-            name(self.layout_error, "layout_error")
-            if len(self.layout_error) > 4096:
+            layout_error = name(self.layout_error, "layout_error")
+            if len(layout_error) > 4096:
                 raise ValueError("layout_error must not exceed 4096 characters")
         elif not isinstance(self.signal_info, SignalInfo) or self.layout_error is not None:
             raise ValueError("A valid SignalInfo requires layout_error=None")

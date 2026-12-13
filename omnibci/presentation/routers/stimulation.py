@@ -18,7 +18,6 @@ from omnibci.presentation.schemas.stimulation import (
     StimulationStatusResponse,
 )
 from omnibci.application.commands.stimulation_commands import StartStimTrialCommand
-from omnibci.application.services.command_result_service import call_service_async
 from omnibci.application.services.engine_service import NeuroEngineService
 from omnibci.application.services.stimulation_service import StimulationAppService
 
@@ -60,7 +59,7 @@ async def start_stimulation(
 )
 async def prepare_stimulation(svc: StimulationAppService = Depends(get_stimulation_service)):
     with command_errors(runtime_status=status.HTTP_409_CONFLICT):
-        await call_service_async(svc, "prepare_external_async", "prepare_external")
+        await svc.prepare_external()
         return ApiResponse(message="Stimulation ready for a connection")
 
 
@@ -72,7 +71,7 @@ async def prepare_stimulation(svc: StimulationAppService = Depends(get_stimulati
 )
 async def stop_stimulation(svc: StimulationAppService = Depends(get_stimulation_service)):
     with command_errors():
-        await call_service_async(svc, "stop_async", "stop")
+        await svc.stop()
         return ApiResponse(message="Stimulation stopped")
 
 
@@ -87,8 +86,7 @@ async def start_trial(
     svc: StimulationAppService = Depends(get_stimulation_service),
 ):
     with command_errors():
-        await call_service_async(
-            svc, "handle_start_trial_async", "handle_start_trial",
+        await svc.handle_start_trial(
             StartStimTrialCommand(n_trials=body.n_trials, trial_params=body.trial_params),
         )
         return ApiResponse(message="Trial started")

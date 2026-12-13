@@ -9,7 +9,7 @@ import threading
 import time
 from dataclasses import asdict, replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
@@ -480,7 +480,7 @@ async def test_stop_waits_for_slow_backlog_and_publishes_trial_before_receipt():
 
     event_bus.register_event_listener(EventType.StopAndDrain, stop)
     await event_bus.start()
-    request = asyncio.create_task(asyncio.to_thread(service.handle_stop_and_drain))
+    request = asyncio.create_task(service.handle_stop_and_drain())
     await asyncio.sleep(0.02)
     started = time.monotonic()
     processing_task = asyncio.create_task(processor.serve())
@@ -495,17 +495,18 @@ async def test_stop_waits_for_slow_backlog_and_publishes_trial_before_receipt():
         await event_bus.stop()
 
 
-def test_acquisition_service_requires_structured_evidence_and_preserves_deadline():
+@pytest.mark.asyncio
+async def test_acquisition_service_requires_structured_evidence_and_preserves_deadline():
     receipt = StreamDrainReceipt("g", "r", 3, 1, True)
     executor = MagicMock()
-    executor.request.return_value = CommandResult("id", "StopAndDrain", True, data=receipt.to_dict())
+    executor.request = AsyncMock(return_value=CommandResult("id", "StopAndDrain", True, data=receipt.to_dict()))
     service = AcquisitionAppService(executor)
 
-    assert service.handle_stop_and_drain(timeout_s=42) == receipt
-    executor.request.assert_called_once_with(EventType.StopAndDrain, timeout_s=42)
+    assert await service.handle_stop_and_drain(timeout_s=42) == receipt
+    executor.request.assert_awaited_once_with(EventType.StopAndDrain, timeout_s=42)
     executor.request.return_value = CommandResult("id", "StopAndDrain", True)
     with pytest.raises(RuntimeError, match="valid stream drain evidence"):
-        service.handle_stop_and_drain()
+        await service.handle_stop_and_drain()
 
 
 def test_drain_payloads_are_pickle_safe_and_result_mapping_preserves_receipt():

@@ -3,7 +3,7 @@
 Export the OmniBCI OpenAPI spec to a JSON file.
 
 The spec is the single source of truth for the REST contract; the frontend
-generates its TypeScript types from it (see docs/frontend-separation.md).
+generates its TypeScript types from it (see docs/architecture.md).
 
 Usage (run inside the project venv):
 

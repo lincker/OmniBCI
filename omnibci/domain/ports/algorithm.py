@@ -10,19 +10,23 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal, Optional
+from typing import Literal, Optional, Protocol
 
 from numpy import typing as npt
 
 from omnibci.domain.classification import _normalize_confidence, _normalize_target_id
-from omnibci.domain.ports.acquisition import SourceChunk, _init_plugin_fields
+from omnibci.domain.ports.acquisition import SourceChunk, _PluginInstance, _init_plugin_fields
 from omnibci.domain.signal_info import SignalInfo, integer, safe_integer
 
 _EMPTY_PARAMETERS: Mapping[str, object] = MappingProxyType({})
 
 
+class _ProcessingPluginInstance(_PluginInstance, Protocol):
+    input_signal: SignalInfo
+
+
 def _init_processing_fields(
-    instance: object,
+    instance: _ProcessingPluginInstance,
     input_signal: SignalInfo,
     parameters: Mapping[str, object],
     resource_root: Path,

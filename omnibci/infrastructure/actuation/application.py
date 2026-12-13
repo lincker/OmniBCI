@@ -31,8 +31,7 @@ import time
 from queue import Empty, Full, Queue
 from typing import Any
 
-from omnibci.application.command_contracts import command_contract
-from omnibci.application.events import CommandFailureKind, CommandRequest, CommandResult
+from omnibci.application.events import CommandFailureKind, CommandResult
 from omnibci.shared.events import Event, EventType
 from omnibci.infrastructure.async_lifecycle import await_owned
 from omnibci.infrastructure.ipc.output_node_host import OutputNodeHost
@@ -52,6 +51,7 @@ logger = logging.getLogger(__name__)
 class Actuation(OutputNodeHost):
     _role = "actuation"
     _node_label = "Actuation"
+    _invalid_payload_failure_kind = CommandFailureKind.REJECTED
 
     def __init__(
         self,
@@ -90,11 +90,7 @@ class Actuation(OutputNodeHost):
         startup_complete = False
         self.cleanup_confirmed = False
         try:
-            if self._stop_requested():
-                self._report_startup_failed(
-                    "preflight",
-                    RuntimeError("stop requested before Actuation startup"),
-                )
+            if self._abort_if_stopped_during_startup("preflight", preposition="before"):
                 return
             await self.start()
             self._heartbeat_task = asyncio.create_task(self._heartbeat())
@@ -104,12 +100,7 @@ class Actuation(OutputNodeHost):
             self._report_startup_ready()
             startup_complete = True
 
-            while not self._stop_requested():
-                await self.execute_command()
-                if self._stop_requested():
-                    break
-                if getattr(self, "_paused", False) or self.command_queue.empty():
-                    await self._wait_for_wakeup()
+            await self._run_command_loop()
         except asyncio.CancelledError:
             if not startup_complete:
                 self._report_startup_failed(
@@ -189,10 +180,7 @@ class Actuation(OutputNodeHost):
             await self.stop()
         except BaseException as exc:
             errors.append(exc)
-        if len(errors) == 1:
-            raise errors[0]
-        if errors:
-            raise BaseExceptionGroup("Actuation cleanup failed", errors)
+        self._raise_shutdown_errors(errors, "Actuation cleanup failed")
 
     async def start(self):
         logger.info('---ActuationMain start---')
@@ -217,8 +205,7 @@ class Actuation(OutputNodeHost):
 
     async def _await_managed_connection(self) -> None:
         """Wait for the verified connection before commands can run."""
-        if (getattr(self, "_startup_reporter", None) is None
-                and not getattr(self, "_external_node", False)):
+        if not self._requires_managed_connection():
             return
         try:
             await self.peer_channel.wait_until_connected(self._connect_timeout_s())
@@ -226,9 +213,12 @@ class Actuation(OutputNodeHost):
             if not getattr(self, "_reconnect_requested", False):
                 raise
 
+    async def _wait_next_command(self) -> None:
+        if getattr(self, "_paused", False) or self.command_queue.empty():
+            await self._wait_for_wakeup()
+
     async def execute_command(self):
-        if getattr(self, "_external_node", False) and not self.peer_channel.is_connected:
-            self._connection_lost()
+        if not self._check_external_connection():
             return
         if getattr(self, "_paused", False):
             return
@@ -368,19 +358,6 @@ class Actuation(OutputNodeHost):
             ),
         ))
 
-    def _control_request(self, event):
-        request = CommandRequest.from_value(event.data)
-        if request is not None:
-            try:
-                command_contract(event.type).parse_payload(request.payload)
-            except (TypeError, ValueError) as exc:
-                self.event_bus.put_event(Event(EventType.CommandResult, CommandResult(
-                    request.command_id, event.type.name, False, str(exc), "INVALID_COMMAND_PAYLOAD",
-                    CommandFailureKind.REJECTED,
-                )))
-                return None
-        return request
-
     def _request_settlement(self, event: Event) -> None:
         """Leave the EventBus free to forward heartbeats while a driver finishes."""
         request = self._control_request(event)
@@ -432,15 +409,12 @@ class Actuation(OutputNodeHost):
                 await self._call_device(self.actuator.quiesce)
                 self._outputs_settled = True
                 self._settlement_error = None
-            snapshot = getattr(self, "_runtime_snapshot", {})
             result = CommandResult(
                 request.command_id, EventType.SettleActuation.name, ok=True,
                 data={
                     "paused": True, "pending_cancelled": cancelled,
                     "execution_complete": True, "outputs_settled": True,
-                    "generation": snapshot.get("CONFIG.generation"),
-                    "module_revision": snapshot.get("CONFIG.module_revisions", {}).get("actuation"),
-                    "engine_revision": snapshot.get("CONFIG.engine_revision"),
+                    **self._runtime_identity_receipt(),
                 },
             )
         except Exception as exc:
@@ -479,12 +453,12 @@ class Actuation(OutputNodeHost):
             else:
                 self._paused = False
                 self._signal_wake()
-                snapshot = self._runtime_snapshot
                 result = CommandResult(
                     request.command_id, EventType.ResumeActuation.name, ok=True,
-                    data={"resumed": True, "paused": False, "generation": snapshot.get("CONFIG.generation"),
-                          "module_revision": snapshot.get("CONFIG.module_revisions", {}).get("actuation"),
-                          "engine_revision": snapshot.get("CONFIG.engine_revision")},
+                    data={
+                        "resumed": True, "paused": False,
+                        **self._runtime_identity_receipt(require_snapshot=True),
+                    },
                 )
         self.event_bus.put_event(Event(EventType.CommandResult, result))
 

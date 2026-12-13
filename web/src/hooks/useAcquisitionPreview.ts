@@ -4,6 +4,13 @@ import { api, type AcquisitionPreview as Preview, type AcquisitionPreviewChunk a
 export const CARD_POLL_MS = 1500;
 const FINAL_RETRIES = 3;
 
+export class PreviewStatusUnavailableError extends Error {
+  constructor() {
+    super("Preview status is unavailable for this generation.");
+    this.name = "PreviewStatusUnavailableError";
+  }
+}
+
 export type PreviewReaders = {
   onPreview?: (preview: Preview) => Chunk | null | Promise<Chunk | null>;
   readChunk?: typeof api.acqPreviewChunk;
@@ -34,7 +41,7 @@ export function usePreviewPoll(generation: string | null | undefined, streaming:
       try {
         const preview = await api.acqPreview(generation);
         if (!alive) return;
-        if (preview?.generation !== generation) throw new Error("Preview status is unavailable for this generation.");
+        if (preview?.generation !== generation) throw new PreviewStatusUnavailableError();
         setData(preview);
         setError(null);
         const waveform = onPreview?.(preview);

@@ -301,13 +301,20 @@ async def test_stream_prepares_only_processing_and_keeps_receipt(monkeypatch):
 
     calls = []
     plan = {"schema_version": 2}
-    monkeypatch.setattr(SignalSetupService, "prepare", lambda self: calls.append("processing") or plan)
+
+    async def fake_prepare(self):
+        calls.append("processing")
+        return plan
+
+    monkeypatch.setattr(SignalSetupService, "prepare", fake_prepare)
     container = await build_container()
     try:
         container.actuation_process_manager.start = Mock()
 
-        assert container.acquisition_service._prepare_signal() == plan
-        assert calls == ["processing"]
+        assert container.acquisition_service._prepare_signal is None
+        assert await container.runtime_configuration.executor.prepare_processing() == plan
+        assert await container.engine_service._try_prepare_processing() == plan
+        assert calls == ["processing", "processing"]
         container.actuation_process_manager.start.assert_not_called()
     finally:
         await container.engine_service.shutdown()
@@ -598,7 +605,7 @@ async def test_disconnected_actuation_keeps_listener_for_prepare_and_releases_it
                                                            "ACTUATION.server_ip": "127.0.0.1",
                                                            "ACTUATION.server_port": unused_tcp_port}})
             owner = container.actuation_service
-            owner.prepare_external()
+            await owner.prepare_external()
             snapshot = prepared_snapshot(owner.applied_snapshot)
             receipt = execution_receipt(snapshot, "actuation", snapshot["CONFIG.operation_id"])
             node = actuation_client_config("127.0.0.1", unused_tcp_port, receipt=receipt, reconnect=False).transport
@@ -625,7 +632,7 @@ async def test_disconnected_actuation_keeps_listener_for_prepare_and_releases_it
     assert not app.state.shutdown_complete
     restarted = create_app()
     async with restarted.router.lifespan_context(restarted):
-        restarted.state.actuation_service.prepare_external()
+        await restarted.state.actuation_service.prepare_external()
         assert restarted.state.actuation_service.applied_snapshot["ACTUATION.server_port"] == unused_tcp_port
         assert restarted.state.container.ipc_runtime.is_peer_ready("actuation")
 

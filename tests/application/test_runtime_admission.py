@@ -140,24 +140,27 @@ def test_engine_scope_excludes_outputs_but_server_shutdown_includes_them(role):
 
 
 @pytest.mark.asyncio
-async def test_synchronous_stop_waits_for_async_owner_and_preserves_internal_stops():
+async def test_async_stop_waits_for_owner_and_preserves_internal_stops():
     gate = RuntimeAdmission()
     reservation = gate.reserve_transition("stimulation")
-    waiting, stopped = Event(), Event()
+    waiting, stopped = asyncio.Event(), asyncio.Event()
 
-    def stop():
+    async def stop():
         waiting.set()
-        with gate.stop_transition_sync("stimulation"):
+        async with gate.stop_transition("stimulation"):
             stopped.set()
 
-    thread = Thread(target=stop)
-    thread.start()
-    assert waiting.wait(1)
+    task = asyncio.create_task(stop())
+    await asyncio.wait_for(waiting.wait(), 1)
+    await asyncio.sleep(0)
     with gate.transition("stimulation", reservation=reservation):
-        with gate.stop_transition_sync("stimulation"):
+        async with gate.stop_transition("stimulation"):
             assert not stopped.is_set()
-    await asyncio.to_thread(thread.join, 1)
+    await asyncio.wait_for(task, 1)
     assert stopped.is_set()
+    assert not gate._owners
+    assert not gate._stopping
+    assert not gate._waiters
 
 
 @pytest.mark.asyncio
@@ -209,16 +212,14 @@ def test_public_recovery_flag_changes_only_when_quarantine_is_explicitly_cleared
 
 
 @pytest.mark.asyncio
-async def test_reserved_command_handoff_and_explicit_lock_owner_survive_caller_cancellation():
-    from omnibci.application.runtime_admission import AsyncSyncRLock
-
+async def test_reserved_command_handoff_and_async_lock_survive_caller_cancellation():
     gate = RuntimeAdmission()
-    lock = AsyncSyncRLock()
+    lock = asyncio.Lock()
     entered = asyncio.Event()
     release = asyncio.Event()
-    op_owner = ("operation", object())
+    stop_entered = asyncio.Event()
 
-    await lock.acquire_async(owner=op_owner)
+    await lock.acquire()
     reservation = gate.reserve_command("stimulation")
     assert reservation is not None
 
@@ -228,10 +229,14 @@ async def test_reserved_command_handoff_and_explicit_lock_owner_survive_caller_c
                 entered.set()
                 await release.wait()
         finally:
-            lock.release(owner=op_owner)
+            lock.release()
 
     async def await_shielded():
         return await asyncio.shield(op_task)
+
+    async def concurrent_stop():
+        async with gate.stop_transition("stimulation"):
+            stop_entered.set()
 
     op_task = asyncio.create_task(owned_work())
     caller = asyncio.create_task(await_shielded())
@@ -241,15 +246,27 @@ async def test_reserved_command_handoff_and_explicit_lock_owner_survive_caller_c
     with pytest.raises(asyncio.CancelledError):
         await caller
 
-    # Both the command reservation and explicit lock owner stay held until owned_work finishes.
+    # Both the command reservation and async lock stay held until owned_work finishes.
     with pytest.raises(ProfileRevisionConflict):
         gate.reserve_transition("stimulation")
-    waiter = asyncio.create_task(lock.acquire_async(owner=("operation", object())))
+    waiter = asyncio.create_task(lock.acquire())
+    stop_task = asyncio.create_task(concurrent_stop())
     await asyncio.sleep(0.02)
     assert not waiter.done()
+    assert not stop_entered.is_set()
+    # A queued caller cannot bypass the waiting stop_transition once stop closes admission.
+    with pytest.raises(ProfileRevisionConflict, match="stop is in progress"):
+        gate.reserve_command("stimulation")
 
     release.set()
     await asyncio.wait_for(op_task, timeout=1.0)
+    await asyncio.wait_for(stop_task, timeout=1.0)
     await asyncio.wait_for(waiter, timeout=1.0)
+    lock.release()
+    assert stop_entered.is_set()
+    assert not lock.locked()
+    assert not gate._owners
+    assert not gate._stopping
+    assert not gate._waiters
     with gate.transition("stimulation"):
         pass

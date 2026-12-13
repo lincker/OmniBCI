@@ -6,15 +6,22 @@ Keeps acquisition routing and result-waiting logic out of the routers.
 """
 
 import asyncio
-import logging
-from contextlib import nullcontext
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
+from dataclasses import dataclass, replace
+import logging
+from threading import RLock
+from types import MappingProxyType
+from typing import Any, TypeVar
 from uuid import uuid4
 from omnibci.application.acquisition_preview import PreviewSelection
 from omnibci.application.configuration.errors import ProfileRevisionConflict
-from omnibci.application.runtime_admission import AsyncSyncRLock, admitted
+from omnibci.application.ports.runtime_view import RuntimeStateView
+from omnibci.application.runtime_admission import admitted
 from omnibci.application.processing_source import acquisition_binding_key, binding_selection_id, source_id_for
 from omnibci.application.source_expectations import compare_source_expectations
+from omnibci.domain.signal_info import SignalInfo
 
 from omnibci.shared.events import EventType, Event
 from omnibci.application.commands.acquisition_commands import (
@@ -31,12 +38,71 @@ from omnibci.application.events import AcquisitionSnapshot, CommandFailureKind, 
 from omnibci.application.services.command_result_service import (
     CommandExecutor,
     CommandRejectedError,
-    call_service_async,
-    request_command_async,
 )
 from omnibci.application.source_metadata import descriptor_layout, metadata_receipt
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
+
+
+def _freeze_value(value):
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze_value(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(item) for item in value)
+    return deepcopy(value)
+
+
+def _thaw_value(value):
+    if isinstance(value, Mapping):
+        return {key: _thaw_value(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw_value(item) for item in value]
+    return deepcopy(value)
+
+
+@dataclass(frozen=True)
+class AcquisitionObservation:
+    """Immutable snapshot of worker connection state and confirmed source metadata."""
+
+    connected: bool = False
+    streaming: bool = False
+    connection_id: str | None = None
+    source_id: str | None = None
+    descriptor: SignalInfo | None = None
+    raw_metadata: Mapping | None = None
+    descriptor_owner: object = None
+    invalidation_epoch: int = 0
+
+    def __post_init__(self) -> None:
+        if self.raw_metadata is not None and not isinstance(self.raw_metadata, MappingProxyType):
+            object.__setattr__(self, "raw_metadata", _freeze_value(self.raw_metadata))
+        if self.descriptor_owner is not None:
+            object.__setattr__(self, "descriptor_owner", _freeze_value(self.descriptor_owner))
+
+    def descriptor_copy(self) -> dict | None:
+        if self.descriptor is None or self.raw_metadata is None:
+            return None
+        return _thaw_value(self.raw_metadata["descriptor"])
+
+    def metadata_copy(self) -> dict | None:
+        if self.raw_metadata is None:
+            return None
+        return _thaw_value(self.raw_metadata)
+
+    def descriptor_for(self, binding: dict | None) -> dict | None:
+        if _freeze_value(acquisition_binding_key(binding)) != self.descriptor_owner:
+            return None
+        return self.descriptor_copy()
+
+
+@dataclass(frozen=True)
+class _MetadataReadContext:
+    binding: dict | None
+    owner_key: object
+    generation: str | None
+    start_epoch: int
+    start_connection_id: str | None
 
 
 class AcquisitionAppService:
@@ -55,195 +121,161 @@ class AcquisitionAppService:
         *,
         preview_provider=None,
         generation_provider=None,
+        runtime_view: RuntimeStateView | None = None,
     ) -> None:
         self._admission = admission
         # Use injected settings only for optional device status metadata.
         self._settings = settings
         self._command_executor = command_executor
-        # Projection of worker-reported device state (AcquisitionState events);
-        # command handlers no longer guess — see on_acquisition_state().
-        self._connected = False
-        self._streaming = False
-        self._connection_id = None
-        self.lifecycle_lock = AsyncSyncRLock()
+        # Atomic projection of worker-reported device state (AcquisitionState)
+        # and confirmed source metadata; read without acquiring _lifecycle_lock.
+        self._state_lock = RLock()
+        self._observation = AcquisitionObservation()
+        self._lifecycle_lock = asyncio.Lock()
         self._prepare_signal = None
-        self._prepare_signal_async = None
-        self._metadata_binding = None
+        self._metadata_binding = runtime_view.acquisition_binding if runtime_view is not None else None
+        self._owner_guard = runtime_view.acquisition_owner_guard if runtime_view is not None else None
         self._preview_provider = preview_provider
-        self._generation_provider = generation_provider
-        self._state_listeners = []
-        self._clear_metadata()
+        self._generation_provider = (
+            generation_provider
+            if generation_provider is not None
+            else (lambda: runtime_view.generation)
+            if runtime_view is not None
+            else None
+        )
+        self._state_listeners: list[Callable[[], Any]] = []
+
+    async def run_serialized(self, operation: Callable[[], Awaitable[_T]]) -> _T:
+        """Serialize a worker-bound operation with Acquisition lifecycle commands."""
+        async with self._lifecycle_lock:
+            return await operation()
 
     def add_state_listener(self, callback) -> None:
         """Register a non-blocking callback invoked when acquisition state or metadata changes."""
-        if callback not in self._state_listeners:
-            self._state_listeners.append(callback)
+        with self._state_lock:
+            if callback not in self._state_listeners:
+                self._state_listeners.append(callback)
 
     def _notify_state_changed(self) -> None:
-        for listener in tuple(self._state_listeners):
+        with self._state_lock:
+            listeners = tuple(self._state_listeners)
+        for listener in listeners:
             try:
                 listener()
             except Exception:
                 logger.exception("Acquisition state listener failed")
 
-    def set_signal_preparer(self, callback, *, async_callback=None) -> None:
-        """Install the signal preparation application service after composition."""
+    def set_signal_preparer(self, callback) -> None:
+        """Install the async signal preparation callback after composition."""
         self._prepare_signal = callback
-        self._prepare_signal_async = async_callback
 
-    def set_metadata_binding(self, binding_provider) -> None:
+    def set_metadata_binding(self, binding_provider, *, owner_guard=None) -> None:
         """Scope connection metadata to the binding that owns the running source."""
         self._metadata_binding = binding_provider
+        self._owner_guard = owner_guard
+
+    @contextmanager
+    def _owner_context(self):
+        """Capture (binding, generation) outside _state_lock; hold engine guard when wired."""
+        if self._owner_guard is not None:
+            with self._owner_guard() as owner_state:
+                yield owner_state
+            return
+        binding = deepcopy(self._metadata_binding()) if self._metadata_binding is not None else None
+        generation = self._generation_provider() if self._generation_provider is not None else None
+        yield binding, generation
+
+    def observe(self) -> AcquisitionObservation:
+        """Capture one coherent immutable acquisition observation without blocking on workers."""
+        with self._state_lock:
+            return self._observation
 
     @property
     def cached_descriptor(self) -> dict | None:
         """Return the last confirmed metadata; disconnect invalidates this view."""
-        return deepcopy(self._raw_metadata["descriptor"]) if self._descriptor is not None else None
+        return self.observe().descriptor_copy()
 
     @property
     def is_streaming(self) -> bool:
         """Return the most recent worker-reported streaming state."""
-        return self._streaming
+        return self.observe().streaming
 
     def cached_descriptor_for(self, binding: dict | None) -> dict | None:
         """Return an observation only for the acquisition selection that owns it."""
-        with self.lifecycle_lock:
-            if acquisition_binding_key(binding) != self._descriptor_owner:
-                return None
-            return self.cached_descriptor
+        return self.observe().descriptor_for(binding)
 
     # ------------------------------------------------------------------
     # Command handlers
     # ------------------------------------------------------------------
 
-    def handle_connect(self, cmd: ConnectDataProviderCommand, *, prepare_processing=True) -> None:
+    async def handle_connect(self, cmd: ConnectDataProviderCommand, *, prepare_processing=True) -> None:
         with self._admission.command("acquisition") if self._admission is not None else nullcontext():
-            with self.lifecycle_lock:
-                self._command_executor.request(EventType.ConnectDataProvider, None)
-        self._capture_descriptor()
+            async with self._lifecycle_lock:
+                await self._command_executor.request(EventType.ConnectDataProvider, None)
+        await self._capture_descriptor()
         if prepare_processing:
-            self.prepare_processing()
+            await self.prepare_processing()
         logger.info("ConnectDataProvider event dispatched")
 
-    async def handle_connect_async(self, cmd: ConnectDataProviderCommand, *, prepare_processing=True) -> None:
-        with self._admission.command("acquisition") if self._admission is not None else nullcontext():
-            async with self.lifecycle_lock:
-                await request_command_async(self._command_executor, EventType.ConnectDataProvider, None)
-        await self._capture_descriptor_async()
-        if prepare_processing:
-            await self.prepare_processing_async()
-        logger.info("ConnectDataProvider event dispatched")
-
-    def handle_disconnect(self, cmd: DisconnectDataProviderCommand) -> None:
-        with self._admission.stop_transition_sync("acquisition") if self._admission is not None else nullcontext():
-            with self.lifecycle_lock:
-                self._clear_metadata()
-                self._command_executor.request(EventType.DisconnectDataProvider, None)
+    async def handle_disconnect(self, cmd: DisconnectDataProviderCommand) -> None:
+        cleared = False
+        try:
+            if self._admission is not None:
+                async with self._admission.stop_transition("acquisition"):
+                    async with self._lifecycle_lock:
+                        cleared = self._clear_metadata(invalidate=True)
+                        await self._command_executor.request(EventType.DisconnectDataProvider, None)
+            else:
+                async with self._lifecycle_lock:
+                    cleared = self._clear_metadata(invalidate=True)
+                    await self._command_executor.request(EventType.DisconnectDataProvider, None)
+        finally:
+            if cleared:
+                self._notify_state_changed()
         logger.info("DisconnectDataProvider event dispatched")
 
-    async def handle_disconnect_async(self, cmd: DisconnectDataProviderCommand) -> None:
-        if self._admission is not None:
-            async with self._admission.stop_transition("acquisition"):
-                async with self.lifecycle_lock:
-                    self._clear_metadata()
-                    await request_command_async(self._command_executor, EventType.DisconnectDataProvider, None)
-        else:
-            async with self.lifecycle_lock:
-                self._clear_metadata()
-                await request_command_async(self._command_executor, EventType.DisconnectDataProvider, None)
-        logger.info("DisconnectDataProvider event dispatched")
-
-    def handle_start_stream(self, cmd: StartStreamCommand, *, prepare_processing=True) -> None:
-        self._capture_descriptor()
+    async def handle_start_stream(self, cmd: StartStreamCommand, *, prepare_processing=True) -> None:
+        await self._capture_descriptor()
         with self._admission.command("acquisition") if self._admission is not None else nullcontext():
-            with self.lifecycle_lock:
-                self._command_executor.request(EventType.StartStream, None)
+            async with self._lifecycle_lock:
+                await self._command_executor.request(EventType.StartStream, None)
         if prepare_processing:
-            self.prepare_processing()
+            await self.prepare_processing()
         logger.info("StartStream event dispatched")
 
-    async def handle_start_stream_async(self, cmd: StartStreamCommand, *, prepare_processing=True) -> None:
-        await self._capture_descriptor_async()
-        with self._admission.command("acquisition") if self._admission is not None else nullcontext():
-            async with self.lifecycle_lock:
-                await request_command_async(self._command_executor, EventType.StartStream, None)
-        if prepare_processing:
-            await self.prepare_processing_async()
-        logger.info("StartStream event dispatched")
-
-    def _capture_descriptor(self):
-        if self._descriptor is None:
+    async def _capture_descriptor(self):
+        if self.observe().descriptor is None:
             try:
-                self.get_descriptor(refresh=True)
+                await self.get_descriptor(refresh=True)
             except Exception as exc:
                 logger.warning("Source metadata is unavailable: %s", exc)
 
-    async def _capture_descriptor_async(self):
-        if self._descriptor is None:
-            try:
-                await self.get_descriptor_async(refresh=True)
-            except Exception as exc:
-                logger.warning("Source metadata is unavailable: %s", exc)
-
-    def prepare_processing(self):
+    async def prepare_processing(self):
         if self._prepare_signal is not None:
             try:
-                self._prepare_signal()
+                await self._prepare_signal()
             except Exception as exc:
                 logger.warning("Processing input remains unavailable: %s", exc)
 
-    async def prepare_processing_async(self):
-        if self._prepare_signal_async is not None:
-            try:
-                await self._prepare_signal_async()
-            except Exception as exc:
-                logger.warning("Processing input remains unavailable: %s", exc)
-        elif self._prepare_signal is not None:
-            try:
-                await asyncio.to_thread(self._prepare_signal)
-            except Exception as exc:
-                logger.warning("Processing input remains unavailable: %s", exc)
-
-    def handle_stop_stream(self, cmd: StopStreamCommand) -> None:
+    async def handle_stop_stream(self, cmd: StopStreamCommand) -> None:
         # Hold both acquisition and processing scopes so a concurrent
         # stop_module("processing") waits for the in-flight StopAndDrain
         # barrier to settle before stopping the consumer.
-        with (self._admission.stop_transition_sync(("acquisition", "processing"))
-              if self._admission is not None else nullcontext()):
-            self.handle_stop_and_drain()
-        logger.info("Stream stopped and processing drained")
-
-    async def handle_stop_stream_async(self, cmd: StopStreamCommand) -> None:
         if self._admission is not None:
             async with self._admission.stop_transition(("acquisition", "processing")):
-                await call_service_async(self, "handle_stop_and_drain_async", "handle_stop_and_drain")
+                await self.handle_stop_and_drain()
         else:
-            await call_service_async(self, "handle_stop_and_drain_async", "handle_stop_and_drain")
+            await self.handle_stop_and_drain()
         logger.info("Stream stopped and processing drained")
 
     @admitted(scopes="acquisition", recovery=True)
-    def handle_stop_and_drain(
+    async def handle_stop_and_drain(
         self, *, timeout_s: float | None = None,
     ) -> StreamDrainReceipt:
         """Wait for processing evidence after acquisition joins its producer."""
-        with self.lifecycle_lock:
-            result = self._command_executor.request(
+        async with self._lifecycle_lock:
+            result = await self._command_executor.request(
                 EventType.StopAndDrain, timeout_s=timeout_s,
-            )
-        try:
-            receipt = StreamDrainReceipt.from_value(result.data)
-        except ValueError as exc:
-            raise RuntimeError("Worker did not provide valid stream drain evidence") from exc
-        return receipt
-
-    @admitted(scopes="acquisition", recovery=True)
-    async def handle_stop_and_drain_async(
-        self, *, timeout_s: float | None = None,
-    ) -> StreamDrainReceipt:
-        """Async variant waiting for processing evidence without blocking a worker thread."""
-        async with self.lifecycle_lock:
-            result = await request_command_async(
-                self._command_executor, EventType.StopAndDrain, timeout_s=timeout_s,
             )
         try:
             receipt = StreamDrainReceipt.from_value(result.data)
@@ -260,10 +292,10 @@ class AcquisitionAppService:
         streaming' (stale) while the engine panel correctly shows the
         acquisition process gone.
         """
-        self._connected = False
-        self._streaming = False
-        self._connection_id = None
-        self._clear_metadata()
+        with self._state_lock:
+            self._observation = AcquisitionObservation(
+                invalidation_epoch=self._observation.invalidation_epoch + 1,
+            )
         self._notify_state_changed()
 
     # ------------------------------------------------------------------
@@ -278,11 +310,33 @@ class AcquisitionAppService:
             logger.error("AcquisitionState payload is %s, not AcquisitionSnapshot",
                          type(snap).__name__)
             return
-        self._connected = snap.connected
-        self._streaming = snap.streaming
-        if not snap.connected or snap.connection_id != self._connection_id:
-            self._clear_metadata()
-        self._connection_id = snap.connection_id if snap.connected else None
+        owner_ctx = self._owner_context() if snap.connected else nullcontext((None, None))
+        with owner_ctx as (binding, _):
+            connected_source = (
+                self._configured_source_id(binding) if snap.connected else None
+            )
+            with self._state_lock:
+                current = self._observation
+                next_connection = snap.connection_id if snap.connected else None
+                replaced = (
+                    not snap.connected
+                    or (current.connection_id is not None and snap.connection_id != current.connection_id)
+                )
+                keep_metadata = bool(snap.connected and snap.connection_id == current.connection_id)
+                self._observation = AcquisitionObservation(
+                    connected=snap.connected,
+                    streaming=snap.streaming,
+                    connection_id=next_connection,
+                    source_id=(
+                        current.source_id
+                        if keep_metadata and current.source_id is not None
+                        else connected_source
+                    ),
+                    descriptor=current.descriptor if keep_metadata else None,
+                    raw_metadata=current.raw_metadata if keep_metadata else None,
+                    descriptor_owner=current.descriptor_owner if keep_metadata else None,
+                    invalidation_epoch=current.invalidation_epoch + (1 if replaced else 0),
+                )
         self._notify_state_changed()
 
     # ------------------------------------------------------------------
@@ -290,155 +344,159 @@ class AcquisitionAppService:
     # ------------------------------------------------------------------
 
     @admitted(scopes=())
-    def get_metadata(self, *, refresh: bool = False) -> dict:
+    async def get_metadata(self, *, refresh: bool = False) -> dict:
         """Read plugin metadata for the current connection without saving a profile."""
-        with self.lifecycle_lock:
-            self._read_metadata(refresh=refresh)
-            data = deepcopy(self._raw_metadata)
-        self._notify_state_changed()
+        changed = False
+        try:
+            async with self._lifecycle_lock:
+                context, cleared = self._begin_metadata_read()
+                changed = cleared
+                result = await self._command_executor.request(
+                    EventType.GetSourceMetadata, {"refresh": refresh}, timeout_s=5.0,
+                )
+                _, observation = self._apply_metadata_result(context, result)
+                changed = True
+                data = observation.metadata_copy()
+        finally:
+            if changed:
+                self._notify_state_changed()
+        assert data is not None
         return data
 
     @admitted(scopes=())
-    async def get_metadata_async(self, *, refresh: bool = False) -> dict:
-        """Async variant reading plugin metadata without blocking a worker thread."""
-        async with self.lifecycle_lock:
-            await self._read_metadata_async(refresh=refresh)
-            data = deepcopy(self._raw_metadata)
-        self._notify_state_changed()
-        return data
-
-    @admitted(scopes=())
-    def get_descriptor(self, *, refresh: bool = False) -> dict:
+    async def get_descriptor(self, *, refresh: bool = False) -> dict:
         """Return the internal signal description required to prepare processing."""
-        with self.lifecycle_lock:
-            result = self._read_metadata(refresh=refresh)
-            if self._descriptor is None:
-                raise CommandRejectedError(CommandResult(
-                    result.command_id, result.command, False,
-                    message=result.data["descriptor_error"] or "Source does not provide a valid acquisition descriptor",
-                    error_code="INVALID_ACQUISITION_DESCRIPTOR", failure_kind=CommandFailureKind.REJECTED,
-                ))
-            return self.cached_descriptor
+        changed = False
+        try:
+            async with self._lifecycle_lock:
+                context, cleared = self._begin_metadata_read()
+                changed = cleared
+                result = await self._command_executor.request(
+                    EventType.GetSourceMetadata, {"refresh": refresh}, timeout_s=5.0,
+                )
+                result, observation = self._apply_metadata_result(context, result)
+                changed = True
+                descriptor = observation.descriptor_copy()
+                if descriptor is None:
+                    raise CommandRejectedError(CommandResult(
+                        result.command_id, result.command, False,
+                        message=result.data["descriptor_error"] or "Source does not provide a valid acquisition descriptor",
+                        error_code="INVALID_ACQUISITION_DESCRIPTOR", failure_kind=CommandFailureKind.REJECTED,
+                    ))
+        finally:
+            if changed:
+                self._notify_state_changed()
+        return descriptor
 
-    @admitted(scopes=())
-    async def get_descriptor_async(self, *, refresh: bool = False) -> dict:
-        """Async variant returning the internal signal description."""
-        async with self.lifecycle_lock:
-            result = await self._read_metadata_async(refresh=refresh)
-            if self._descriptor is None:
-                raise CommandRejectedError(CommandResult(
-                    result.command_id, result.command, False,
-                    message=result.data["descriptor_error"] or "Source does not provide a valid acquisition descriptor",
-                    error_code="INVALID_ACQUISITION_DESCRIPTOR", failure_kind=CommandFailureKind.REJECTED,
-                ))
-            return self.cached_descriptor
+    def _begin_metadata_read(self) -> tuple[_MetadataReadContext, bool]:
+        with self._owner_context() as (binding, generation):
+            owner_key = _freeze_value(acquisition_binding_key(binding))
+            with self._state_lock:
+                current = self._observation
+                had_metadata = (
+                    current.descriptor is not None
+                    or current.raw_metadata is not None
+                    or current.descriptor_owner is not None
+                )
+                if had_metadata:
+                    self._observation = replace(
+                        current,
+                        descriptor=None,
+                        raw_metadata=None,
+                        descriptor_owner=None,
+                    )
+                context = _MetadataReadContext(
+                    binding=binding,
+                    owner_key=owner_key,
+                    generation=generation,
+                    start_epoch=current.invalidation_epoch,
+                    start_connection_id=current.connection_id,
+                )
+                return context, had_metadata
 
-    def _apply_metadata_result(self, binding, result):
+    def _apply_metadata_result(self, context: _MetadataReadContext, result):
         try:
             value = metadata_receipt(result.data)
         except (TypeError, ValueError) as exc:
             raise RuntimeError(str(exc)) from exc
         metadata = descriptor_layout(value["descriptor"]) if value["descriptor"] is not None else None
-        self._descriptor = metadata
-        self._raw_metadata = deepcopy({key: value[key] for key in ("source_id", "connection_id", "metadata", "descriptor")})
-        self._raw_metadata["comparison"] = (
-            compare_source_expectations(binding, value["descriptor"]) if metadata is not None else None
+        raw_metadata = {
+            key: deepcopy(value[key]) for key in ("source_id", "connection_id", "metadata", "descriptor")
+        }
+        raw_metadata["comparison"] = (
+            compare_source_expectations(context.binding, value["descriptor"]) if metadata is not None else None
         )
-        self._notify_state_changed()
-        self._descriptor_owner = acquisition_binding_key(binding)
-        self._connection_id = value["connection_id"]
-        return result
+        frozen_raw = _freeze_value(raw_metadata)
+        reply_connection = value["connection_id"]
+        with self._owner_context() as (current_binding, current_generation):
+            current_owner = _freeze_value(acquisition_binding_key(current_binding))
+            with self._state_lock:
+                current = self._observation
+                if (
+                    current.invalidation_epoch != context.start_epoch
+                    or (context.start_connection_id is not None and reply_connection != context.start_connection_id)
+                    or (current.connection_id is not None and current.connection_id != reply_connection)
+                    or current_owner != context.owner_key
+                    or current_generation != context.generation
+                ):
+                    raise ProfileRevisionConflict("Source connection changed while reading metadata")
+                published = AcquisitionObservation(
+                    connected=current.connected,
+                    streaming=current.streaming,
+                    connection_id=reply_connection,
+                    source_id=value["source_id"],
+                    descriptor=metadata,
+                    raw_metadata=frozen_raw,
+                    descriptor_owner=context.owner_key,
+                    invalidation_epoch=current.invalidation_epoch,
+                )
+                self._observation = published
+        return result, published
 
-    def _read_metadata(self, *, refresh: bool):
-        binding = self._metadata_binding() if self._metadata_binding is not None else None
-        self._clear_metadata()
-        result = self._command_executor.request(
-            EventType.GetSourceMetadata, {"refresh": refresh}, timeout_s=5.0,
+    def status_from_observation(self, observation: AcquisitionObservation) -> AcquisitionStatusResult:
+        """Build AcquisitionStatusResult from one captured immutable observation."""
+        source, sample_rate, channel_count = self._device_metadata(observation)
+        provenance = (
+            observation.raw_metadata["descriptor"]["provenance"]
+            if observation.descriptor is not None and observation.raw_metadata is not None
+            else None
         )
-        return self._apply_metadata_result(binding, result)
-
-    async def _read_metadata_async(self, *, refresh: bool):
-        binding = self._metadata_binding() if self._metadata_binding is not None else None
-        self._clear_metadata()
-        result = await request_command_async(
-            self._command_executor, EventType.GetSourceMetadata, {"refresh": refresh}, timeout_s=5.0,
-        )
-        return self._apply_metadata_result(binding, result)
-
-    def handle_get_status(self, query: GetAcquisitionStatusQuery) -> AcquisitionStatusResult:
-        source, sample_rate, channel_count = self._device_metadata()
-        provenance = self._raw_metadata["descriptor"]["provenance"] if self._descriptor is not None else None
         return AcquisitionStatusResult(
-            connected=self._connected,
-            streaming=self._streaming,
+            connected=observation.connected,
+            streaming=observation.streaming,
             source=source,
             sample_rate=sample_rate,
             channel_count=channel_count,
-            metadata_available=self._raw_metadata is not None,
+            metadata_available=observation.raw_metadata is not None,
             metadata_provenance=provenance,
-            connection_id=self._connection_id,
+            connection_id=observation.connection_id,
         )
 
-    def _device_metadata(self):
+    def handle_get_status(self, query: GetAcquisitionStatusQuery) -> AcquisitionStatusResult:
+        return self.status_from_observation(self.observe())
+
+    def _configured_source_id(self, binding: dict | None) -> str | None:
+        source = binding_selection_id(binding)
+        if source is None and self._settings is not None:
+            source = source_id_for(self._settings)
+        return source
+
+    def _device_metadata(self, observation: AcquisitionObservation | None = None):
         """Show source dimensions only after the connected plugin reports them."""
-        if self._raw_metadata is None:
+        if observation is None:
+            observation = self.observe()
+        if observation.raw_metadata is None:
+            if observation.connected:
+                return observation.source_id, None, None
             binding = self._metadata_binding() if self._metadata_binding is not None else None
-            source = binding_selection_id(binding)
-            if source is None and self._settings is not None:
-                source = source_id_for(self._settings)
+            return self._configured_source_id(binding), None, None
+        source = observation.raw_metadata["source_id"]
+        if (
+            observation.descriptor is None
+            or observation.raw_metadata["descriptor"]["provenance"] == "user-declared"
+        ):
             return source, None, None
-        source = self._raw_metadata["source_id"]
-        if self._descriptor is None or self._raw_metadata["descriptor"]["provenance"] == "user-declared":
-            return source, None, None
-        return source, self._descriptor.sample_rate, self._descriptor.signal_channel_count
-
-    @admitted(scopes="acquisition")
-    def start_preview(self, *, generation: str, expected_revision: str,
-                      connection_id: str, selection: dict | None = None,
-                      continuous: bool = False) -> dict:
-        selected = PreviewSelection.from_value({} if selection is None else selection)
-        if type(continuous) is not bool:
-            raise ValueError("continuous must be a boolean")
-        if not isinstance(expected_revision, str) or len(expected_revision) != 64:
-            raise ValueError("A pinned configuration revision is required")
-        if not isinstance(connection_id, str) or not connection_id:
-            raise ValueError("A source connection ID is required")
-        with self.lifecycle_lock:
-            result = self._preview_request(EventType.StartAcquisitionPreview, {
-                "generation": generation, "expected_revision": expected_revision,
-                "connection_id": connection_id, "capture_id": uuid4().hex,
-                "selection": selected.to_dict(), "continuous": continuous,
-            })
-            return {**result, **self._read_preview_cache(generation, result["capture_id"])}
-
-    def get_preview(self, *, generation: str, capture_id: str | None = None) -> dict:
-        if capture_id is not None:
-            self._require_capture_id(capture_id)
-        with self.lifecycle_lock:
-            payload = {"generation": generation}
-            if capture_id is not None:
-                payload["capture_id"] = capture_id
-            result = self._preview_request(EventType.GetAcquisitionPreview, payload)
-            # These channels progress independently; preserve both counters.
-            return {**result, **self._read_preview_cache(generation, result["capture_id"])}
-
-    def get_preview_chunk(self, sequence_id: int, *, generation: str, capture_id: str) -> dict:
-        self._require_capture_id(capture_id)
-        if type(sequence_id) is not int or sequence_id < 0:
-            raise ValueError("sequence_id must be a non-negative integer")
-        with self.lifecycle_lock:
-            result = self._preview_request(EventType.GetAcquisitionPreview,
-                                           {"generation": generation, "capture_id": capture_id})
-            cached = self._read_preview_cache(generation, capture_id, sequence_id)
-            chunk = cached.get("chunk")
-            if chunk is None:
-                raise LookupError("The preview chunk is not retained")
-            if any(chunk.get(key) != result.get(key) for key in (
-                    "capture_id", "generation", "acquisition_revision", "engine_revision", "source_id", "connection_id")):
-                raise ProfileRevisionConflict("Preview chunk belongs to a different capture")
-            if chunk.get("sequence_id") != sequence_id:
-                raise RuntimeError("Preview cache returned a different sequence")
-            return chunk
+        return source, observation.descriptor.sample_rate, observation.descriptor.signal_channel_count
 
     @staticmethod
     def _require_capture_id(capture_id) -> None:
@@ -457,9 +515,9 @@ class AcquisitionAppService:
             raise ProfileRevisionConflict("Preview belongs to a different runtime generation")
 
     @admitted(scopes="acquisition")
-    async def start_preview_async(self, *, generation: str, expected_revision: str,
-                                  connection_id: str, selection: dict | None = None,
-                                  continuous: bool = False) -> dict:
+    async def start_preview(self, *, generation: str, expected_revision: str,
+                            connection_id: str, selection: dict | None = None,
+                            continuous: bool = False) -> dict:
         selected = PreviewSelection.from_value({} if selection is None else selection)
         if type(continuous) is not bool:
             raise ValueError("continuous must be a boolean")
@@ -467,31 +525,32 @@ class AcquisitionAppService:
             raise ValueError("A pinned configuration revision is required")
         if not isinstance(connection_id, str) or not connection_id:
             raise ValueError("A source connection ID is required")
-        async with self.lifecycle_lock:
-            result = await self._preview_request_async(EventType.StartAcquisitionPreview, {
+        async with self._lifecycle_lock:
+            result = await self._preview_request(EventType.StartAcquisitionPreview, {
                 "generation": generation, "expected_revision": expected_revision,
                 "connection_id": connection_id, "capture_id": uuid4().hex,
                 "selection": selected.to_dict(), "continuous": continuous,
             })
             return {**result, **self._read_preview_cache(generation, result["capture_id"])}
 
-    async def get_preview_async(self, *, generation: str, capture_id: str | None = None) -> dict:
+    async def get_preview(self, *, generation: str, capture_id: str | None = None) -> dict:
         if capture_id is not None:
             self._require_capture_id(capture_id)
-        async with self.lifecycle_lock:
+        async with self._lifecycle_lock:
             payload = {"generation": generation}
             if capture_id is not None:
                 payload["capture_id"] = capture_id
-            result = await self._preview_request_async(EventType.GetAcquisitionPreview, payload)
+            result = await self._preview_request(EventType.GetAcquisitionPreview, payload)
+            # These channels progress independently; preserve both counters.
             return {**result, **self._read_preview_cache(generation, result["capture_id"])}
 
-    async def get_preview_chunk_async(self, sequence_id: int, *, generation: str, capture_id: str) -> dict:
+    async def get_preview_chunk(self, sequence_id: int, *, generation: str, capture_id: str) -> dict:
         self._require_capture_id(capture_id)
         if type(sequence_id) is not int or sequence_id < 0:
             raise ValueError("sequence_id must be a non-negative integer")
-        async with self.lifecycle_lock:
-            result = await self._preview_request_async(EventType.GetAcquisitionPreview,
-                                                       {"generation": generation, "capture_id": capture_id})
+        async with self._lifecycle_lock:
+            result = await self._preview_request(EventType.GetAcquisitionPreview,
+                                                 {"generation": generation, "capture_id": capture_id})
             cached = self._read_preview_cache(generation, capture_id, sequence_id)
             chunk = cached.get("chunk")
             if chunk is None:
@@ -513,16 +572,10 @@ class AcquisitionAppService:
             raise ProfileRevisionConflict("Preview belongs to a different capture or runtime generation")
         return deepcopy(result)
 
-    def _preview_request(self, event_type, payload) -> dict:
+    async def _preview_request(self, event_type, payload) -> dict:
         generation = payload["generation"]
         self._require_preview_generation(generation)
-        result = self._command_executor.request(event_type, payload).data
-        return self._validate_preview_result(payload, result)
-
-    async def _preview_request_async(self, event_type, payload) -> dict:
-        generation = payload["generation"]
-        self._require_preview_generation(generation)
-        result = (await request_command_async(self._command_executor, event_type, payload)).data
+        result = (await self._command_executor.request(event_type, payload)).data
         return self._validate_preview_result(payload, result)
 
     def _read_preview_cache(self, generation, capture_id, sequence_id=None) -> dict:
@@ -535,7 +588,20 @@ class AcquisitionAppService:
     # Internal
     # ------------------------------------------------------------------
 
-    def _clear_metadata(self) -> None:
-        self._descriptor = None
-        self._raw_metadata = None
-        self._descriptor_owner = None
+    def _clear_metadata(self, *, invalidate: bool = False) -> bool:
+        with self._state_lock:
+            current = self._observation
+            had_metadata = (
+                current.descriptor is not None
+                or current.raw_metadata is not None
+                or current.descriptor_owner is not None
+            )
+            if had_metadata or invalidate:
+                self._observation = replace(
+                    current,
+                    descriptor=None,
+                    raw_metadata=None,
+                    descriptor_owner=None,
+                    invalidation_epoch=current.invalidation_epoch + (1 if invalidate else 0),
+                )
+            return had_metadata

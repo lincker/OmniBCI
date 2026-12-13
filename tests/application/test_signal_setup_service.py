@@ -1,9 +1,9 @@
 """Processing attaches a validated plan without owning source reading."""
 from omnibci.application.source_metadata import source_descriptor, source_fingerprint, descriptor_layout
 from omnibci.domain.ports.acquisition import SourceObservation
+import asyncio
 from copy import deepcopy
 from dataclasses import replace
-from threading import RLock
 from types import SimpleNamespace
 
 import pytest
@@ -41,13 +41,24 @@ def signal_service(tmp_path):
     profiles = SimpleNamespace(selected_configuration=lambda modules: ActivationSet({}, None),
                                materialize=lambda activation: {},
                                get_plugin_configuration=lambda *args: SimpleNamespace(channel_requirements=None))
-    acquisition = SimpleNamespace(lifecycle_lock=RLock(), cached_descriptor=deepcopy(metadata),
+    acq_lock = asyncio.Lock()
+
+    async def run_serialized(operation):
+        async with acq_lock:
+            return await operation()
+
+    acquisition = SimpleNamespace(_lifecycle_lock=acq_lock, run_serialized=run_serialized,
+                                  cached_descriptor=deepcopy(metadata),
                                   handle_get_status=lambda query: SimpleNamespace(streaming=False, connected=True))
     acquisition.cached_descriptor_for = lambda binding: deepcopy(acquisition.cached_descriptor)
-    acquisition.get_descriptor = lambda **kwargs: deepcopy(acquisition.cached_descriptor)
+
+    async def get_descriptor(**kwargs):
+        return deepcopy(acquisition.cached_descriptor)
+
+    acquisition.get_descriptor = get_descriptor
     calls = []
 
-    def request(event, payload):
+    async def request(event, payload):
         calls.append((event, deepcopy(payload)))
         if event is EventType.PrepareSignalProcessing:
             return SimpleNamespace(data=deepcopy(payload["receipt"]))
@@ -80,62 +91,71 @@ def test_disconnected_mapping_preview_requires_metadata_from_the_current_connect
     assert not calls
 
 
-def test_preparation_uses_current_observation_and_checks_acknowledgement(signal_service):
+@pytest.mark.asyncio
+async def test_preparation_uses_current_observation_and_checks_acknowledgement(signal_service):
     service, metadata, setup, calls = signal_service
-    receipt = service.prepare()
+    receipt = await service.prepare()
     assert calls[0][0] is EventType.PrepareSignalProcessing
     assert calls[0][1]["settings_snapshot"] == service.engine.applied_snapshot
     assert receipt["connection_id"] == metadata["connection_id"]
     assert receipt["source_fingerprint"] == source_fingerprint(metadata)
     assert service.read()["readiness"]["ready"]
-    assert service.prepare() == receipt
+    assert await service.prepare() == receipt
     assert len(calls) == 2
     service.reset()
-    service.commands.request = lambda event, payload: SimpleNamespace(data={})
+
+    async def empty_ack(event, payload):
+        return SimpleNamespace(data={})
+
+    service.commands.request = empty_ack
     with pytest.raises(RuntimeError, match="acknowledge"):
-        service.prepare()
+        await service.prepare()
 
 
-def test_reconnect_requires_new_receipt_and_source_drift_blocks_prepare(signal_service):
+@pytest.mark.asyncio
+async def test_reconnect_requires_new_receipt_and_source_drift_blocks_prepare(signal_service):
     service, metadata, _, calls = signal_service
-    service.prepare()
+    await service.prepare()
     service.acquisition.cached_descriptor = None
     assert not service.read()["readiness"]["ready"]
     reconnected = {**metadata, 'connection_id': "new-connection"}
     service.acquisition.cached_descriptor = deepcopy(reconnected)
     assert not service.read()["readiness"]["ready"]
-    assert service.prepare()["connection_id"] == "new-connection"
+    assert (await service.prepare())["connection_id"] == "new-connection"
     service.acquisition.cached_descriptor = {**reconnected, 'channels': ({**metadata["channels"][0], 'name': "O2"}, metadata["channels"][1])}
     assert not service.read()["readiness"]["ready"]
     with pytest.raises(ConfigProfileValidationError, match="metadata changed"):
-        service.prepare()
+        await service.prepare()
     assert len([event for event, _ in calls if event is EventType.PrepareSignalProcessing]) == 2
 
 
-def test_known_rate_conflict_blocks_before_processor_command(signal_service):
+@pytest.mark.asyncio
+async def test_known_rate_conflict_blocks_before_processor_command(signal_service):
     service, metadata, _, calls = signal_service
     service.acquisition.cached_descriptor = {**metadata, 'sample_rate': 1000}
     with pytest.raises(ConfigProfileValidationError, match="sample rate"):
-        service.prepare()
+        await service.prepare()
     assert not calls
 
 
-def test_stopped_processing_does_not_prepare_or_report_stale_readiness(signal_service):
+@pytest.mark.asyncio
+async def test_stopped_processing_does_not_prepare_or_report_stale_readiness(signal_service):
     service, _, _, calls = signal_service
-    service.prepare()
+    await service.prepare()
     assert service.read()["readiness"]["ready"]
     service.engine.is_module_running = lambda module: False
-    assert service.prepare() is None
+    assert await service.prepare() is None
     assert not service.read()["readiness"]["ready"]
     assert len(calls) == 2
 
 
-def test_reset_requires_a_new_receipt_after_processing_restarts(signal_service):
+@pytest.mark.asyncio
+async def test_reset_requires_a_new_receipt_after_processing_restarts(signal_service):
     service, _, _, calls = signal_service
-    service.prepare()
+    await service.prepare()
     service.reset()
     assert not service.read()["readiness"]["ready"]
-    service.prepare()
+    await service.prepare()
     assert service.read()["readiness"]["ready"]
     assert len(calls) == 4
 
@@ -227,21 +247,23 @@ def test_preview_uses_edited_decoder_requirements_without_changing_selected_inpu
     assert not calls
 
 
-def test_preparation_rejects_missing_algorithm_channel_before_worker_command(signal_service):
+@pytest.mark.asyncio
+async def test_preparation_rejects_missing_algorithm_channel_before_worker_command(signal_service):
     from omnibci.domain.decoder_input import DecoderChannelRequirements
     service, metadata, _, calls = signal_service
     modern_binding(service, metadata)
     service.profiles.get_plugin_configuration = lambda *args: SimpleNamespace(
         channel_requirements=DecoderChannelRequirements(required_names=("M1",)))
     with pytest.raises(ConfigProfileValidationError, match="M1"):
-        service.prepare()
+        await service.prepare()
     assert not calls
 
 
-def test_modern_preparation_uses_native_input_without_global_setup(signal_service):
+@pytest.mark.asyncio
+async def test_modern_preparation_uses_native_input_without_global_setup(signal_service):
     service, metadata, _, calls = signal_service
     snapshot = modern_binding(service, metadata)
-    service.prepare()
+    await service.prepare()
     plan = [payload for event, payload in calls if event is EventType.PrepareSignalProcessing][-1]["plan"]
     assert "SIGNAL.setup" not in snapshot
     assert "setup" not in plan
@@ -251,14 +273,15 @@ def test_modern_preparation_uses_native_input_without_global_setup(signal_servic
     assert len(calls) == 2
 
 
-def test_source_switch_waits_for_connected_metadata_and_recompiles_mapping(signal_service):
+@pytest.mark.asyncio
+async def test_source_switch_waits_for_connected_metadata_and_recompiles_mapping(signal_service):
     from omnibci.application.processing_source import acquisition_binding_key
     service, metadata, _, calls = signal_service
     selected = modern_binding(service, metadata)
     owner = acquisition_binding_key(selected["PLUGINS.bindings"][0])
     service.acquisition.cached_descriptor_for = lambda binding: (
         deepcopy(service.acquisition.cached_descriptor) if acquisition_binding_key(binding) == owner else None)
-    service.prepare()
+    await service.prepare()
     before = service.read()
     reordered = {**metadata, 'connection_id': "new", 'channels': (
         {**metadata["channels"][1], 'index': 0}, {**metadata["channels"][0], 'index': 1})}
@@ -275,24 +298,25 @@ def test_source_switch_waits_for_connected_metadata_and_recompiles_mapping(signa
     with pytest.raises(ConfigProfileValidationError, match="Connect the acquisition source and get metadata"):
         service.preview_input({"outputs": [{'source_channel_id': 'channel-0', 'name': 'O1'}]})
     # Runtime preparation keeps the applied source until the new selection is applied.
-    service.prepare()
+    await service.prepare()
     assert [payload for event, payload in calls if event is EventType.PrepareSignalProcessing][-1]["plan"]["source_indices"] == [0]
     service.engine.applied_snapshot = deepcopy(selected)
     service.acquisition.cached_descriptor = deepcopy(reordered)
     owner = acquisition_binding_key(selected["PLUGINS.bindings"][0])
-    service.prepare()
+    await service.prepare()
     assert [payload for event, payload in calls if event is EventType.PrepareSignalProcessing][-1]["plan"]["source_indices"] == [1]
     assert service.read()["readiness"]["ready"]
 
 
-def test_current_source_with_unchanged_values_preserves_metadata_and_preparation(signal_service):
+@pytest.mark.asyncio
+async def test_current_source_with_unchanged_values_preserves_metadata_and_preparation(signal_service):
     from omnibci.application.processing_source import acquisition_binding_key
     service, metadata, _, calls = signal_service
     selected = modern_binding(service, metadata)
     owner = acquisition_binding_key(selected["PLUGINS.bindings"][0])
     service.acquisition.cached_descriptor_for = lambda binding: (
         deepcopy(service.acquisition.cached_descriptor) if acquisition_binding_key(binding) == owner else None)
-    service.prepare()
+    await service.prepare()
     before = service.read()
     selected["PLUGINS.bindings"][0].pop("profile_id")
     selected["PLUGINS.bindings"][0]["profile_revision"] = 0
@@ -321,10 +345,11 @@ def test_stale_preview_revision_rejected_after_reconnect(signal_service):
     assert preview["source_revision"] == context["source_revision"]
 
 
-def test_metadata_revision_update_preserves_prepared_binding_but_generation_does_not(signal_service):
+@pytest.mark.asyncio
+async def test_metadata_revision_update_preserves_prepared_binding_but_generation_does_not(signal_service):
     service, metadata, _, _ = signal_service
     selected = modern_binding(service, metadata)
-    service.prepare()
+    await service.prepare()
     before = service.read()
     selected["PLUGINS.bindings"][0]["profile_revision"] += 1
     service.engine.applied_snapshot = deepcopy(selected)
@@ -335,12 +360,13 @@ def test_metadata_revision_update_preserves_prepared_binding_but_generation_does
     assert service.read()["source_revision"] != before["source_revision"]
 
 
-def test_modern_preparation_rejects_foreign_source_before_worker_command(signal_service):
+@pytest.mark.asyncio
+async def test_modern_preparation_rejects_foreign_source_before_worker_command(signal_service):
     service, metadata, _, calls = signal_service
     modern_binding(service, metadata)
     service.acquisition.cached_descriptor = {**metadata, 'source_id': "other-device"}
     with pytest.raises(ConfigProfileValidationError, match="different acquisition source"):
-        service.prepare()
+        await service.prepare()
     assert not calls
 
 
@@ -362,19 +388,20 @@ def test_saved_profile_metadata_cannot_supply_disconnected_source_facts(signal_s
         service.preview_input({"outputs": [{'source_channel_id': 'channel-0', 'name': 'O1'}]})
 
 
-def test_explicit_runtime_rebuild_resolves_changed_source_observation(signal_service):
+@pytest.mark.asyncio
+async def test_explicit_runtime_rebuild_resolves_changed_source_observation(signal_service):
     service, metadata, _, calls = signal_service
     selected = modern_binding(service, metadata, outputs=())
-    service.prepare()
+    await service.prepare()
     changed = {**metadata, 'connection_id': "next-connection", 'channels': (
         {**metadata["channels"][0], 'name': "O2"}, metadata["channels"][1])}
     service.acquisition.cached_descriptor = deepcopy(changed)
     with pytest.raises(ConfigProfileValidationError, match="metadata changed"):
-        service.prepare()
+        await service.prepare()
     selected["PLUGINS.bindings"][0]["profile_revision"] += 1
     selected["CONFIG.generation"] = "rebuilt"
     service.engine.applied_snapshot = deepcopy(selected)
-    service.prepare()
+    await service.prepare()
     assert [payload for event, payload in calls if event is EventType.PrepareSignalProcessing][-1]["plan"]["output_channels"][0]["name"] == "O2"
     assert service.read()["readiness"]["ready"]
 
@@ -390,11 +417,12 @@ def test_stopped_engine_discards_source_facts_even_if_old_cache_survives(signal_
     assert not context["readiness"]["ready"]
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("value", [
     {"schema_version": 1, "outputs": ["O1"]},
     {"schema_version": 2, "outputs": "invalid"},
 ])
-def test_invalid_decoder_input_does_not_hide_connected_source(signal_service, value):
+async def test_invalid_decoder_input_does_not_hide_connected_source(signal_service, value):
     service, metadata, _, calls = signal_service
     service.engine.applied_snapshot["PLUGINS.bindings"][0]["processing_input"] = value
     service.profiles.materialize = lambda _: deepcopy(service.engine.applied_snapshot)
@@ -408,124 +436,136 @@ def test_invalid_decoder_input_does_not_hide_connected_source(signal_service, va
     assert context["source_error"]
     assert not context["readiness"]["ready"]
     with pytest.raises(ConfigProfileValidationError):
-        service.prepare()
+        await service.prepare()
     preview = service.preview_input({"outputs": [{"source_channel_id": "channel-0", "name": "Oz"}]})
     assert preview["plan"]["source_indices"] == [0]
     assert not calls
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("parameters,error", [
     ({"sample_rate": 1000, "channel_count": 3}, "differs from the experiment profile"),
     ({"sample_rate": 1000}, "differs from the experiment profile"),
 ])
-def test_reported_source_expectations_gate_prepare_without_hiding_actual_info(signal_service, parameters, error):
+async def test_reported_source_expectations_gate_prepare_without_hiding_actual_info(signal_service, parameters, error):
     service, metadata, _, calls = signal_service
     source = {**metadata, 'provenance': "device-reported"}
     service.acquisition.cached_descriptor = deepcopy(source)
     service.engine.applied_snapshot["PLUGINS.bindings"][-1]["parameters"] = parameters
     assert service.read()["acquisition_descriptor"] == deepcopy(source)
     with pytest.raises(ConfigProfileValidationError, match=error):
-        service.prepare()
+        await service.prepare()
     assert not calls
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("provenance", ["device-reported", "file-reported"])
 @pytest.mark.parametrize("parameters", [{}, {"sample_rate": 500}, {"channel_count": 3}])
-def test_prepare_uses_observed_metadata_when_expectations_are_optional(signal_service, provenance, parameters):
+async def test_prepare_uses_observed_metadata_when_expectations_are_optional(signal_service, provenance, parameters):
     service, metadata, _, calls = signal_service
     source = {**metadata, 'provenance': provenance}
     service.acquisition.cached_descriptor = deepcopy(source)
     service.engine.applied_snapshot["PLUGINS.bindings"][-1]["parameters"] = parameters
-    service.prepare()
+    await service.prepare()
     assert calls[0][1]["plan"]["source"] == descriptor_layout(source).to_dict()
     assert service.read()["readiness"]["ready"]
 
 
-def test_identity_mapping_prepares_using_observed_signal(signal_service):
+@pytest.mark.asyncio
+async def test_identity_mapping_prepares_using_observed_signal(signal_service):
     service, metadata, _, calls = signal_service
     service.engine.applied_snapshot["PLUGINS.bindings"][0]["processing_input"] = ProcessingInput().to_dict()
-    service.prepare()
+    await service.prepare()
     assert calls[0][1]["plan"]["source_indices"] == [0, 1]
     assert calls[0][1]["plan"]["source"]["sample_rate"] == metadata["sample_rate"]
 
 
-def test_processing_waits_for_acquisition_then_attaches_without_restarting(signal_service):
+@pytest.mark.asyncio
+async def test_processing_waits_for_acquisition_then_attaches_without_restarting(signal_service):
     service, _, _, calls = signal_service
     service.engine.is_module_running = lambda module: module == "processing"
-    assert service.prepare() is None
+    assert await service.prepare() is None
     assert not calls and not service.read()["readiness"]["ready"]
     service.engine.is_module_running = lambda module: True
-    receipt = service.prepare()
+    receipt = await service.prepare()
     assert receipt["input_id"]
     assert [event for event, _ in calls] == [EventType.PrepareSignalProcessing, EventType.AttachProcessingInput]
     assert service.read()["readiness"]["ready"]
 
 
-def test_processing_trial_update_preserves_attachment_and_prepared_plan(signal_service):
+@pytest.mark.asyncio
+async def test_processing_trial_update_preserves_attachment_and_prepared_plan(signal_service):
     service, _, _, calls = signal_service
-    original = service.prepare()
+    original = await service.prepare()
     service.engine.applied_snapshot["CONFIG.module_revisions"]["processing"] = "new-processing"
-    current = service.prepare()
+    current = await service.prepare()
     assert current["input_id"] == original["input_id"]
     assert current["processing_revision"] == "new-processing"
     assert len(calls) == 2
     assert service.read()["readiness"]["ready"]
 
 
-def test_attachment_is_not_ready_until_consumer_confirms_and_failure_closes_gate(signal_service):
+@pytest.mark.asyncio
+async def test_attachment_is_not_ready_until_consumer_confirms_and_failure_closes_gate(signal_service):
     service, _, _, calls = signal_service
     request = service.commands.request
-    def reject_attach(event, payload):
-        result = request(event, payload)
+
+    async def reject_attach(event, payload):
+        result = await request(event, payload)
         if event is EventType.AttachProcessingInput:
             assert not service.read()["readiness"]["ready"]
             return SimpleNamespace(data={})
         return result
+
     service.commands.request = reject_attach
     with pytest.raises(RuntimeError, match="input boundary"):
-        service.prepare()
+        await service.prepare()
     assert [event for event, _ in calls] == [EventType.PrepareSignalProcessing,
                                           EventType.AttachProcessingInput, EventType.DetachProcessingInput]
     assert service._receipt is None
     assert not service.read()["readiness"]["ready"]
 
 
-def test_gone_source_resets_old_input_without_claiming_a_drain(signal_service):
+@pytest.mark.asyncio
+async def test_gone_source_resets_old_input_without_claiming_a_drain(signal_service):
     service, _, _, calls = signal_service
-    service.prepare()
+    await service.prepare()
     service.engine.is_module_running = lambda module: module == "processing"
     assert not service.read()["readiness"]["ready"]
-    assert service.prepare() is None
+    assert await service.prepare() is None
     assert calls[-1][0] is EventType.ResetProcessingInput
     assert service._receipt is None
 
 
-def test_dead_processor_closes_producer_gate_without_waiting_for_drain(signal_service):
+@pytest.mark.asyncio
+async def test_dead_processor_closes_producer_gate_without_waiting_for_drain(signal_service):
     service, _, _, calls = signal_service
-    service.prepare()
+    await service.prepare()
     service.engine.is_module_running = lambda module: module == "acquisition"
-    result = service.detach()
+    result = await service.detach()
     assert result.processing_revision is None
     assert calls[-1][0] is EventType.DetachProcessingInput
     assert calls[-1][1]["drain"] is False
     assert service._receipt is None
 
 
-def test_metadata_drift_detaches_but_is_not_silently_accepted_on_retry(signal_service):
+@pytest.mark.asyncio
+async def test_metadata_drift_detaches_but_is_not_silently_accepted_on_retry(signal_service):
     service, metadata, _, calls = signal_service
-    service.prepare()
+    await service.prepare()
     service.acquisition.cached_descriptor = {**metadata, 'sample_rate': 1000}
     for _ in range(2):
         with pytest.raises(ConfigProfileValidationError, match="metadata changed"):
-            service.prepare()
+            await service.prepare()
         assert calls[-1][0] is EventType.DetachProcessingInput
     assert len([event for event, _ in calls if event is EventType.PrepareSignalProcessing]) == 1
     assert not service.read()["readiness"]["ready"]
 
 
-def test_current_input_fault_is_visible_and_quarantines_only_processing(signal_service):
+@pytest.mark.asyncio
+async def test_current_input_fault_is_visible_and_quarantines_only_processing(signal_service):
     service, _, _, _ = signal_service
-    receipt = service.prepare()
+    receipt = await service.prepare()
     fault = {key: receipt[key] for key in ("generation", "engine_revision", "acquisition_revision", "input_id")}
     service.on_input_fault(Event(EventType.ProcessingInputFault, {**fault, "input_id": "old-input", "reason": "old failure"}))
     assert service.read()["readiness"]["ready"]
@@ -536,17 +576,20 @@ def test_current_input_fault_is_visible_and_quarantines_only_processing(signal_s
     assert not service.engine.admission.requires_recovery("acquisition")
 
 
-def test_fault_before_attachment_acknowledgement_cannot_publish_ready(signal_service):
+@pytest.mark.asyncio
+async def test_fault_before_attachment_acknowledgement_cannot_publish_ready(signal_service):
     service, _, _, calls = signal_service
     request = service.commands.request
-    def fault_during_attach(event, payload):
-        result = request(event, payload)
+
+    async def fault_during_attach(event, payload):
+        result = await request(event, payload)
         if event is EventType.AttachProcessingInput:
             service.on_input_fault(Event(EventType.ProcessingInputFault, {**payload, "reason": "Input overflow"}))
         return result
+
     service.commands.request = fault_during_attach
     with pytest.raises(RuntimeError, match="Input overflow"):
-        service.prepare()
+        await service.prepare()
     assert service._receipt is None and service._pending_receipt is None
     assert not service.read()["readiness"]["ready"]
     assert calls[-1][0] is EventType.DetachProcessingInput
@@ -740,12 +783,13 @@ def test_source_binding_distinguishes_two_versions_of_same_acquisition_package(p
         validate_source_binding(proc_snapshot, v1_metadata)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("rate,accepted", [
     (199.5, False),
     (200.0, True),
     (1925.926, True),
 ])
-def test_min_sample_rate_enforced_in_preview_and_preparation(signal_service, rate, accepted):
+async def test_min_sample_rate_enforced_in_preview_and_preparation(signal_service, rate, accepted):
     from omnibci.domain.decoder_input import DecoderChannelRequirements
 
     service, metadata, _, calls = signal_service
@@ -761,12 +805,124 @@ def test_min_sample_rate_enforced_in_preview_and_preparation(signal_service, rat
     if accepted:
         preview = service.preview_input({"outputs": [{"source_channel_id": "channel-0", "name": "O1"}]})
         assert preview["plan"]["source"]["sample_rate"] == pytest.approx(rate)
-        receipt = service.prepare()
+        receipt = await service.prepare()
         assert receipt["connection_id"] == metadata["connection_id"]
         assert any(event is EventType.PrepareSignalProcessing for event, _ in calls)
     else:
         with pytest.raises(ConfigProfileValidationError, match="sample rate"):
             service.preview_input({"outputs": [{"source_channel_id": "channel-0", "name": "O1"}]})
         with pytest.raises(ConfigProfileValidationError, match="sample rate"):
-            service.prepare()
+            await service.prepare()
         assert not calls
+
+
+@pytest.mark.asyncio
+async def test_non_reentrant_input_lock_handles_all_internal_detach_paths(signal_service):
+    service, metadata, _, calls = signal_service
+    assert isinstance(service._input_lock, asyncio.Lock)
+    assert isinstance(service.acquisition._lifecycle_lock, asyncio.Lock)
+
+    # 1. Initial prepare succeeds.
+    first = await service.prepare()
+    assert first["connection_id"] == "connection"
+
+    # 2. Disconnected source with an active receipt detaches via _detach_and_reset_locked() without deadlocking.
+    service.acquisition.handle_get_status = lambda query: SimpleNamespace(streaming=False, connected=False)
+    assert await asyncio.wait_for(service.prepare(), timeout=2.0) is None
+    assert calls[-1][0] is EventType.DetachProcessingInput
+    assert service._receipt is None
+    assert not service.read()["readiness"]["ready"]
+
+    # 3. Reconnect and re-prepare, then replace receipt on a new connection without deadlocking.
+    service.acquisition.handle_get_status = lambda query: SimpleNamespace(streaming=False, connected=True)
+    await asyncio.wait_for(service.prepare(), timeout=2.0)
+    service.acquisition.cached_descriptor = {**deepcopy(metadata), "connection_id": "conn-2"}
+    second = await asyncio.wait_for(service.prepare(), timeout=2.0)
+    assert second["connection_id"] == "conn-2"
+    assert calls[-3][0] is EventType.DetachProcessingInput
+    assert calls[-2][0] is EventType.PrepareSignalProcessing
+    assert calls[-1][0] is EventType.AttachProcessingInput
+
+    # 4. Acquisition module disappearing detaches/resets via _detach_and_reset_locked() without deadlocking.
+    service.engine.is_module_running = lambda module: module == "processing"
+    assert await asyncio.wait_for(service.prepare(), timeout=2.0) is None
+    assert calls[-1][0] is EventType.ResetProcessingInput
+    assert service._receipt is None
+
+
+@pytest.mark.asyncio
+async def test_prepare_and_detach_serialize_under_asyncio_lock_and_clean_up_cancelled_waiter(signal_service):
+    service, _, _, calls = signal_service
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_request = service.commands.request
+
+    async def slow_request(event, payload=None, *, timeout_s=None):
+        if event is EventType.PrepareSignalProcessing:
+            entered.set()
+            await release.wait()
+        return await original_request(event, payload)
+
+    service.commands = SimpleNamespace(request=slow_request)
+
+    prepare_task = asyncio.create_task(service.prepare())
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+    # A concurrent detach waits behind _input_lock and cleans up cleanly if cancelled while waiting.
+    cancelled_detach = asyncio.create_task(service.detach())
+    await asyncio.sleep(0)
+    assert not cancelled_detach.done()
+    cancelled_detach.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled_detach
+
+    # Another detach queues behind _input_lock and completes after prepare() releases it.
+    detach_task = asyncio.create_task(service.detach())
+    await asyncio.sleep(0)
+    assert not detach_task.done()
+
+    release.set()
+    receipt = await asyncio.wait_for(prepare_task, timeout=2.0)
+    assert receipt["connection_id"] == "connection"
+    drain = await asyncio.wait_for(detach_task, timeout=2.0)
+    assert drain is not None
+    assert service._receipt is None
+    assert not service._input_lock.locked()
+    assert not service.acquisition._lifecycle_lock.locked()
+    with service.engine.admission.transition("processing"):
+        assert service.engine.admission.owns("processing")
+    assert [event for event, _ in calls] == [
+        EventType.PrepareSignalProcessing,
+        EventType.AttachProcessingInput,
+        EventType.DetachProcessingInput,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_try_prepare_quarantines_timeout_and_propagates_cancellation(signal_service):
+    from omnibci.application.services.command_result_service import CommandTimeoutError
+
+    service, _, _, _ = signal_service
+
+    async def timeout_request(event, payload=None, *, timeout_s=None):
+        raise CommandTimeoutError("cmd-1", event.name, 0.1)
+
+    service.commands = SimpleNamespace(request=timeout_request)
+    assert await service.try_prepare() is None
+    assert service.engine.admission.requires_recovery("processing")
+    assert "cmd-1" in (service._preparation_error or "")
+    assert "PrepareSignalProcessing" in (service._preparation_error or "")
+    assert service.engine.admission.recovery_status["processing"] == service._preparation_error
+
+    # Clear quarantine and ensure CancelledError propagates without swallowing or quarantining.
+    service.engine.admission.clear_quarantine("processing")
+    service.reset()
+
+    async def cancelled_request(event, payload=None, *, timeout_s=None):
+        raise asyncio.CancelledError()
+
+    service.commands = SimpleNamespace(request=cancelled_request)
+    with pytest.raises(asyncio.CancelledError):
+        await service.try_prepare()
+    assert not service.engine.admission.requires_recovery("processing")
+    assert not service._input_lock.locked()

@@ -13,6 +13,7 @@ from omnibci.application.configuration.accepted import accepted_runtime_settings
 from omnibci.application.configuration.definitions import (
     ENGINE_SETTING_DEFAULTS,
     MODULE_SETTING_DEFAULTS,
+    PreparedModuleConfig,
     SERVER_STARTUP_DEFAULTS,
 )
 from omnibci.application.configuration.errors import (
@@ -750,7 +751,7 @@ def test_server_save_does_not_apply_to_running_engine(application_config):
     builder = MagicMock()
     engine = NeuroEngineService(engine_factory=builder)
     engine._running = True
-    engine._applied_snapshot = {"NEUROENGINE.queue_size": 32}
+    engine._applied_config = PreparedModuleConfig.from_snapshot({"NEUROENGINE.queue_size": 32})
     saved, restart, _ = application_config.save_server(
         {"NEUROENGINE.command_timeout_s": 20}, expected_revision=application_config.read_server()[1])
     assert saved == ["NEUROENGINE.command_timeout_s"] and restart
@@ -906,7 +907,9 @@ def test_planner_uses_queries_for_revision_and_plugin_apply_hints(consumer_profi
     engine._running = engine._accepting_commands = True
     engine._engine = SimpleNamespace()
     engine._engine_thread = SimpleNamespace(is_alive=lambda: True)
-    engine._applied_snapshot = consumer_profiles.materialize(selected, "generation")
+    engine._applied_config = PreparedModuleConfig.from_snapshot(
+        consumer_profiles.materialize(selected, "generation")
+    )
     engine.is_module_running = lambda module: True
     engine.is_peer_connected = lambda role: False
     svc = RuntimeConfigurationService(_queries(consumer_profiles), engine)

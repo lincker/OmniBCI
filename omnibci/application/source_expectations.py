@@ -1,4 +1,8 @@
 """Compare saved experiment expectations with independently observed source facts."""
+from collections.abc import Mapping
+from typing import Any
+
+from omnibci.application.configuration.definitions import PreparedModuleConfig
 from omnibci.application.source_metadata import descriptor_layout
 
 
@@ -21,9 +25,13 @@ def compare_source_expectations(binding: dict | None, metadata: dict) -> dict:
     return {"status": status, **values}
 
 
-def validate_source_expectations(snapshot: dict, metadata: dict) -> None:
-    binding = next((item for item in snapshot.get("PLUGINS.bindings", ())
-                    if item.get("slot") == "acquisition.source"), None)
+def validate_source_expectations(snapshot: PreparedModuleConfig | Mapping[str, Any], metadata: dict) -> None:
+    binding = (
+        snapshot.binding_for("acquisition.source")
+        if isinstance(snapshot, PreparedModuleConfig)
+        else next((item for item in snapshot.get("PLUGINS.bindings", ())
+                   if item.get("slot") == "acquisition.source"), None)
+    )
     comparison = compare_source_expectations(binding, metadata)
     if comparison["status"] == "mismatched":
         differences = []

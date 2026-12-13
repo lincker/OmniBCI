@@ -51,4 +51,4 @@ additional dependencies. The decoder uses no external assets or model files.
 
 For an isolated source run, use `omnibci-plugin develop . --contribution oz-polarity --configuration /absolute/path/development.json --command-timeout 60` with an explicit Acquisition companion. The [developer workflow](../../docs/plugin-development.md#develop-a-fixed-snapshot) includes the complete configuration shape. Source edits take effect after confirmed stop and a fresh launch; the same development version can be reused. Ordinary distributed releases remain immutable.
 
-See the [Decoder guide](../../docs/decoder-plugin-development.md) for the implemented API v1 lifecycle, input semantics and verification steps.
+See the [Decoder guide](../../docs/plugin-development.md#writing-a-decoder-plugin) for the implemented API v1 lifecycle, input semantics and verification steps.

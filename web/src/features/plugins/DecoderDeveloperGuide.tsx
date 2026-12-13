@@ -4,7 +4,7 @@ import manifest from "../../../../examples/decoder_plugin/manifest.toml?raw";
 import decoder from "../../../../examples/decoder_plugin/decoder.py?raw";
 import schema from "../../../../examples/decoder_plugin/default.schema.json?raw";
 import readme from "../../../../examples/decoder_plugin/README.md?raw";
-import guide from "../../../../docs/decoder-plugin-development.md?raw";
+import guide from "../../../../docs/plugin-development.md?raw";
 
 const files = [
   { name: "manifest.toml", content: manifest, purpose: "guide.file.manifest" },
@@ -18,7 +18,7 @@ export function DecoderDeveloperGuide() {
   const { t } = useI18n();
   return <article className="decoder-guide" aria-label={t("guide.ariaLabel")}>
     <p className="decoder-guide-intro">{t("guide.intro")}</p>
-    <p><a className="decoder-guide-download" href={download(guide)} download="decoder-plugin-development.md">{t("guide.download")}</a></p>
+    <p><a className="decoder-guide-download" href={download(guide)} download="plugin-development.md">{t("guide.download")}</a></p>
 
     <section aria-labelledby="decoder-files-title"><h2 id="decoder-files-title">{t("guide.filesTitle")}</h2>
       <p>{t("guide.filesDirectory")}<code>manifest.toml</code>{t("guide.filesPaths")}<code>assets/</code>{t("guide.period")}</p>

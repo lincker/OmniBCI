@@ -122,7 +122,7 @@ architecture but cannot prove Windows 10 compatibility.
 CI on a newer OS does not prove the minimum OS works. Before distributing a build,
 run the installation checklist below on the product baselines as well as CI hosts.
 Hardware drivers, acquisition devices, GPU timing and stimulation latency require
-the validation described in [validation.md](validation.md).
+direct physical validation on target equipment and displays (see [Readme.md](../Readme.md#verification)).
 The automated stages below are required checks, not a claim that every target has
 already passed. Consult the specific CI run and its manifests/logs for that evidence;
 clean-machine minimum-OS and physical-device validation remain separate release gates.

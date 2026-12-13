@@ -198,7 +198,7 @@ def test_initial_module_configuration_can_be_applied_without_restarting_server(
         assert accepted["revision"] == plan["target_revisions"]["acquisition"]
         environment.builder.assert_called_once()
 
-        monkeypatch.setattr(client.app.state.container.acquisition_service, "handle_connect", Mock())
+        monkeypatch.setattr(client.app.state.container.acquisition_service, "handle_connect", AsyncMock())
         response = _connect_current(client)
         assert response.status_code == 200, response.text
         assert response.json()["data"]["status"] == "succeeded", response.text
