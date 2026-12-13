@@ -1,3 +1,4 @@
+export * from "./acquisition-preview";
 export * from "./module-state";
 export * from "./pipeline";
 export * from "./preflight";

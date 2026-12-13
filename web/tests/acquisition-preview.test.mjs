@@ -7,11 +7,13 @@ import { createServer } from "vite";
 
 const server = await createServer({ server: { middlewareMode: true, hmr: false, ws: false, watch: null } });
 after(() => server.close());
-const { AcquisitionPreview, PreviewChunkTable, PreviewChunkDetail, PreviewChunks, parsePreviewSelection, previewValueKey } = await server.ssrLoadModule("/src/features/session/AcquisitionPreview.tsx");
+const { AcquisitionPreview, PreviewChunkTable, PreviewChunkDetail, PreviewChunks, PreviewStatus, parsePreviewSelection, previewValueKey } = await server.ssrLoadModule("/src/features/session/AcquisitionPreview.tsx");
+const previewDomain = await server.ssrLoadModule("/src/domain/acquisition-preview.ts");
 const { SignalPreviewCard } = await server.ssrLoadModule("/src/features/session/SignalPreviewCard.tsx");
-const { api } = await server.ssrLoadModule("/src/api/client.ts");
+const { api, ApiError } = await server.ssrLoadModule("/src/api/client.ts");
 const { translate } = await server.ssrLoadModule("/src/i18n.tsx");
 const english = { language: "en", t: (key, params) => translate("en", key, params) };
+const chinese = { language: "zh", t: (key, params) => translate("zh", key, params) };
 
 const limits = { max_chunks: 32, max_rows: 16, max_samples: 512, max_values: 8192,
   max_frame_bytes: 131072, max_cache_bytes: 4194304, preview_queue_size: 8, capture_timeout_seconds: 10 };
@@ -59,12 +61,14 @@ function chunkButtons(tree) {
 function selectedDetail(tree) {
   return elements(tree).find((item) => item.type === PreviewChunkDetail);
 }
-function table(value) {
+function table(value, context = english) {
   const current = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
   const previous = current.current;
   current.current = {
-    useContext: () => english,
+    useContext: () => context,
     useState: (initial) => [typeof initial === "function" ? initial() : initial, () => {}],
+    useReducer: (_reducer, initial, init) => [init ? init(initial) : initial, () => {}],
+    useCallback: (callback) => callback,
     useRef: (initial) => ({ current: initial }),
     useEffect: () => {},
   };
@@ -173,8 +177,9 @@ function previewHarness(Component, initialProps, context = english) {
   const hooks = [];
   let cursor = 0, dirty = true, tree, pendingEffects = [];
   const props = { ...initialProps };
+  let activeContext = context;
   const dispatcher = {
-    useContext: () => context,
+    useContext: () => activeContext,
     useState(initial) {
       const index = cursor++;
       hooks[index] ??= { value: typeof initial === "function" ? initial() : initial };
@@ -183,6 +188,16 @@ function previewHarness(Component, initialProps, context = english) {
         if (!Object.is(value, hooks[index].value)) { hooks[index].value = value; dirty = true; }
       };
       return [hooks[index].value, hooks[index].set];
+    },
+    useReducer(reducer, initial, init) {
+      const index = cursor++;
+      hooks[index] ??= { value: init ? init(initial) : initial, reducer };
+      hooks[index].reducer = reducer;
+      hooks[index].dispatch ??= (action) => {
+        const value = hooks[index].reducer(hooks[index].value, action);
+        if (!Object.is(value, hooks[index].value)) { hooks[index].value = value; dirty = true; }
+      };
+      return [hooks[index].value, hooks[index].dispatch];
     },
     useRef(initial) { return hooks[cursor++] ??= { current: initial }; },
     useCallback(callback, deps) {
@@ -202,6 +217,7 @@ function previewHarness(Component, initialProps, context = english) {
   return {
     get tree() { return tree; },
     get shown() { return elements(tree).find((item) => item.type === PreviewChunkTable)?.props.chunk; },
+    setContext(next) { activeContext = next; dirty = true; },
     update(next) { Object.assign(props, next); dirty = true; },
     async settle() {
       for (let round = 0; round < 64; round += 1) {
@@ -1192,4 +1208,161 @@ test("invalid all-chunk criteria make no network requests", async () => {
     assert.equal(calls, 0);
     assert.ok(elements(h.tree).some((item) => item.props.role === "alert"));
   } finally { h.dispose(); api.acqPreviewChunk = original; }
+});
+
+test("pure domain acquisition-preview exports match component re-exports and localize validation errors", () => {
+  assert.equal(previewDomain.parsePreviewSelection, parsePreviewSelection);
+  assert.equal(previewDomain.previewValueKey, previewValueKey);
+  assert.throws(
+    () => previewDomain.parsePreviewSelection(form({ rows: "", includeTrigger: false }), limits, chinese.t),
+    /请至少选择一个信号行或触发行/,
+  );
+  assert.throws(
+    () => previewDomain.parsePreviewSelection(form({ rows: "0,0" }), limits, chinese.t),
+    /最多选择 16 个不重复的信号行/,
+  );
+  assert.throws(
+    () => previewDomain.parsePreviewSelection(form({ sampleCount: "0" }), limits, chinese.t),
+    /采样点数必须是不少于 1 的整数/,
+  );
+  const sample = chunk({ values: [[2, 8, 2], [0, 2, 1]] });
+  const key = previewDomain.previewValueKey("2.0");
+  assert.equal(previewDomain.inspectPreviewChunkMatches(sample, key, "all").length, 3);
+  assert.equal(previewDomain.inspectPreviewChunkMatches(sample, key, "4").length, 1);
+  assert.equal(previewDomain.previewChunkMatchesCapture(sample, sample, 41), true);
+  assert.equal(previewDomain.previewChunkMatchesCapture({ ...sample, connection_id: "other" }, sample, 41), false);
+});
+
+test("AcquisitionPreview subcomponents localize UI labels and status text into Chinese", async () => {
+  const renderedTable = text(table(chunk(), chinese));
+  assert.match(renderedTable, /采样块 #41/);
+  assert.match(renderedTable, /触发/);
+  assert.match(renderedTable, /采样块元数据/);
+  assert.match(renderedTable, /原始形状 \/ 数据类型/);
+  assert.doesNotMatch(renderedTable, /Captured selection|Search displayed chunk|Chunk metadata|Original shape/);
+
+  const previewZh = previewHarness(AcquisitionPreview, {
+    generation: null, revision: null, connectionId: null, streaming: false, disabled: false,
+  }, chinese);
+  const chunksZh = previewHarness(PreviewChunks, { snapshot: snapshot([summary(41), summary(42)]) }, chinese);
+  const polls = polling([snapshot([summary(41)], { status: "finished", reason: "source_stopped" })]);
+  const statusZh = previewHarness(PreviewStatus, {
+    generation: "generation-original", streaming: false, onSnapshot() {},
+  }, chinese);
+  try {
+    await previewZh.settle();
+    previewZh.tree.props.onToggle({ currentTarget: { open: true } });
+    await previewZh.settle();
+    const previewText = text(previewZh.tree);
+    assert.match(previewText, /检查采集采样块/);
+    assert.match(previewText, /请先启动引擎以检查采集输出/);
+    assert.doesNotMatch(previewText, /Inspect acquisition chunks|Start the engine/);
+
+    await chunksZh.settle();
+    const chunksText = text(chunksZh.tree);
+    assert.match(chunksText, /已缓存 2 个采样块/);
+    assert.match(chunksText, /查看采样块/);
+    assert.doesNotMatch(chunksText, /retained chunks|View chunk/);
+
+    await statusZh.settle();
+    const statusText = text(statusZh.tree);
+    assert.match(statusText, /已完成 · 数据源已停止/);
+    assert.match(statusText, /已观测 1 · 已发送 1 · 已缓存 1 · 已丢弃 0/);
+    assert.doesNotMatch(statusText, /Observed|Retained|source stopped/);
+  } finally {
+    statusZh.dispose();
+    chunksZh.dispose();
+    previewZh.dispose();
+    polls.restore();
+  }
+});
+
+test("preview 404, mismatched generation, live language switches, and failed chunk reselection work cleanly", async () => {
+  // 1. Evicted chunk HTTP 404 maps to localized chunk-unavailable key and retranslates live on language switch,
+  // while non-404 backend diagnostics preserve the server message.
+  let detailMode = "404";
+  let detailCalls = 0;
+  const readChunk = async () => {
+    detailCalls += 1;
+    if (detailMode === "404") throw new ApiError(404, "NOT_FOUND", "The preview chunk is not retained");
+    if (detailMode === "500") throw new ApiError(500, "INTERNAL", "Worker queue overflow");
+    return chunk({ sequence_id: 41 });
+  };
+  const detail = previewHarness(PreviewChunkDetail, {
+    generation: "generation-original", captureId: "capture-original", sequenceId: 41, selectionKey: 0, readChunk,
+  }, chinese);
+  try {
+    await detail.settle();
+    assert.equal(detailCalls, 1);
+    assert.match(text(detail.tree), /请求的采样块不可用/);
+    assert.doesNotMatch(text(detail.tree), /The preview chunk is not retained/);
+    detail.setContext(english);
+    await detail.settle();
+    assert.match(text(detail.tree), /requested chunk is unavailable/i);
+    assert.equal(detailCalls, 1, "Language switch must not refetch");
+
+    // Explicit chunk reselection (selectionKey increment) retries a failed read once chunk becomes retained.
+    detailMode = "ok";
+    detail.update({ selectionKey: 1 });
+    await detail.settle();
+    assert.equal(detailCalls, 2);
+    assert.equal(detail.shown?.sequence_id, 41);
+
+    // Reselecting an already-loaded chunk increments selectionKey without refetching.
+    detail.update({ selectionKey: 2 });
+    await detail.settle();
+    assert.equal(detailCalls, 2);
+
+    // Non-404 backend error preserves unexpected diagnostic.
+    detailMode = "500";
+    detail.update({ sequenceId: 42, selectionKey: 3 });
+    await detail.settle();
+    assert.match(text(detail.tree), /Worker queue overflow/);
+  } finally { detail.dispose(); }
+
+  // 2. Mismatched generation from usePreviewPoll localizes into Chinese and switches live.
+  const polls = polling([snapshot([], { generation: "generation-other" })]);
+  const status = previewHarness(PreviewStatus, {
+    generation: "generation-original", streaming: false, onSnapshot() {},
+  }, chinese);
+  try {
+    await status.settle();
+    assert.match(text(status.tree), /当前引擎批次的预览状态不可用/);
+    assert.doesNotMatch(text(status.tree), /Preview status is unavailable/);
+    status.setContext(english);
+    await status.settle();
+    assert.match(text(status.tree), /Preview status is unavailable for this generation/);
+  } finally { status.dispose(); polls.restore(); }
+
+  // 3. Sequence validation error and matrix-selection validation error retranslate live on en -> zh switch.
+  const chunks = previewHarness(PreviewChunks, { snapshot: snapshot([summary(41)]) }, english);
+  try {
+    await chunks.settle();
+    elements(chunks.tree).find((item) => item.type === "input").props.onChange({ target: { value: "bad" } });
+    await chunks.settle();
+    elements(chunks.tree).find((item) => item.type === "form").props.onSubmit({ preventDefault() {} });
+    await chunks.settle();
+    assert.match(text(chunks.tree), /Chunk sequence must be an integer/);
+    chunks.setContext(chinese);
+    await chunks.settle();
+    assert.match(text(chunks.tree), /采样块序号必须是不少于 0 的整数/);
+    assert.doesNotMatch(text(chunks.tree), /Chunk sequence must be/);
+  } finally { chunks.dispose(); }
+
+  const { preview, panel } = await panelHarness();
+  try {
+    component(panel.tree, "PreviewStatus").props.onSnapshot(snapshot([summary(41)]));
+    await panel.settle();
+    elements(panel.tree).find((item) => item.type === "details").props.onToggle({ currentTarget: { open: true } });
+    await panel.settle();
+    elements(panel.tree).find((item) => item.type === "input").props.onChange({ target: { value: "0,0" } });
+    await panel.settle();
+    elements(panel.tree).find((item) => item.type === "button" && text(item) === "Apply selection").props.onClick();
+    await panel.settle();
+    assert.match(text(panel.tree), /Choose up to 32|Choose up to 16/);
+    panel.setContext(chinese);
+    await panel.settle();
+    assert.match(text(panel.tree), /最多选择 16 个不重复的信号行/);
+    assert.doesNotMatch(text(panel.tree), /Choose up to/);
+  } finally { panel.dispose(); preview.dispose(); }
 });

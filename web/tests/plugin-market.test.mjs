@@ -153,6 +153,16 @@ async function withMarket(action, { empty = false, contributions = null } = {}) 
       return [hooks[i].value, (next) => { const value = typeof next === "function" ? next(hooks[i].value) : next;
         if (!Object.is(value, hooks[i].value)) { hooks[i].value = value; dirty = true; } }];
     },
+    useReducer(reducer, initial, init) {
+      const i = cursor++;
+      hooks[i] ??= { value: init ? init(initial) : initial, reducer };
+      hooks[i].reducer = reducer;
+      hooks[i].dispatch ??= (action) => {
+        const value = hooks[i].reducer(hooks[i].value, action);
+        if (!Object.is(value, hooks[i].value)) { hooks[i].value = value; dirty = true; }
+      };
+      return [hooks[i].value, hooks[i].dispatch];
+    },
     useRef(initial) { const i = cursor++; return hooks[i] ??= { current: initial }; },
     useCallback(fn, deps) { const i = cursor++; if (!sameDependencies(hooks[i]?.deps, deps)) hooks[i] = { value: fn, deps }; return hooks[i].value; },
     useEffect(fn, deps) { const i = cursor++; if (!sameDependencies(hooks[i]?.deps, deps)) {
@@ -316,6 +326,16 @@ test("valid remote-only packages can be enabled and version-profiled while broke
       return [hooks[i].value, (next) => { const value = typeof next === "function" ? next(hooks[i].value) : next;
         if (!Object.is(value, hooks[i].value)) { hooks[i].value = value; dirty = true; } }];
     },
+    useReducer(reducer, initial, init) {
+      const i = cursor++;
+      hooks[i] ??= { value: init ? init(initial) : initial, reducer };
+      hooks[i].reducer = reducer;
+      hooks[i].dispatch ??= (action) => {
+        const value = hooks[i].reducer(hooks[i].value, action);
+        if (!Object.is(value, hooks[i].value)) { hooks[i].value = value; dirty = true; }
+      };
+      return [hooks[i].value, hooks[i].dispatch];
+    },
     useRef(initial) { const i = cursor++; return hooks[i] ??= { current: initial }; },
     useCallback(fn, deps) { const i = cursor++; if (!sameDependencies(hooks[i]?.deps, deps)) hooks[i] = { value: fn, deps }; return hooks[i].value; },
     useEffect(fn, deps) { const i = cursor++; if (!sameDependencies(hooks[i]?.deps, deps)) {
@@ -361,10 +381,149 @@ test("valid remote-only packages can be enabled and version-profiled while broke
     buttonIn(tree, "Preview version change").props.onClick();
     await settle();
     assert.equal(buttonIn(tree, "Create new profile").props.disabled, false);
+
+    // Editing the draft invalidates the reviewed proposal until previewed again.
+    const nameInput = elements(tree).find((el) => el.type === "input" && el.props.maxLength === 64);
+    nameInput.props.onChange({ target: { value: "Win Arm v2 custom" } });
+    await settle();
+    assert.equal(buttonIn(tree, "Create new profile"), undefined);
+    buttonIn(tree, "Preview version change").props.onClick();
+    await settle();
     buttonIn(tree, "Create new profile").props.onClick();
     await settle();
     assert.equal(createCalls.length, 1);
     assert.equal(createCalls[0].target_version, "2.0.0");
+    assert.equal(createCalls[0].name, "Win Arm v2 custom");
+  } finally {
+    hooks.forEach((hook) => hook?.cleanup?.());
+    Object.assign(pluginMarketApi, originalMarket);
+    Object.assign(pluginConfigApi, originalConfig);
+  }
+});
+
+test("PluginMarket rejects obsolete proposals, invalidates proposals on disable/remove, and localizes malformed JSON live", async () => {
+  const originalMarket = { ...pluginMarketApi }, originalConfig = { ...pluginConfigApi };
+  const chinese = { language: "zh", t: (key, params) => translate("zh", key, params) };
+  const contributions = [{ kind: "effector", selection: { package_id: "acme.demo", version: "2.0.0", contribution_id: "arm" } }];
+  let enabled = true;
+  let present = true;
+  let sourceRevision = 2;
+  let pendingPropose = null;
+
+  pluginMarketApi.installed = async () => present ? [{
+    package_id: "acme.demo", version: "2.0.0", label: "Demo",
+    description: "Demo effector", enabled, available: true, error: null,
+    references: [], contributions,
+  }] : [];
+  pluginMarketApi.catalog = async () => [];
+  pluginConfigApi.profiles = async () => [{
+    profile_id: "p1", name: "Demo v1", kind: "effector", revision: sourceRevision,
+    selection: { package_id: "acme.demo", version: "1.0.0", contribution_id: "arm" },
+    parameters: { gain: 1 }, configuration_version: 1,
+  }];
+  pluginMarketApi.setEnabled = async (_pkg, next) => { enabled = next; return {}; };
+  pluginMarketApi.remove = async () => { present = false; return {}; };
+  pluginMarketApi.propose = async (request) => {
+    const result = {
+      name: request.name,
+      selection: { package_id: "acme.demo", version: request.target_version, contribution_id: "arm" },
+      parameters: request.parameters ?? { gain: 1 },
+      configuration_version: 1,
+      source_revision: sourceRevision,
+      target_enabled: enabled,
+    };
+    if (pendingPropose) {
+      await pendingPropose.promise;
+    }
+    return result;
+  };
+
+  let activeLocale = chinese;
+  const hooks = []; let cursor = 0, dirty = true, tree, effects = [];
+  const dispatcher = {
+    useContext: () => activeLocale,
+    useState(initial) {
+      const i = cursor++; if (!hooks[i]) hooks[i] = { value: typeof initial === "function" ? initial() : initial };
+      return [hooks[i].value, (next) => { const value = typeof next === "function" ? next(hooks[i].value) : next;
+        if (!Object.is(value, hooks[i].value)) { hooks[i].value = value; dirty = true; } }];
+    },
+    useReducer(reducer, initial, init) {
+      const i = cursor++;
+      hooks[i] ??= { value: init ? init(initial) : initial, reducer };
+      hooks[i].reducer = reducer;
+      hooks[i].dispatch ??= (action) => {
+        const value = hooks[i].reducer(hooks[i].value, action);
+        if (!Object.is(value, hooks[i].value)) { hooks[i].value = value; dirty = true; }
+      };
+      return [hooks[i].value, hooks[i].dispatch];
+    },
+    useRef(initial) { const i = cursor++; return hooks[i] ??= { current: initial }; },
+    useCallback(fn, deps) { const i = cursor++; if (!sameDependencies(hooks[i]?.deps, deps)) hooks[i] = { value: fn, deps }; return hooks[i].value; },
+    useEffect(fn, deps) { const i = cursor++; if (!sameDependencies(hooks[i]?.deps, deps)) {
+      const cleanup = hooks[i]?.cleanup; hooks[i] = { deps }; effects.push(() => { cleanup?.(); hooks[i].cleanup = fn(); });
+    } },
+  };
+  const settle = async () => {
+    for (let round = 0; round < 24; round += 1) {
+      if (dirty) {
+        const internal = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
+        const previous = internal.current; internal.current = dispatcher; cursor = 0; dirty = false;
+        try { tree = PluginMarket({}); } finally { internal.current = previous; }
+        const pending = effects; effects = []; pending.forEach((fn) => fn());
+      }
+      await Promise.resolve();
+    }
+    assert.equal(dirty, false);
+  };
+  const buttonIn = (node, label) => elements(node).find((el) => el.type === "button" && content(el) === label);
+
+  try {
+    await settle();
+    // 1. Open draft in zh, enter malformed JSON -> shows localized Chinese parametersError (never raw SyntaxError),
+    // and live-retranslates when switching to en.
+    buttonIn(tree, translate("zh", "market.createVersionProfile")).props.onClick();
+    await settle();
+    elements(tree).find((el) => el.type === "input" && el.props.type === "checkbox").props.onChange({ target: { checked: true } });
+    await settle();
+    elements(tree).find((el) => el.type === "textarea").props.onChange({ target: { value: "{bad json" } });
+    await settle();
+    buttonIn(tree, translate("zh", "market.preview")).props.onClick();
+    await settle();
+    assert.match(content(tree), new RegExp(translate("zh", "market.parametersError")));
+    assert.doesNotMatch(content(tree), /Expected property name|JSON at position/i);
+    activeLocale = english; dirty = true;
+    await settle();
+    assert.match(content(tree), /Parameters must be a JSON object/);
+
+    // 2. Deferred proposal rejected when draft is edited in the same turn before propose resolves.
+    elements(tree).find((el) => el.type === "input" && el.props.type === "checkbox").props.onChange({ target: { checked: false } });
+    await settle();
+    pendingPropose = Promise.withResolvers();
+    const previewBtn = buttonIn(tree, "Preview version change");
+    const nameInput = elements(tree).find((el) => el.type === "input" && el.props.maxLength === 64);
+    previewBtn.props.onClick();
+    nameInput.props.onChange({ target: { value: "Edited in same turn" } });
+    pendingPropose.resolve();
+    pendingPropose = null;
+    await settle();
+    assert.equal(buttonIn(tree, "Create new profile"), undefined, "Obsolete proposal must not attach to edited draft");
+
+    // 3. Preview succeeds, then disabling package invalidates proposal so Create new profile disappears.
+    buttonIn(tree, "Preview version change").props.onClick();
+    await settle();
+    assert.ok(buttonIn(tree, "Create new profile"));
+    buttonIn(tree, "Disable").props.onClick();
+    await settle();
+    assert.equal(buttonIn(tree, "Create new profile"), undefined, "Disabling target must invalidate obsolete proposal");
+
+    // 4. Removing target package closes the version draft.
+    buttonIn(tree, "Remove").props.onClick();
+    await settle();
+    const dialog = elements(tree).find((el) => typeof el.type === "function" && el.type.name === "ConfigDialog");
+    assert.ok(dialog);
+    dialog.props.onConfirm();
+    await settle();
+    assert.equal(buttonIn(tree, "Preview version change"), undefined, "Removing target must close version draft");
   } finally {
     hooks.forEach((hook) => hook?.cleanup?.());
     Object.assign(pluginMarketApi, originalMarket);
