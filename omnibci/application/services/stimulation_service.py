@@ -12,7 +12,6 @@ from omnibci.application.ports.output_process import StimulationProcess
 from omnibci.application.services.command_result_service import (
     CommandDeliveryError,
     CommandTimeoutError,
-    request_command_async,
 )
 from omnibci.application.services.output_session import OutputSession
 from omnibci.shared.events import Event, EventType
@@ -106,7 +105,7 @@ class StimulationAppService(OutputSession[StimulationProcess]):
                         return
                     if not self._host.is_peer_ready(STIMULATION_PEER):
                         await self._host.ensure_peer_ready(STIMULATION_PEER, snapshot)
-                    await request_command_async(self._command_results, EventType.StopStimulation)
+                    await self._command_results.request(EventType.StopStimulation)
                     self._stop_confirmed = True
                 await self._host.close_peer(STIMULATION_PEER)
             except BaseException as exc:
@@ -134,7 +133,7 @@ class StimulationAppService(OutputSession[StimulationProcess]):
                 try:
                     with self._admission.command(STIMULATION_PEER, reservation=reservation):
                         try:
-                            return await request_command_async(self._command_results, event_type, payload)
+                            return await self._command_results.request(event_type, payload)
                         except (CommandTimeoutError, CommandDeliveryError) as exc:
                             if isinstance(exc, CommandTimeoutError) or exc.execution_unknown:
                                 self._admission.quarantine(str(exc), STIMULATION_PEER)

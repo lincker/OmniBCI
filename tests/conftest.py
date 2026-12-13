@@ -42,7 +42,7 @@ class ImmediateCommandExecutor:
         self.engine = engine
         self.requests = []
 
-    def request(self, event_type, payload=None, *, timeout_s=None):
+    async def request(self, event_type, payload=None, *, timeout_s=None):
         from omnibci.application.events import CommandResult, StreamDrainReceipt
         from omnibci.shared.events import Event
 
@@ -55,9 +55,6 @@ class ImmediateCommandExecutor:
             data=StreamDrainReceipt(None, None, -1, 0, False).to_dict()
                  if event_type.name == "StopAndDrain" else None,
         )
-
-    async def request_async(self, event_type, payload=None, *, timeout_s=None):
-        return self.request(event_type, payload, timeout_s=timeout_s)
 
 # ---------------------------------------------------------------------------
 # Mock NeuroEngine so importing application services never triggers hardware
@@ -172,7 +169,7 @@ def actuation_service(engine_service, actuation_host):
                  else {"paused": True, "execution_complete": True, "outputs_settled": True})
         return SimpleNamespace(data={**flags, "generation": snapshot["CONFIG.generation"], "engine_revision": None,
                                      "module_revision": snapshot["CONFIG.module_revisions"]["actuation"]})
-    commands.request.side_effect = control
+    commands.request = AsyncMock(side_effect=control)
     return owner
 
 

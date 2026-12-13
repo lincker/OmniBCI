@@ -116,7 +116,7 @@ async def test_cnt_processing_attaches_independently_and_rejects_stale_connectio
 
         # Reading remains available while Processing is detached.
         await signal.detach()
-        await asyncio.to_thread(container.command_results.request, EventType.StartStream)
+        await container.command_results.request(EventType.StartStream)
         assert container.acquisition_service.is_streaming
         assert signal.read()["readiness"]["ready"] is False
         await container.acquisition_service.handle_stop_stream(StopStreamCommand())
@@ -187,7 +187,7 @@ async def test_cnt_processing_attaches_independently_and_rejects_stale_connectio
         reconnected = await container.acquisition_service.get_metadata()
         assert reconnected["connection_id"] != metadata["connection_id"]
         with pytest.raises(CommandRejectedError) as stale:
-            await asyncio.to_thread(container.command_results.request, EventType.AttachProcessingInput, original_receipt)
+            await container.command_results.request(EventType.AttachProcessingInput, original_receipt)
         assert stale.value.result.error_code == "PROCESSING_INPUT_REJECTED"
         await container.acquisition_service.handle_start_stream(StartStreamCommand())
         assert signal.read()["readiness"]["receipt"]["connection_id"] == reconnected["connection_id"]

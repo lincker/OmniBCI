@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -65,19 +66,21 @@ def _result(
     )
 
 
-def test_success_returns_only_after_matching_result():
+@pytest.mark.asyncio
+async def test_success_returns_only_after_matching_result():
     engine = _Engine()
     broker = CommandResultBroker(engine, timeout_s=0.2)
     engine.on_dispatch = lambda event: broker.on_result(_result(event, ok=True))
 
-    result = broker.request(EventType.ConnectDataProvider)
+    result = await broker.request(EventType.ConnectDataProvider)
 
     assert result.ok is True
     assert result.command == "ConnectDataProvider"
     assert broker.pending_count == 0
 
 
-def test_rejection_preserves_consumer_detail():
+@pytest.mark.asyncio
+async def test_rejection_preserves_consumer_detail():
     engine = _Engine()
     broker = CommandResultBroker(engine, timeout_s=0.2)
     engine.on_dispatch = lambda event: broker.on_result(_result(
@@ -88,14 +91,15 @@ def test_rejection_preserves_consumer_detail():
     ))
 
     with pytest.raises(CommandRejectedError) as raised:
-        broker.request(EventType.StartStream)
+        await broker.request(EventType.StartStream)
 
     assert str(raised.value) == "not connected"
     assert raised.value.result.error_code == "DATA_SOURCE_NOT_CONNECTED"
     assert broker.pending_count == 0
 
 
-def test_mismatched_command_name_is_execution_failure():
+@pytest.mark.asyncio
+async def test_mismatched_command_name_is_execution_failure():
     engine = _Engine()
     broker = CommandResultBroker(engine, timeout_s=0.2)
 
@@ -114,12 +118,13 @@ def test_mismatched_command_name_is_execution_failure():
     engine.on_dispatch = respond_with_wrong_command
 
     with pytest.raises(CommandExecutionError) as raised:
-        broker.request(EventType.StartStream)
+        await broker.request(EventType.StartStream)
 
     assert raised.value.result.error_code == "COMMAND_RESULT_MISMATCH"
 
 
-def test_execution_failure_is_distinct_from_rejection():
+@pytest.mark.asyncio
+async def test_execution_failure_is_distinct_from_rejection():
     engine = _Engine()
     broker = CommandResultBroker(engine, timeout_s=0.2)
     engine.on_dispatch = lambda event: broker.on_result(_result(
@@ -131,12 +136,13 @@ def test_execution_failure_is_distinct_from_rejection():
     ))
 
     with pytest.raises(CommandExecutionError) as raised:
-        broker.request(EventType.ConnectDataProvider)
+        await broker.request(EventType.ConnectDataProvider)
 
     assert raised.value.result.error_code == "OSError"
 
 
-def test_first_terminal_result_wins_over_duplicate():
+@pytest.mark.asyncio
+async def test_first_terminal_result_wins_over_duplicate():
     engine = _Engine()
     broker = CommandResultBroker(engine, timeout_s=0.2)
 
@@ -151,34 +157,35 @@ def test_first_terminal_result_wins_over_duplicate():
 
     engine.on_dispatch = respond_twice
 
-    result = broker.request(EventType.StartStream)
+    result = await broker.request(EventType.StartStream)
 
     assert result.ok is True
 
 
-def test_timeout_removes_waiter_and_late_result_is_ignored(caplog):
+@pytest.mark.asyncio
+async def test_timeout_removes_waiter_and_late_result_is_ignored(caplog):
     engine = _Engine()
     broker = CommandResultBroker(engine, timeout_s=0.01)
 
     with pytest.raises(CommandTimeoutError):
-        broker.request(EventType.StartStream)
+        await broker.request(EventType.StartStream)
 
     assert broker.pending_count == 0
     broker.on_result(_result(engine.dispatched[0], ok=True))
     assert "Late or unknown command result ignored" in caplog.text
 
 
-def test_engine_failure_completes_pending_command_before_its_deadline():
+@pytest.mark.asyncio
+async def test_engine_failure_completes_pending_command_before_its_deadline():
     engine = _Engine()
     broker = CommandResultBroker(engine, timeout_s=2)
-    dispatched = threading.Event()
+    dispatched = asyncio.Event()
     engine.on_dispatch = lambda event: dispatched.set()
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(broker.request, EventType.StartStream)
-        assert dispatched.wait(1)
-        engine.is_engine_ready = False
-        with pytest.raises(CommandExecutionError) as raised:
-            future.result(timeout=0.5)
+    task = asyncio.create_task(broker.request(EventType.StartStream))
+    await asyncio.wait_for(dispatched.wait(), timeout=1)
+    engine.is_engine_ready = False
+    with pytest.raises(CommandExecutionError) as raised:
+        await asyncio.wait_for(task, timeout=0.5)
 
     assert raised.value.result.command_id == engine.dispatched[0].data.command_id
     assert raised.value.result.command == EventType.StartStream.name
@@ -186,7 +193,8 @@ def test_engine_failure_completes_pending_command_before_its_deadline():
     assert broker.pending_count == 0
 
 
-def test_received_result_wins_when_engine_stops_at_the_same_time():
+@pytest.mark.asyncio
+async def test_received_result_wins_when_engine_stops_at_the_same_time():
     engine = _Engine()
     broker = CommandResultBroker(engine, timeout_s=0.2)
 
@@ -195,11 +203,12 @@ def test_received_result_wins_when_engine_stops_at_the_same_time():
         engine.is_engine_ready = False
 
     engine.on_dispatch = respond_and_stop
-    assert broker.request(EventType.StartStream).ok
+    assert (await broker.request(EventType.StartStream)).ok
     assert broker.pending_count == 0
 
 
-def test_result_arriving_during_engine_failure_check_wins():
+@pytest.mark.asyncio
+async def test_result_arriving_during_engine_failure_check_wins():
     class StoppingEngine(_Engine):
         @property
         def is_engine_ready(self):
@@ -209,40 +218,39 @@ def test_result_arriving_during_engine_failure_check_wins():
     engine = StoppingEngine()
     broker = CommandResultBroker(engine, timeout_s=0.5)
 
-    assert broker.request(EventType.StartStream).ok
+    assert (await broker.request(EventType.StartStream)).ok
     assert broker.pending_count == 0
 
 
-def test_concurrent_results_do_not_cross_requests():
+@pytest.mark.asyncio
+async def test_concurrent_results_do_not_cross_requests():
     engine = _Engine()
     broker = CommandResultBroker(engine, timeout_s=1.0)
-    returned: dict[str, CommandResult] = {}
+    both_dispatched = asyncio.Event()
 
-    def call(name: str, event_type: EventType) -> None:
-        returned[name] = broker.request(event_type)
+    def on_dispatch(_event: Event) -> None:
+        if len(engine.dispatched) == 2:
+            both_dispatched.set()
 
-    first = threading.Thread(target=call, args=("connect", EventType.ConnectDataProvider))
-    second = threading.Thread(target=call, args=("stream", EventType.StartStream))
-    first.start()
-    second.start()
-    deadline = time.monotonic() + 1.0
-    while len(engine.dispatched) < 2 and time.monotonic() < deadline:
-        time.sleep(0.001)
+    engine.on_dispatch = on_dispatch
+    first = asyncio.create_task(broker.request(EventType.ConnectDataProvider))
+    second = asyncio.create_task(broker.request(EventType.StartStream))
+    await asyncio.wait_for(both_dispatched.wait(), timeout=1.0)
     assert len(engine.dispatched) == 2
 
     # Complete in reverse order; command_id correlation must keep results apart.
     for event in reversed(engine.dispatched):
         broker.on_result(_result(event, ok=True))
-    first.join(timeout=1)
-    second.join(timeout=1)
+    connect_res, stream_res = await asyncio.wait_for(asyncio.gather(first, second), timeout=1.0)
 
-    assert returned["connect"].command == "ConnectDataProvider"
-    assert returned["stream"].command == "StartStream"
+    assert connect_res.command == "ConnectDataProvider"
+    assert stream_res.command == "StartStream"
     assert broker.pending_count == 0
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("unsent", [False, True])
-def test_peer_delivery_failure_distinguishes_unsent_from_unknown(unsent):
+async def test_peer_delivery_failure_distinguishes_unsent_from_unknown(unsent):
     from omnibci.application.services.command_result_service import CommandDeliveryError
 
     engine = _Engine()
@@ -256,13 +264,14 @@ def test_peer_delivery_failure_distinguishes_unsent_from_unknown(unsent):
 
     engine.on_dispatch = fail
     with pytest.raises(CommandDeliveryError) as raised:
-        broker.request(EventType.StopStimulation)
+        await broker.request(EventType.StopStimulation)
     assert raised.value.execution_unknown is not unsent
     assert raised.value.command_id == engine.dispatched[0].data.command_id
     assert broker.pending_count == 0
 
 
-def test_peer_fault_leaves_other_module_waiters_and_confirmed_results_intact():
+@pytest.mark.asyncio
+async def test_peer_fault_leaves_other_module_waiters_and_confirmed_results_intact():
     engine = _Engine()
     broker = CommandResultBroker(engine, timeout_s=0.2)
 
@@ -276,10 +285,11 @@ def test_peer_fault_leaves_other_module_waiters_and_confirmed_results_intact():
         broker.on_peer_delivery_fault(fault)
 
     engine.on_dispatch = respond
-    assert broker.request(EventType.StartStream).ok
-    assert broker.request(EventType.StopStimulation).ok
+    assert (await broker.request(EventType.StartStream)).ok
+    assert (await broker.request(EventType.StopStimulation)).ok
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("event_type,payload", [
     (EventType.ConnectDataProvider, {"ignored": True}),
     (EventType.GetSourceMetadata, {"refresh": "yes"}),
@@ -292,35 +302,37 @@ def test_peer_fault_leaves_other_module_waiters_and_confirmed_results_intact():
     (EventType.TrialCompleted, None),
     (EventType.AcquisitionState, None),
 ])
-def test_invalid_command_never_reaches_execution(event_type, payload):
+async def test_invalid_command_never_reaches_execution(event_type, payload):
     engine = _Engine()
     broker = CommandResultBroker(engine)
     engine.on_dispatch = lambda event: broker.on_result(Event(EventType.CommandResult,
         CommandResult(event.data.command_id, event.type.name, True)))
     with pytest.raises(ValueError):
-        broker.request(event_type, payload)
+        await broker.request(event_type, payload)
     assert not engine.dispatched
     assert broker.pending_count == 0
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("event_type,data", [
     (EventType.StopAndDrain, {"outputs_settled": True}),
     (EventType.PauseStimulation, {"paused": True}),
     (EventType.SettleActuation, {"paused": True, "execution_complete": True, "outputs_settled": False}),
 ])
-def test_malformed_success_is_an_execution_failure_not_confirmation(event_type, data):
+async def test_malformed_success_is_an_execution_failure_not_confirmation(event_type, data):
     engine = _Engine()
     broker = CommandResultBroker(engine)
     engine.on_dispatch = lambda event: broker.on_result(Event(EventType.CommandResult,
         CommandResult(event.data.command_id, event.type.name, True, data=data)))
     with pytest.raises(CommandExecutionError) as raised:
-        broker.request(event_type)
+        await broker.request(event_type)
     assert raised.value.result.error_code == "INVALID_COMMAND_RESULT"
     assert len(engine.dispatched) == 1
     assert broker.pending_count == 0
 
 
-def test_accepted_result_is_detached_from_the_event_producer():
+@pytest.mark.asyncio
+async def test_accepted_result_is_detached_from_the_event_producer():
     from omnibci.application.events import StreamDrainReceipt
 
     engine = _Engine()
@@ -333,7 +345,7 @@ def test_accepted_result_is_detached_from_the_event_producer():
         data["completed_trials"] = 99
 
     engine.on_dispatch = respond
-    assert broker.request(EventType.StopAndDrain).data["completed_trials"] == 2
+    assert (await broker.request(EventType.StopAndDrain)).data["completed_trials"] == 2
 
 
 def test_queries_and_cross_module_attachment_have_explicit_owners():
@@ -352,8 +364,7 @@ def test_queries_and_cross_module_attachment_have_explicit_owners():
 
 
 @pytest.mark.asyncio
-async def test_request_async_wakes_immediately_on_result(monkeypatch):
-    import asyncio
+async def test_request_wakes_immediately_on_result(monkeypatch):
     from omnibci.application.services import command_result_service
 
     monkeypatch.setattr(command_result_service, "_STATE_POLL_S", 1.0)
@@ -368,7 +379,7 @@ async def test_request_async_wakes_immediately_on_result(monkeypatch):
 
     engine.on_dispatch = complete_from_thread
     started = time.monotonic()
-    result = await broker.request_async(EventType.ConnectDataProvider)
+    result = await broker.request(EventType.ConnectDataProvider)
     elapsed = time.monotonic() - started
 
     assert result.ok is True
@@ -379,7 +390,7 @@ async def test_request_async_wakes_immediately_on_result(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unsent", [False, True])
-async def test_request_async_wakes_immediately_on_delivery_fault(monkeypatch, unsent):
+async def test_request_wakes_immediately_on_delivery_fault(monkeypatch, unsent):
     from omnibci.application.services import command_result_service
     from omnibci.application.services.command_result_service import CommandDeliveryError
 
@@ -400,7 +411,7 @@ async def test_request_async_wakes_immediately_on_delivery_fault(monkeypatch, un
     engine.on_dispatch = fail_from_thread
     started = time.monotonic()
     with pytest.raises(CommandDeliveryError) as raised:
-        await broker.request_async(EventType.StopStimulation)
+        await broker.request(EventType.StopStimulation)
     elapsed = time.monotonic() - started
 
     assert raised.value.execution_unknown is not unsent
@@ -410,7 +421,7 @@ async def test_request_async_wakes_immediately_on_delivery_fault(monkeypatch, un
 
 
 @pytest.mark.asyncio
-async def test_request_async_wakes_immediately_on_dispatcher_stop(monkeypatch):
+async def test_request_wakes_immediately_on_dispatcher_stop(monkeypatch):
     from omnibci.application.services import command_result_service
 
     monkeypatch.setattr(command_result_service, "_STATE_POLL_S", 1.0)
@@ -427,7 +438,7 @@ async def test_request_async_wakes_immediately_on_dispatcher_stop(monkeypatch):
     engine.on_dispatch = stop_from_thread
     started = time.monotonic()
     with pytest.raises(CommandExecutionError) as raised:
-        await broker.request_async(EventType.StartStream)
+        await broker.request(EventType.StartStream)
     elapsed = time.monotonic() - started
 
     assert raised.value.result.error_code == "ENGINE_STOPPED"
@@ -436,7 +447,7 @@ async def test_request_async_wakes_immediately_on_dispatcher_stop(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_request_async_wakes_immediately_on_module_stop(monkeypatch):
+async def test_request_wakes_immediately_on_module_stop(monkeypatch):
     from omnibci.application.services import command_result_service
 
     monkeypatch.setattr(command_result_service, "_STATE_POLL_S", 1.0)
@@ -460,7 +471,7 @@ async def test_request_async_wakes_immediately_on_module_stop(monkeypatch):
     engine.on_dispatch = stop_module_from_thread
     started = time.monotonic()
     with pytest.raises(CommandExecutionError) as raised:
-        await broker.request_async(EventType.StartStream)
+        await broker.request(EventType.StartStream)
     elapsed = time.monotonic() - started
 
     assert raised.value.result.error_code == "MODULE_STOPPED"
@@ -469,18 +480,16 @@ async def test_request_async_wakes_immediately_on_module_stop(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_request_async_timeout_cancellation_and_result_races():
-    import asyncio
-
+async def test_request_timeout_cancellation_and_result_races():
     engine = _Engine()
     broker = CommandResultBroker(engine, timeout_s=0.02)
     with pytest.raises(CommandTimeoutError):
-        await broker.request_async(EventType.StartStream)
+        await broker.request(EventType.StartStream)
     assert broker.pending_count == 0
 
     dispatched = asyncio.Event()
     engine.on_dispatch = lambda _event: dispatched.set()
-    task = asyncio.create_task(broker.request_async(EventType.StartStream, timeout_s=2.0))
+    task = asyncio.create_task(broker.request(EventType.StartStream, timeout_s=2.0))
     await asyncio.wait_for(dispatched.wait(), timeout=0.5)
     assert broker.pending_count == 1
     task.cancel()
@@ -495,19 +504,19 @@ async def test_request_async_timeout_cancellation_and_result_races():
         broker.notify_state_changed()
 
     engine.on_dispatch = respond_and_stop
-    assert (await broker.request_async(EventType.StartStream, timeout_s=0.5)).ok is True
+    assert (await broker.request(EventType.StartStream, timeout_s=0.5)).ok is True
     assert broker.pending_count == 0
 
 
 @pytest.mark.asyncio
-async def test_request_async_preserves_rejection_and_validation_errors():
+async def test_request_preserves_rejection_and_validation_errors():
     engine = _Engine()
     broker = CommandResultBroker(engine, timeout_s=0.5)
     engine.on_dispatch = lambda event: broker.on_result(_result(
         event, ok=False, message="not connected", error_code="DATA_SOURCE_NOT_CONNECTED",
     ))
     with pytest.raises(CommandRejectedError) as rejected:
-        await broker.request_async(EventType.StartStream)
+        await broker.request(EventType.StartStream)
     assert rejected.value.result.error_code == "DATA_SOURCE_NOT_CONNECTED"
 
     engine.on_dispatch = lambda event: broker.on_result(Event(
@@ -515,47 +524,61 @@ async def test_request_async_preserves_rejection_and_validation_errors():
         CommandResult(event.data.command_id, EventType.StopAndDrain.name, True, data={"outputs_settled": True}),
     ))
     with pytest.raises(CommandExecutionError) as malformed:
-        await broker.request_async(EventType.StopAndDrain)
+        await broker.request(EventType.StopAndDrain)
     assert malformed.value.result.error_code == "INVALID_COMMAND_RESULT"
     assert broker.pending_count == 0
 
 
 @pytest.mark.asyncio
-async def test_async_sync_rlock_coordinates_tasks_and_threads():
-    import asyncio
-    from omnibci.application.runtime_admission import AsyncSyncRLock
+async def test_broker_request_coordinates_admission_with_concurrent_stop_on_result_and_cancellation():
+    from omnibci.application.configuration.errors import ProfileRevisionConflict
+    from omnibci.application.runtime_admission import RuntimeAdmission
 
-    lock = AsyncSyncRLock()
-    order: list[str] = []
-    thread_entered = threading.Event()
-    thread_release = threading.Event()
+    gate = RuntimeAdmission()
+    engine = _Engine()
+    broker = CommandResultBroker(engine, timeout_s=2.0, admission=gate)
 
-    def thread_holder() -> None:
-        with lock:
-            with lock:  # re-entrant on same thread
-                order.append("thread:in")
-                thread_entered.set()
-                assert thread_release.wait(1.0)
-                order.append("thread:out")
+    dispatched = asyncio.Event()
+    engine.on_dispatch = lambda _event: dispatched.set()
 
-    worker = threading.Thread(target=thread_holder, daemon=True)
-    worker.start()
-    assert thread_entered.wait(1.0)
+    # 1. In-flight request holds acquisition admission until result arrives, blocking stop_transition.
+    req = asyncio.create_task(broker.request(EventType.StartStream))
+    await asyncio.wait_for(dispatched.wait(), timeout=1.0)
+    stop_entered = asyncio.Event()
 
-    async def task_holder() -> None:
-        async with lock:
-            async with lock:  # re-entrant on same task
-                order.append("task:in")
-                await asyncio.sleep(0.01)
-                order.append("task:out")
+    async def stop_acquisition():
+        async with gate.stop_transition("acquisition"):
+            stop_entered.set()
 
-    task = asyncio.create_task(task_holder())
+    stop_task = asyncio.create_task(stop_acquisition())
     await asyncio.sleep(0.02)
-    assert order == ["thread:in"]
-    thread_release.set()
-    await asyncio.wait_for(task, timeout=1.0)
-    worker.join(timeout=1.0)
-    assert order == ["thread:in", "thread:out", "task:in", "task:out"]
+    assert not stop_entered.is_set()
+    with pytest.raises(ProfileRevisionConflict, match="stop is in progress"):
+        await broker.request(EventType.StartStream)
+
+    broker.on_result(_result(engine.dispatched[0], ok=True))
+    assert (await asyncio.wait_for(req, timeout=1.0)).ok is True
+    await asyncio.wait_for(stop_task, timeout=1.0)
+    assert stop_entered.is_set()
+    assert broker.pending_count == 0
+    assert not gate._owners and not gate._stopping and not gate._waiters
+
+    # 2. Cancelling an in-flight request immediately cleans up pending waiter and releases admission for stop.
+    dispatched.clear()
+    stop_entered.clear()
+    req2 = asyncio.create_task(broker.request(EventType.StartStream))
+    await asyncio.wait_for(dispatched.wait(), timeout=1.0)
+    stop_task2 = asyncio.create_task(stop_acquisition())
+    await asyncio.sleep(0.02)
+    assert not stop_entered.is_set()
+
+    req2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await req2
+    await asyncio.wait_for(stop_task2, timeout=1.0)
+    assert stop_entered.is_set()
+    assert broker.pending_count == 0
+    assert not gate._owners and not gate._stopping and not gate._waiters
 
 
 def test_centralized_snapshot_helpers():
@@ -643,13 +666,13 @@ async def test_asyncio_to_thread_executor_saturation_does_not_block_async_contro
         await asyncio.sleep(0.03)
         assert not probe.done()
 
-        # 1. CommandResultBroker.request_async completes without using the threadpool.
+        # 1. CommandResultBroker.request completes without using the threadpool.
         engine = _Engine()
         broker = CommandResultBroker(engine, timeout_s=1.0)
         engine.on_dispatch = lambda event: threading.Thread(
             target=lambda: broker.on_result(_result(event, ok=True)), daemon=True,
         ).start()
-        res = await asyncio.wait_for(broker.request_async(EventType.StartStream), timeout=0.5)
+        res = await asyncio.wait_for(broker.request(EventType.StartStream), timeout=0.5)
         assert res.ok is True
 
         # 2. AcquisitionAppService async connect & stop_stream complete without the threadpool.
@@ -882,7 +905,7 @@ async def test_anyio_sync_route_limiter_saturation_does_not_block_async_control_
 
 
 @pytest.mark.asyncio
-async def test_request_async_supports_legacy_is_engine_ready_dispatcher():
+async def test_request_supports_legacy_is_engine_ready_dispatcher():
     from types import SimpleNamespace
 
     dispatcher = SimpleNamespace(
@@ -891,11 +914,10 @@ async def test_request_async_supports_legacy_is_engine_ready_dispatcher():
         dispatch=lambda event: broker.on_result(_result(event, ok=True)),
     )
     broker = CommandResultBroker(dispatcher, timeout_s=0.5)
-    assert (await broker.request_async(EventType.StartStream)).ok is True
-    assert broker.request(EventType.StartStream).ok is True
+    assert (await broker.request(EventType.StartStream)).ok is True
 
     dispatcher.is_engine_ready = False
     dispatcher.dispatch = lambda _event: None
     with pytest.raises(CommandExecutionError) as stopped:
-        await broker.request_async(EventType.StartStream, timeout_s=0.5)
+        await broker.request(EventType.StartStream, timeout_s=0.5)
     assert stopped.value.result.error_code == "ENGINE_STOPPED"

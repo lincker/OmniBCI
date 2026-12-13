@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import multiprocessing as mp
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -458,7 +458,7 @@ def _projection_signal_harness():
         raise AssertionError(f"Unexpected command: {event_type}")
 
     executor = MagicMock()
-    executor.request.side_effect = handle_command
+    executor.request = AsyncMock(side_effect=handle_command)
 
     engine = SimpleNamespace(
         admission=admission,

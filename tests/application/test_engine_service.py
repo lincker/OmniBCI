@@ -117,8 +117,9 @@ class TestNeuroEngineServicePortState:
 
         assert engine_service.is_engine_ready is False
 
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("worker", ["acquisition_worker", "signal_processing_worker"])
-    def test_worker_exit_keeps_foundation_and_other_module_commands_available(
+    async def test_worker_exit_keeps_foundation_and_other_module_commands_available(
         self, engine_service, mock_engine, worker
     ):
         engine_service._running = True
@@ -138,7 +139,7 @@ class TestNeuroEngineServicePortState:
 
         mock_engine.dispatch.side_effect = dispatch
         try:
-            assert broker.request(EventType.StartStimTrial, {"n_trials": 1, "trial_params": [{}]}).ok
+            assert (await broker.request(EventType.StartStimTrial, {"n_trials": 1, "trial_params": [{}]})).ok
         finally:
             for timer in timers:
                 timer.join()
@@ -156,12 +157,13 @@ class TestNeuroEngineServicePortState:
         assert engine_service.is_engine_ready is True
         mock_engine.signal_processing_worker.is_alive.assert_not_called()
 
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("worker,event_type,payload", [
         ("acquisition_worker", EventType.StartStream, None),
         ("signal_processing_worker", EventType.ResetProcessingInput,
          {"generation": "run", "engine_revision": "engine", "expected_revision": "processing"}),
     ])
-    def test_command_waiter_reports_only_its_failed_module(
+    async def test_command_waiter_reports_only_its_failed_module(
         self, engine_service, mock_engine, worker, event_type, payload,
     ):
         engine_service._running = engine_service._accepting_commands = True
@@ -173,7 +175,7 @@ class TestNeuroEngineServicePortState:
         )
         broker = CommandResultBroker(engine_service, timeout_s=1)
         with pytest.raises(CommandExecutionError) as raised:
-            broker.request(event_type, payload)
+            await broker.request(event_type, payload)
         assert raised.value.result.error_code == "MODULE_STOPPED"
         assert broker.pending_count == 0
         assert engine_service.is_engine_ready
@@ -475,7 +477,7 @@ def running_modules(engine_service, mock_engine):
             raise AssertionError(f"Unexpected command: {event}")
         return SimpleNamespace(data=data)
 
-    commands.request.side_effect = request
+    commands.request = AsyncMock(side_effect=request)
 
     async def start_module(module, snapshot):
         calls.append(f"start {module}")
@@ -1369,23 +1371,23 @@ async def test_stop_stream_serializes_concurrent_processing_stop_and_allows_acqu
     engine, graph, _, _, signal, calls = running_modules
     graph.acquisition_worker.is_alive.return_value = True
     graph.signal_processing_worker.is_alive.return_value = True
-    entered, release = threading.Event(), threading.Event()
+    entered, release = asyncio.Event(), asyncio.Event()
     receipt = StreamDrainReceipt("foundation", "acquisition", 5, 1, False)
 
-    def request(event_type, payload=None, *, timeout_s=None):
+    async def request(event_type, payload=None, *, timeout_s=None):
         assert event_type is EventType.StopAndDrain
         entered.set()
-        assert release.wait(3)
+        await asyncio.wait_for(release.wait(), timeout=3)
         calls.append("drain_done")
         return CommandResult("stop-1", "StopAndDrain", True, data=receipt.to_dict())
 
     executor = MagicMock()
-    executor.request.side_effect = request
+    executor.request = AsyncMock(side_effect=request)
     real_acquisition = AcquisitionAppService(executor, admission=engine.admission)
     engine._acquisition = real_acquisition
 
     stream_stop = asyncio.create_task(real_acquisition.handle_stop_stream(StopStreamCommand()))
-    assert await asyncio.to_thread(entered.wait, 1.0)
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
     processing_stop = asyncio.create_task(engine.stop_module("processing"))
     await asyncio.sleep(0.05)
     assert not processing_stop.done()
@@ -1398,9 +1400,9 @@ async def test_stop_stream_serializes_concurrent_processing_stop_and_allows_acqu
     # Acquisition stop re-enters handle_stop_and_drain inside its own
     # single-scope ("acquisition",) stop transition without nested conflicts.
     graph.acquisition_worker.is_alive.return_value = True
-    executor.request.side_effect = lambda event_type, payload=None, *, timeout_s=None: CommandResult(
+    executor.request = AsyncMock(side_effect=lambda event_type, payload=None, *, timeout_s=None: CommandResult(
         "stop-2", "StopAndDrain", True, data=receipt.to_dict(),
-    )
+    ))
     await engine.stop_module("acquisition")
     assert not engine.is_module_running("acquisition")
     assert not engine.admission.requires_recovery("acquisition")

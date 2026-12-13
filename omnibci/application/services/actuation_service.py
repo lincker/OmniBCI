@@ -15,7 +15,6 @@ from omnibci.application.configuration.definitions import (
 from omnibci.application.configuration.errors import ConfigProfileConflictError, ProfileRevisionConflict
 from omnibci.application.ports.ipc_port import ACTUATION_PEER
 from omnibci.application.ports.output_process import ActuationProcess
-from omnibci.application.services.command_result_service import request_command_async
 from omnibci.application.services.output_session import OutputSession
 from omnibci.domain.classification import MAX_SAFE_TARGET_ID
 from omnibci.shared.events import Event, EventType
@@ -187,7 +186,9 @@ class ActuationAppService(OutputSession[ActuationProcess]):
             raise RuntimeError("Actuation did not confirm the requested boundary")
 
     async def _control(self, command, snapshot: RuntimeSnapshot, *flags: str) -> None:
-        result = await request_command_async(self._command_results, command)
+        if self._command_results is None:
+            raise RuntimeError("No Actuation command broker is configured")
+        result = await self._command_results.request(command)
         self._verify_control_receipt(result.data, snapshot, *flags)
 
     async def stop(self):

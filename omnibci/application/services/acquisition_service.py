@@ -36,7 +36,6 @@ from omnibci.application.events import AcquisitionSnapshot, CommandFailureKind, 
 from omnibci.application.services.command_result_service import (
     CommandExecutor,
     CommandRejectedError,
-    request_command_async,
 )
 from omnibci.application.source_metadata import descriptor_layout, metadata_receipt
 
@@ -197,7 +196,7 @@ class AcquisitionAppService:
     async def handle_connect(self, cmd: ConnectDataProviderCommand, *, prepare_processing=True) -> None:
         with self._admission.command("acquisition") if self._admission is not None else nullcontext():
             async with self.lifecycle_lock:
-                await request_command_async(self._command_executor, EventType.ConnectDataProvider, None)
+                await self._command_executor.request(EventType.ConnectDataProvider, None)
         await self._capture_descriptor()
         if prepare_processing:
             await self.prepare_processing()
@@ -210,11 +209,11 @@ class AcquisitionAppService:
                 async with self._admission.stop_transition("acquisition"):
                     async with self.lifecycle_lock:
                         cleared = self._clear_metadata(invalidate=True)
-                        await request_command_async(self._command_executor, EventType.DisconnectDataProvider, None)
+                        await self._command_executor.request(EventType.DisconnectDataProvider, None)
             else:
                 async with self.lifecycle_lock:
                     cleared = self._clear_metadata(invalidate=True)
-                    await request_command_async(self._command_executor, EventType.DisconnectDataProvider, None)
+                    await self._command_executor.request(EventType.DisconnectDataProvider, None)
         finally:
             if cleared:
                 self._notify_state_changed()
@@ -224,7 +223,7 @@ class AcquisitionAppService:
         await self._capture_descriptor()
         with self._admission.command("acquisition") if self._admission is not None else nullcontext():
             async with self.lifecycle_lock:
-                await request_command_async(self._command_executor, EventType.StartStream, None)
+                await self._command_executor.request(EventType.StartStream, None)
         if prepare_processing:
             await self.prepare_processing()
         logger.info("StartStream event dispatched")
@@ -260,8 +259,8 @@ class AcquisitionAppService:
     ) -> StreamDrainReceipt:
         """Wait for processing evidence after acquisition joins its producer."""
         async with self.lifecycle_lock:
-            result = await request_command_async(
-                self._command_executor, EventType.StopAndDrain, timeout_s=timeout_s,
+            result = await self._command_executor.request(
+                EventType.StopAndDrain, timeout_s=timeout_s,
             )
         try:
             receipt = StreamDrainReceipt.from_value(result.data)
@@ -337,8 +336,8 @@ class AcquisitionAppService:
             async with self.lifecycle_lock:
                 context, cleared = self._begin_metadata_read()
                 changed = cleared
-                result = await request_command_async(
-                    self._command_executor, EventType.GetSourceMetadata, {"refresh": refresh}, timeout_s=5.0,
+                result = await self._command_executor.request(
+                    EventType.GetSourceMetadata, {"refresh": refresh}, timeout_s=5.0,
                 )
                 _, observation = self._apply_metadata_result(context, result)
                 changed = True
@@ -357,8 +356,8 @@ class AcquisitionAppService:
             async with self.lifecycle_lock:
                 context, cleared = self._begin_metadata_read()
                 changed = cleared
-                result = await request_command_async(
-                    self._command_executor, EventType.GetSourceMetadata, {"refresh": refresh}, timeout_s=5.0,
+                result = await self._command_executor.request(
+                    EventType.GetSourceMetadata, {"refresh": refresh}, timeout_s=5.0,
                 )
                 result, observation = self._apply_metadata_result(context, result)
                 changed = True
@@ -561,7 +560,7 @@ class AcquisitionAppService:
     async def _preview_request(self, event_type, payload) -> dict:
         generation = payload["generation"]
         self._require_preview_generation(generation)
-        result = (await request_command_async(self._command_executor, event_type, payload)).data
+        result = (await self._command_executor.request(event_type, payload)).data
         return self._validate_preview_result(payload, result)
 
     def _read_preview_cache(self, generation, capture_id, sequence_id=None) -> dict:

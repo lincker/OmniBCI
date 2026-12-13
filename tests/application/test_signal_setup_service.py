@@ -51,7 +51,7 @@ def signal_service(tmp_path):
     acquisition.get_descriptor = get_descriptor
     calls = []
 
-    def request(event, payload):
+    async def request(event, payload):
         calls.append((event, deepcopy(payload)))
         if event is EventType.PrepareSignalProcessing:
             return SimpleNamespace(data=deepcopy(payload["receipt"]))
@@ -96,7 +96,11 @@ async def test_preparation_uses_current_observation_and_checks_acknowledgement(s
     assert await service.prepare() == receipt
     assert len(calls) == 2
     service.reset()
-    service.commands.request = lambda event, payload: SimpleNamespace(data={})
+
+    async def empty_ack(event, payload):
+        return SimpleNamespace(data={})
+
+    service.commands.request = empty_ack
     with pytest.raises(RuntimeError, match="acknowledge"):
         await service.prepare()
 
@@ -498,12 +502,14 @@ async def test_processing_trial_update_preserves_attachment_and_prepared_plan(si
 async def test_attachment_is_not_ready_until_consumer_confirms_and_failure_closes_gate(signal_service):
     service, _, _, calls = signal_service
     request = service.commands.request
-    def reject_attach(event, payload):
-        result = request(event, payload)
+
+    async def reject_attach(event, payload):
+        result = await request(event, payload)
         if event is EventType.AttachProcessingInput:
             assert not service.read()["readiness"]["ready"]
             return SimpleNamespace(data={})
         return result
+
     service.commands.request = reject_attach
     with pytest.raises(RuntimeError, match="input boundary"):
         await service.prepare()
@@ -567,11 +573,13 @@ async def test_current_input_fault_is_visible_and_quarantines_only_processing(si
 async def test_fault_before_attachment_acknowledgement_cannot_publish_ready(signal_service):
     service, _, _, calls = signal_service
     request = service.commands.request
-    def fault_during_attach(event, payload):
-        result = request(event, payload)
+
+    async def fault_during_attach(event, payload):
+        result = await request(event, payload)
         if event is EventType.AttachProcessingInput:
             service.on_input_fault(Event(EventType.ProcessingInputFault, {**payload, "reason": "Input overflow"}))
         return result
+
     service.commands.request = fault_during_attach
     with pytest.raises(RuntimeError, match="Input overflow"):
         await service.prepare()
@@ -842,13 +850,13 @@ async def test_prepare_and_detach_serialize_under_asyncio_lock_and_clean_up_canc
     release = asyncio.Event()
     original_request = service.commands.request
 
-    async def slow_request_async(event, payload=None, *, timeout_s=None):
+    async def slow_request(event, payload=None, *, timeout_s=None):
         if event is EventType.PrepareSignalProcessing:
             entered.set()
             await release.wait()
-        return original_request(event, payload)
+        return await original_request(event, payload)
 
-    service.commands = SimpleNamespace(request_async=slow_request_async)
+    service.commands = SimpleNamespace(request=slow_request)
 
     prepare_task = asyncio.create_task(service.prepare())
     await asyncio.wait_for(entered.wait(), timeout=2.0)
@@ -889,10 +897,10 @@ async def test_try_prepare_quarantines_timeout_and_propagates_cancellation(signa
 
     service, _, _, _ = signal_service
 
-    async def timeout_request_async(event, payload=None, *, timeout_s=None):
+    async def timeout_request(event, payload=None, *, timeout_s=None):
         raise CommandTimeoutError("cmd-1", event.name, 0.1)
 
-    service.commands = SimpleNamespace(request_async=timeout_request_async)
+    service.commands = SimpleNamespace(request=timeout_request)
     assert await service.try_prepare() is None
     assert service.engine.admission.requires_recovery("processing")
     assert "cmd-1" in (service._preparation_error or "")
@@ -903,10 +911,10 @@ async def test_try_prepare_quarantines_timeout_and_propagates_cancellation(signa
     service.engine.admission.clear_quarantine("processing")
     service.reset()
 
-    async def cancelled_request_async(event, payload=None, *, timeout_s=None):
+    async def cancelled_request(event, payload=None, *, timeout_s=None):
         raise asyncio.CancelledError()
 
-    service.commands = SimpleNamespace(request_async=cancelled_request_async)
+    service.commands = SimpleNamespace(request=cancelled_request)
     with pytest.raises(asyncio.CancelledError):
         await service.try_prepare()
     assert not service.engine.admission.requires_recovery("processing")

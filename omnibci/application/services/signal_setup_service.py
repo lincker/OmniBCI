@@ -24,10 +24,7 @@ from omnibci.application.processing_source import (
 from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
 from omnibci.application.runtime_admission import admitted
 from omnibci.application.services.acquisition_service import AcquisitionObservation
-from omnibci.application.services.command_result_service import (
-    CommandTimeoutError,
-    request_command_async,
-)
+from omnibci.application.services.command_result_service import CommandTimeoutError
 from omnibci.application.events import SignalPreparationReceipt, StreamDrainReceipt
 from omnibci.application.source_expectations import validate_source_expectations
 from omnibci.application.source_metadata import descriptor_layout, source_fingerprint
@@ -274,12 +271,12 @@ class SignalSetupService:
             if not self.engine.is_module_running("acquisition"):
                 if self._receipt is not None and self.engine.is_module_running("processing"):
                     snapshot = self.engine.applied_snapshot
-                    await request_command_async(
-                        self.commands, EventType.ResetProcessingInput, snapshot_identity(snapshot, "processing"),
+                    await self.commands.request(
+                        EventType.ResetProcessingInput, snapshot_identity(snapshot, "processing"),
                     )
                 return None
             snapshot = self.engine.applied_snapshot or {}
-            result = await request_command_async(self.commands, EventType.DetachProcessingInput, {
+            result = await self.commands.request(EventType.DetachProcessingInput, {
                 **snapshot_identity(snapshot, "acquisition"),
                 "drain": self.engine.is_module_running("processing"),
             })
@@ -364,8 +361,8 @@ class SignalSetupService:
         if self._receipt is not None:
             await self._detach_and_reset_locked()
         plan, receipt = self._compile_preparation(snapshot, metadata, value)
-        result = await request_command_async(
-            self.commands, EventType.PrepareSignalProcessing,
+        result = await self.commands.request(
+            EventType.PrepareSignalProcessing,
             {"plan": plan.to_dict(), "receipt": receipt.to_dict(),
              "settings_snapshot": module_runtime_settings(snapshot, "processing")},
         )
@@ -374,8 +371,8 @@ class SignalSetupService:
         self._preparation_error = None
         self._pending_receipt = receipt
         try:
-            attached = (await request_command_async(
-                self.commands, EventType.AttachProcessingInput, receipt.to_dict(),
+            attached = (await self.commands.request(
+                EventType.AttachProcessingInput, receipt.to_dict(),
             )).data
             if (not isinstance(attached, dict) or attached.get("attached") is not True
                     or any(attached.get(key) != value for key, value in receipt.to_dict().items())):

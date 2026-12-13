@@ -70,8 +70,8 @@ async def test_delivery_failure_preserves_ownership_and_scopes_recovery(
     stimulation_host.cancel_unaccepted_peer.return_value = False
     await start(svc, stimulation_snapshot)
     old = svc.applied_snapshot
-    svc._command_results.request = MagicMock(side_effect=CommandDeliveryError("request", command.name,
-                                                                             "write failed", execution_unknown=unknown))
+    svc._command_results.request = AsyncMock(side_effect=CommandDeliveryError("request", command.name,
+                                                                              "write failed", execution_unknown=unknown))
     with pytest.raises(CommandDeliveryError):
         if command == EventType.StopStimulation:
             await svc.stop()
@@ -94,7 +94,7 @@ async def test_recovery_prepares_retained_listener_and_stop_retries_only_unconfi
     stimulation_host.cancel_unaccepted_peer.return_value = False
     await start(svc, stimulation_snapshot)
     retained = svc.applied_snapshot
-    svc._command_results.request = MagicMock(side_effect=CommandTimeoutError("lost", "StopStimulation", .01))
+    svc._command_results.request = AsyncMock(side_effect=CommandTimeoutError("lost", "StopStimulation", .01))
     with pytest.raises(CommandTimeoutError):
         await svc.stop()
     with pytest.raises(ProfileRevisionConflict):
@@ -277,14 +277,14 @@ async def test_shielded_request_handoff_serializes_waiters_and_coordinates_concu
     release = asyncio.Event()
     dispatched = []
 
-    async def request_async(event_type, payload=None, *, timeout_s=None):
+    async def request(event_type, payload=None, *, timeout_s=None):
         dispatched.append(event_type)
         if event_type is EventType.StartStimTrial:
             entered.set()
             await release.wait()
         return CommandResult("cmd", event_type.name, True)
 
-    svc._command_results = SimpleNamespace(request_async=request_async)
+    svc._command_results = SimpleNamespace(request=request)
 
     caller = asyncio.create_task(svc.request(EventType.StartStimTrial, {"n_trials": 1, "trial_params": [{}]}))
     await asyncio.wait_for(entered.wait(), timeout=2.0)
@@ -337,7 +337,7 @@ async def test_shielded_request_cleans_up_when_cancelled_before_entry_or_timed_o
         task.cancel()
         return task
 
-    svc._command_results = SimpleNamespace(request_async=AsyncMock())
+    svc._command_results = SimpleNamespace(request=AsyncMock())
     original = asyncio.create_task
     asyncio.create_task = intercept_create_task
     try:
@@ -349,7 +349,7 @@ async def test_shielded_request_cleans_up_when_cancelled_before_entry_or_timed_o
     assert len(created_tasks) == 1
     assert not svc._commands_lock.locked()
     assert not svc._command_tasks
-    svc._command_results.request_async.assert_not_awaited()
+    svc._command_results.request.assert_not_awaited()
     with engine_service.admission.transition("stimulation"):
         assert engine_service.admission.owns("stimulation")
 
@@ -357,7 +357,7 @@ async def test_shielded_request_cleans_up_when_cancelled_before_entry_or_timed_o
     async def timeout_request(event_type, payload=None, *, timeout_s=None):
         raise CommandTimeoutError("stim-timeout", event_type.name, 0.1)
 
-    svc._command_results = SimpleNamespace(request_async=timeout_request)
+    svc._command_results = SimpleNamespace(request=timeout_request)
     with pytest.raises(CommandTimeoutError, match="stim-timeout"):
         await svc.request(EventType.StartStimTrial, {"n_trials": 1, "trial_params": [{}]})
     assert not svc._commands_lock.locked()

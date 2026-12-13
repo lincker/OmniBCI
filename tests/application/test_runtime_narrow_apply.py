@@ -28,7 +28,7 @@ class NarrowCommands(Commands):
         self.stage_targets = []
         self.context_targets = []
 
-    def request(self, event_type, payload=None, **kwargs):
+    async def request(self, event_type, payload=None, **kwargs):
         identity = {"generation": self.engine.generation, "engine_revision": self.engine.applied_revisions["engine"]}
         if event_type is EventType.DetachProcessingInput:
             assert payload["expected_revision"] == self.acquisition_revision
@@ -56,7 +56,7 @@ class NarrowCommands(Commands):
             if self.cancel_outcome == "wrong_command":
                 data.update(status="applied", command_id="another-stage")
         else:
-            return super().request(event_type, payload, **kwargs)
+            return await super().request(event_type, payload, **kwargs)
         self.log.append((event_type.name, payload))
         return CommandResult("confirmed", event_type.name, True, data=data)
 
@@ -348,14 +348,14 @@ async def test_streaming_source_without_confirmed_checkpoint_is_not_automaticall
     h = narrow("module") if strategy == "module" else rebuild_harness()
     request = h.commands.request
 
-    def source_receipt(event_type, payload=None, **kwargs):
+    async def source_receipt(event_type, payload=None, **kwargs):
         if event_type is EventType.GetSourceCheckpoint:
             return CommandResult("checkpoint", event_type.name, True, data={
                 "generation": h.engine.generation, "acquisition_revision": h.engine.applied_revisions["acquisition"],
                 "engine_revision": h.engine.applied_revisions["engine"],
                 **checkpoint_data,
             })
-        return request(event_type, payload, **kwargs)
+        return await request(event_type, payload, **kwargs)
 
     monkeypatch.setattr(h.commands, "request", source_receipt)
     operation = await apply(h)
@@ -384,14 +384,14 @@ async def test_declared_live_source_resumes_without_replay_checkpoint(narrow, re
     h = narrow("module") if strategy == "module" else rebuild_harness()
     request = h.commands.request
 
-    def live_receipt(event_type, payload=None, **kwargs):
+    async def live_receipt(event_type, payload=None, **kwargs):
         if event_type is EventType.GetSourceCheckpoint:
             return CommandResult("checkpoint", event_type.name, True, data={
                 "generation": h.engine.generation, "acquisition_revision": h.engine.applied_revisions["acquisition"],
                 "engine_revision": h.engine.applied_revisions["engine"],
                 "resume_mode": "live-current", "checkpoint": None,
             })
-        return request(event_type, payload, **kwargs)
+        return await request(event_type, payload, **kwargs)
 
     monkeypatch.setattr(h.commands, "request", live_receipt)
     operation = await apply(h)
@@ -422,7 +422,7 @@ async def test_same_source_replacement_must_reconfirm_live_resume_before_start(r
     request = h.commands.request
     inspected = []
 
-    def receipt(event_type, payload=None, **kwargs):
+    async def receipt(event_type, payload=None, **kwargs):
         if event_type is EventType.GetSourceCheckpoint:
             revision = h.engine.applied_revisions[h.module]
             inspected.append(revision)
@@ -431,7 +431,7 @@ async def test_same_source_replacement_must_reconfirm_live_resume_before_start(r
             if revision == h.plan.target_revisions[h.module]:
                 data.update(invalid)
             return CommandResult("checkpoint", event_type.name, True, data=data)
-        return request(event_type, payload, **kwargs)
+        return await request(event_type, payload, **kwargs)
 
     monkeypatch.setattr(h.commands, "request", receipt)
     operation = await apply(h)
@@ -447,7 +447,7 @@ async def test_live_rollback_also_requires_recreated_source_capability(rebuild_h
     h = rebuild_harness()
     request = h.commands.request
 
-    def receipt(event_type, payload=None, **kwargs):
+    async def receipt(event_type, payload=None, **kwargs):
         if event_type is EventType.GetSourceCheckpoint:
             return CommandResult("checkpoint", event_type.name, True, data={
                 "generation": h.engine.generation, "acquisition_revision": h.engine.applied_revisions["acquisition"],
@@ -455,7 +455,7 @@ async def test_live_rollback_also_requires_recreated_source_capability(rebuild_h
                 "checkpoint": None,
                 "resume_mode": "live-current" if not h.engine.starts else "restart-only",
             })
-        return request(event_type, payload, **kwargs)
+        return await request(event_type, payload, **kwargs)
 
     monkeypatch.setattr(h.commands, "request", receipt)
     operation = await apply(h)
@@ -477,7 +477,7 @@ async def test_explicit_different_source_can_start_fresh_after_live_source(rebui
     request = h.commands.request
     inspected = []
 
-    def receipt(event_type, payload=None, **kwargs):
+    async def receipt(event_type, payload=None, **kwargs):
         if event_type is EventType.GetSourceCheckpoint:
             inspected.append(h.engine.applied_revisions[h.module])
             return CommandResult("checkpoint", event_type.name, True, data={
@@ -486,7 +486,7 @@ async def test_explicit_different_source_can_start_fresh_after_live_source(rebui
                 "checkpoint": None,
                 "resume_mode": "live-current" if h.engine.applied_revisions[h.module] == h.previous.modules[h.module].revision else "restart-only",
             })
-        return request(event_type, payload, **kwargs)
+        return await request(event_type, payload, **kwargs)
 
     monkeypatch.setattr(h.commands, "request", receipt)
     operation = await apply(h)
@@ -502,14 +502,14 @@ async def test_nonstreaming_source_without_checkpoint_can_update_outputs_without
     h.acquisition.streaming = False
     request = h.commands.request
 
-    def unsupported(event_type, payload=None, **kwargs):
+    async def unsupported(event_type, payload=None, **kwargs):
         if event_type is EventType.GetSourceCheckpoint:
             return CommandResult("checkpoint", event_type.name, True, data={
                 "generation": h.engine.generation, "acquisition_revision": h.engine.applied_revisions["acquisition"],
                 "engine_revision": h.engine.applied_revisions["engine"],
                 "resume_mode": "restart-only", "checkpoint": None,
             })
-        return request(event_type, payload, **kwargs)
+        return await request(event_type, payload, **kwargs)
 
     monkeypatch.setattr(h.commands, "request", unsupported)
     operation = await apply(h)
@@ -694,10 +694,10 @@ async def test_processing_module_stage_failure_restores_only_confirmed_old_pipel
     h = narrow("module")
     original = h.commands.request
 
-    def request(event, payload=None, **kwargs):
+    async def request(event, payload=None, **kwargs):
         if event is EventType.StageProcessingConfiguration and outcome == "rejected":
             raise CommandRejectedError(CommandResult("rejected", event.name, False, message="Candidate rejected"))
-        return original(event, payload, **kwargs)
+        return await original(event, payload, **kwargs)
 
     monkeypatch.setattr(h.commands, "request", request)
     if outcome in {"cancelled", "unknown"}:

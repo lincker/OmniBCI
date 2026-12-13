@@ -4,86 +4,10 @@ from contextlib import asynccontextmanager, contextmanager, nullcontext, suppres
 from contextvars import ContextVar
 from functools import wraps
 from inspect import iscoroutinefunction
-from threading import Condition, RLock, get_ident
+from threading import RLock
 
 from omnibci.application.configuration.definitions import ENGINE_MODULES, MODULES
 from omnibci.application.configuration.errors import ProfileRevisionConflict
-
-
-class AsyncSyncRLock:
-    """Re-entrant lock shared across sync threads and async coroutines without holding a thread lock across await."""
-
-    def __init__(self) -> None:
-        self._lock = RLock()
-        self._condition = Condition(self._lock)
-        self._owner: tuple[str, object] | None = None
-        self._depth = 0
-        self._waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
-
-    @staticmethod
-    def _current_owner() -> tuple[str, object]:
-        try:
-            task = asyncio.current_task()
-        except RuntimeError:
-            task = None
-        return ("task", task) if task is not None else ("thread", get_ident())
-
-    def _wake_waiters_locked(self) -> None:
-        self._condition.notify_all()
-        for loop, event in tuple(self._waiters):
-            with suppress(RuntimeError):
-                loop.call_soon_threadsafe(event.set)
-
-    def acquire(self, *, owner=None) -> None:
-        owner = self._current_owner() if owner is None else owner
-        with self._condition:
-            while self._owner is not None and self._owner != owner:
-                self._condition.wait()
-            self._owner = owner
-            self._depth += 1
-
-    def release(self, *, owner=None) -> None:
-        owner = self._current_owner() if owner is None else owner
-        with self._condition:
-            if self._owner != owner or self._depth <= 0:
-                raise RuntimeError("Cannot release un-acquired lock")
-            self._depth -= 1
-            if self._depth == 0:
-                self._owner = None
-                self._wake_waiters_locked()
-
-    def __enter__(self):
-        self.acquire()
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.release()
-
-    async def acquire_async(self, *, owner=None):
-        owner = self._current_owner() if owner is None else owner
-        waiter: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
-        try:
-            while True:
-                with self._lock:
-                    if self._owner is None or self._owner == owner:
-                        self._owner = owner
-                        self._depth += 1
-                        return self
-                    if waiter is None:
-                        waiter = (asyncio.get_running_loop(), asyncio.Event())
-                        self._waiters.add(waiter)
-                    waiter[1].clear()
-                await waiter[1].wait()
-        finally:
-            if waiter is not None:
-                with self._lock:
-                    self._waiters.discard(waiter)
-
-    async def __aenter__(self):
-        return await self.acquire_async()
-
-    async def __aexit__(self, exc_type, exc, tb) -> None:
-        self.release()
 
 
 class RuntimeAdmission:
@@ -91,7 +15,6 @@ class RuntimeAdmission:
 
     def __init__(self):
         self._lock = RLock()
-        self._condition = Condition(self._lock)
         self._owners = {}
         self._stopping = {}
         self._quarantine = {}
@@ -187,11 +110,11 @@ class RuntimeAdmission:
             return owner
 
     def release_reservation(self, owner):
-        with self._condition:
+        with self._lock:
             self._owners.pop(owner, None)
-            self._condition.notify_all()
             for loop, event in tuple(self._waiters):
-                loop.call_soon_threadsafe(event.set)
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(event.set)
 
     @contextmanager
     def transition(self, scopes=None, *, reservation=None, recovery=False):
@@ -232,28 +155,6 @@ class RuntimeAdmission:
         reservation = object()
         self._owners[reservation] = scopes, "transition"
         return reservation
-
-    @contextmanager
-    def stop_transition_sync(self, scopes=None):
-        """Worker-thread Stop waits without holding the runtime state lock."""
-        scopes, stopping = self._begin_stop(scopes)
-        if stopping is None:
-            yield
-            return
-        reservation = None
-        try:
-            with self._condition:
-                while reservation is None:
-                    reservation = self._reserve_stopped(scopes)
-                    if reservation is None:
-                        self._condition.wait()
-            with self.transition(scopes, reservation=reservation, recovery=True):
-                yield
-        finally:
-            with self._lock:
-                self._stopping.pop(stopping, None)
-            if reservation is not None:
-                self.release_reservation(reservation)
 
     @asynccontextmanager
     async def stop_transition(self, scopes=None):

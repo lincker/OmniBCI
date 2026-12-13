@@ -26,7 +26,6 @@ from omnibci.application.source_checkpoint import checkpoint_for_restore, checkp
 from omnibci.application.services.command_result_service import (
     CommandRejectedError,
     CommandTimeoutError,
-    request_command_async,
 )
 from omnibci.application.services.runtime_configuration_service import (
     operation_scopes, plan_matches, read_configuration, validate_external_peers,
@@ -375,7 +374,7 @@ class RuntimeApplyCoordinator:
         return {"outcome": "applied", "boundary": "module"}
 
     async def _request(self, event_type, payload=None, **kwargs):
-        result = await request_command_async(self.commands, event_type, payload, **kwargs)
+        result = await self.commands.request(event_type, payload, **kwargs)
         return result.data
 
     @staticmethod

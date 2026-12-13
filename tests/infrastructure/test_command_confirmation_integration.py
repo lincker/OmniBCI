@@ -110,10 +110,7 @@ def test_connect_round_trips_through_event_bus_worker_and_broker() -> None:
                 await acquisition.execute(item)
 
             worker = asyncio.create_task(execute_one_command())
-            result = await asyncio.to_thread(
-                broker.request,
-                EventType.ConnectDataProvider,
-            )
+            result = await broker.request(EventType.ConnectDataProvider)
             await worker
 
             assert result.ok is True

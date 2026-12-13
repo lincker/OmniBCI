@@ -9,7 +9,7 @@ import threading
 import time
 from dataclasses import asdict, replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
@@ -499,11 +499,11 @@ async def test_stop_waits_for_slow_backlog_and_publishes_trial_before_receipt():
 async def test_acquisition_service_requires_structured_evidence_and_preserves_deadline():
     receipt = StreamDrainReceipt("g", "r", 3, 1, True)
     executor = MagicMock()
-    executor.request.return_value = CommandResult("id", "StopAndDrain", True, data=receipt.to_dict())
+    executor.request = AsyncMock(return_value=CommandResult("id", "StopAndDrain", True, data=receipt.to_dict()))
     service = AcquisitionAppService(executor)
 
     assert await service.handle_stop_and_drain(timeout_s=42) == receipt
-    executor.request.assert_called_once_with(EventType.StopAndDrain, timeout_s=42)
+    executor.request.assert_awaited_once_with(EventType.StopAndDrain, timeout_s=42)
     executor.request.return_value = CommandResult("id", "StopAndDrain", True)
     with pytest.raises(RuntimeError, match="valid stream drain evidence"):
         await service.handle_stop_and_drain()

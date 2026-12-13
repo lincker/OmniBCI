@@ -150,7 +150,7 @@ class TestAcquisitionStream:
             "then connect the source before reading again. "
             "The current stream cannot be resumed or checkpointed (ConnectionResetError)"
         )
-        request = MagicMock(side_effect=CommandRejectedError(CommandResult(
+        request = AsyncMock(side_effect=CommandRejectedError(CommandResult(
             command_id="cmd-continuity-lost",
             command="StartStream",
             ok=False,
@@ -272,7 +272,7 @@ class TestAcquisitionStatus:
             "metadata": "Amplifier metadata from previous connection",
             "descriptor": deepcopy(descriptor), "descriptor_error": None,
         })
-        request = MagicMock(return_value=metadata_result)
+        request = AsyncMock(return_value=metadata_result)
         monkeypatch.setattr(command_executor, "request", request)
         acquisition_service.on_acquisition_state(Event(
             EventType.AcquisitionState, AcquisitionSnapshot(True, False, "previous"),
@@ -303,7 +303,7 @@ class TestAcquisitionStatus:
             assert status["channel_count"] is None
             assert status["metadata_provenance"] is None
             assert acquisition_service.cached_descriptor_for(binding) is None
-        request.assert_called_once()
+        request.assert_awaited_once()
 
         # Only metadata read from the new connection may restore its dimensions.
         replacement = source_descriptor(SourceObservation(native_text="native", signal_info=SignalInfo(sample_rate=500, channels=(ChannelDescriptor("C3", unit="uV", index=0, channel_id="channel-0"),)), native_event="final-row", provenance="device-reported"), source_id="test", connection_id="reconnected")
@@ -389,6 +389,7 @@ class TestAcquisitionMetadata:
         from omnibci.application.services.acquisition_service import AcquisitionAppService
         from omnibci.domain.signal_info import ChannelDescriptor, SignalInfo
         from omnibci.presentation.dependencies import get_acquisition_service
+        from omnibci.shared.events import EventType
 
         valid = source_descriptor(
             SourceObservation(
@@ -403,7 +404,7 @@ class TestAcquisitionMetadata:
         tampered = deepcopy(valid)
         tampered["channels"][0][null_field] = None
         executor = MagicMock()
-        executor.request.return_value = CommandResult(
+        executor.request = AsyncMock(return_value=CommandResult(
             "cmd-1", "GetSourceMetadata", True,
             data={
                 "source_id": "src",
@@ -412,14 +413,17 @@ class TestAcquisitionMetadata:
                 "descriptor": tampered,
                 "descriptor_error": None,
             },
-        )
-        real_service = AcquisitionAppService(MagicMock(), executor)
+        ))
+        real_service = AcquisitionAppService(executor)
         api_client.app.dependency_overrides[get_acquisition_service] = lambda: real_service
         try:
             response = api_client.get("/api/v1/acquisition/metadata")
             assert response.status_code == 503
             assert response.json()["code"] == "ENGINE_NOT_READY"
             assert real_service.cached_descriptor is None
+            executor.request.assert_awaited_once_with(
+                EventType.GetSourceMetadata, {"refresh": False}, timeout_s=5.0,
+            )
         finally:
             api_client.app.dependency_overrides.pop(get_acquisition_service, None)
 

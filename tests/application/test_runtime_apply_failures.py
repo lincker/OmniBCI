@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -154,7 +154,7 @@ class Commands:
         self.settle_failure = None
         self.restores = []
 
-    def request(self, event_type, payload=None, **kwargs):
+    async def request(self, event_type, payload=None, **kwargs):
         revision = self.engine.applied_revisions["acquisition"]
         self.log.append((event_type.name, revision))
         identity = {"generation": self.engine.generation, "acquisition_revision": revision,
@@ -218,7 +218,7 @@ def harness(tmp_path, monkeypatch, actuation_host):
             return SimpleNamespace(data={"generation": snapshot["CONFIG.generation"], "engine_revision": None,
                 "module_revision": snapshot["CONFIG.module_revisions"]["actuation"], "paused": True,
                 "execution_complete": True, "outputs_settled": True})
-        output_commands.request.side_effect = settle
+        output_commands.request = AsyncMock(side_effect=settle)
         executor = RuntimeApplyCoordinator(engine, profiles, acquisition, Stimulation(), commands,
                                            actuation=owner, repository=profiles.repository)
         runtime = RuntimeConfigurationService(profiles, engine, executor=executor, actuation=owner)
@@ -456,7 +456,7 @@ async def test_engine_rebuild_preserves_actuation_without_sending_settlement(har
     operation = await apply(h)
     assert operation["status"] == "succeeded", operation
     assert owner.owner_identity() == previous and owner.is_active
-    owner._command_results.request.assert_not_called()
+    owner._command_results.request.assert_not_awaited()
     assert h.acquisition.streaming
 
 

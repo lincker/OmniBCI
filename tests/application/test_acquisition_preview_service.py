@@ -1,8 +1,7 @@
 """Preview use cases preserve worker identity and separate diagnostic delivery."""
 import asyncio
 from copy import deepcopy
-from threading import Event
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -35,7 +34,7 @@ def test_invalid_preview_tail_receipts_are_rejected(enqueued, tail):
 def harness():
     executor = MagicMock()
     state = snapshot()
-    executor.request.side_effect = lambda event, payload: CommandResult("command", event.name, True, data=deepcopy(state))
+    executor.request = AsyncMock(side_effect=lambda event, payload: CommandResult("command", event.name, True, data=deepcopy(state)))
     cache = MagicMock(return_value={"available": True, "cache_errors": 0, "received": 1,
                                    "retained_bytes": 128, "chunks": []})
     generation = MagicMock(return_value="generation")
@@ -104,7 +103,7 @@ async def test_worker_rejection_does_not_start_a_signal_stream(harness):
 async def test_read_does_not_query_metadata_or_hide_pending_delivery(harness):
     service, executor, _, _, _ = harness
     result = await service.get_preview(generation="generation")
-    executor.request.assert_called_once_with(EventType.GetAcquisitionPreview, {"generation": "generation"})
+    executor.request.assert_awaited_once_with(EventType.GetAcquisitionPreview, {"generation": "generation"})
     assert result["enqueued"] == 2 and result["received"] == 1
     assert "complete" not in result
 
@@ -207,14 +206,14 @@ async def test_inflight_preview_read_does_not_reject_source_controls(harness, en
         "CONFIG.generation": "generation", "CONFIG.module_revisions": {"acquisition": "a" * 64},
     }
     cache.return_value["chunk"] = {**state, "sequence_id": 5}
-    entered, released = Event(), Event()
+    entered, released = asyncio.Event(), asyncio.Event()
     events = []
 
-    def request(event, payload=None, **kwargs):
+    async def request(event, payload=None, **kwargs):
         events.append(event)
         if event is EventType.GetAcquisitionPreview:
             entered.set()
-            assert released.wait(5)
+            await asyncio.wait_for(released.wait(), 5)
             data = deepcopy(state)
         else:
             data = StreamDrainReceipt(None, None, -1, 0, False).to_dict()
@@ -228,7 +227,7 @@ async def test_inflight_preview_read_does_not_reject_source_controls(harness, en
     )
     control = None
     try:
-        assert await asyncio.to_thread(entered.wait, 2)
+        await asyncio.wait_for(entered.wait(), 2)
         control = asyncio.create_task(
             engine_service.start_reading(expected_revision="a" * 64, generation="generation", connection_id="connection")
             if action == "start" else service.handle_stop_stream(StopStreamCommand())
