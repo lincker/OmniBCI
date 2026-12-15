@@ -11,6 +11,7 @@ Copyright (c) 2025 by lincker, All Rights Reserved.
 from collections.abc import Mapping
 import math
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 from numpy import typing as npt
@@ -59,13 +60,14 @@ class Classic40CCA(Decoder):
     ) -> None:
         super().__init__(input_signal=input_signal, parameters=parameters, resource_root=resource_root)
         self.SAMPLE_RATE = input_signal.sample_rate
-        window_duration = parameters.get('window_duration', 3.0)
-        offset_time = parameters.get('offset_time', 0.14)
+        window_duration = cast(float, parameters.get('window_duration', 3.0))
+        offset_time = cast(float, parameters.get('offset_time', 0.14))
         self.SAMPLE_COUNT = int(window_duration * self.SAMPLE_RATE)
         if self.SAMPLE_COUNT < 2:
             raise ValueError("Decode window must contain at least two samples")
         self.OFFSET_LENGTH = math.floor(offset_time * self.SAMPLE_RATE)
-        self.template_set = self.cca = None
+        self.template_set: Any = None
+        self.cca: Any = None
 
     def setup(self) -> None:
         self.template_set = self.Template(sample_rate=self.SAMPLE_RATE,

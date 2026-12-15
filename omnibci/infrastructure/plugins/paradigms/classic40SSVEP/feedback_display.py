@@ -50,6 +50,7 @@ class FeedbackDisplay:
         self._dirty   = False
         self._tex: object | None = None
 
+        self._font: ImageFont.FreeTypeFont | ImageFont.ImageFont
         try:
             self._font = ImageFont.truetype('arial.ttf', size=font_size)
         except IOError:
@@ -108,4 +109,4 @@ class FeedbackDisplay:
         text_y = (self._height - self._font_size) / 2
         draw.text((self._text_x, text_y), text, fill='white', font=self._font)
         # Flip vertically: PIL origin = top-left, OpenGL origin = bottom-left
-        return np.array(img.transpose(Image.FLIP_TOP_BOTTOM), dtype=np.uint8)
+        return np.array(img.transpose(Image.Transpose.FLIP_TOP_BOTTOM), dtype=np.uint8)

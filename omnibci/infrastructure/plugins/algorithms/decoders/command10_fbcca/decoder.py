@@ -3,6 +3,7 @@ from collections.abc import Mapping
 import math
 from numbers import Real
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -76,7 +77,8 @@ class Command10FBCCA(Decoder):
         if (offset + duration > STIM_FRAMES / REFRESH_RATE_HZ
                 or self._required_samples > self._sample_rate * STIM_FRAMES // REFRESH_RATE_HZ):
             raise ValueError('Offset and decode window must fit inside the four-second stimulus')
-        self._filters = self._references = None
+        self._filters: Any = None
+        self._references: Any = None
 
     def setup(self) -> None:
         if self._filters is not None:

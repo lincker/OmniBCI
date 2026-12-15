@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 import time
 from enum import IntEnum
+from typing import Any, cast
 
 import numpy as np
 
@@ -126,15 +127,16 @@ class Scan45DataReader(SignalSource):
         super().__init__(parameters=parameters, resource_root=resource_root)
         self._is_connected = False
         self._is_streaming = False
-        self.data_provider_ip = parameters.get("DATA_PROVIDER_IP", "127.0.0.1")
-        self.data_provider_port = parameters.get("DATA_PROVIDER_PORT", 4000)
-        self.channel_count = parameters.get("channel_count", 10)
+        self.data_provider_ip = cast(str | None, parameters.get("DATA_PROVIDER_IP", "127.0.0.1"))
+        self.data_provider_port = cast(int | str | None, parameters.get("DATA_PROVIDER_PORT", 4000))
+        channel_count = parameters.get("channel_count", 10)
         self._sample_rate = parameters.get("sample_rate")
-        if type(self.channel_count) is not int or self.channel_count < 2:
+        if type(channel_count) is not int or channel_count < 2:
             raise ValueError("channel_count must be an integer >= 2, including the event channel")
-        self.reader = None
-        self.writer = None
-        self._pending_header = None
+        self.channel_count: int = channel_count
+        self.reader: Any = None
+        self.writer: Any = None
+        self._pending_header: tuple[Any, Any] | None = None
 
     async def connect(self) -> None:
         # TODO: if any connections to scan4.5, disconnect it
@@ -146,9 +148,10 @@ class Scan45DataReader(SignalSource):
     async def _connect(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         logger.info("Connecting to Scan45 at %s:%s", self.data_provider_ip, self.data_provider_port)
         self._pending_header = None
-        self.reader, self.writer = await asyncio.open_connection(self.data_provider_ip, self.data_provider_port)
+        reader, writer = await asyncio.open_connection(self.data_provider_ip, self.data_provider_port)
+        self.reader, self.writer = reader, writer
         logger.info("Connected to Scan45")
-        return self.reader, self.writer
+        return reader, writer
 
     async def disconnect(self) -> None:
         try:
@@ -243,9 +246,7 @@ class Scan45DataReader(SignalSource):
             raise ValueError("Scan45 packet body length does not match its header")
         if header.request == 2:
             # 32 bit data
-            data = body
-            data = self._unpack_int32_eeg(data)
-            return data
+            return self._unpack_int32_eeg(body)
         elif header.request == 1:
             raise NotImplementedError('16 bit data parse method not implemented')
         raise ValueError(f"Unsupported Scan45 data format: {header.request}")
@@ -274,7 +275,7 @@ class Scan45Trigger(TriggerEmitter):
     ) -> None:
         super().__init__(parameters=parameters, resource_root=resource_root)
         self.parallel_port_address = parameters.get('parallel_port_address', '0x3100')
-        self.address = int(self.parallel_port_address, 16)
+        self.address = int(cast(str, self.parallel_port_address), 16)
         self.port = None
 
     def setup(self) -> None:

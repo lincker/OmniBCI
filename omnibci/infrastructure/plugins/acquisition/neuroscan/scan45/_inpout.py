@@ -21,8 +21,12 @@ class PParallelInpOut:
             LPT3 = 0x0278
         """
 
+        from typing import TYPE_CHECKING, Any
         from numpy import uint8
-        from ctypes import windll
+        if TYPE_CHECKING:
+            windll: Any
+        else:
+            from ctypes import windll
         import platform
 
         if isinstance(address, str) and address.startswith('0x'):

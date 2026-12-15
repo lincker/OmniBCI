@@ -11,6 +11,7 @@ ModernGLRenderer (Step 5).
 from __future__ import annotations
 
 import ctypes
+from typing import cast
 
 import numpy as np
 from OpenGL.GL import (
@@ -98,14 +99,14 @@ class PyOpenGLRenderer:
     """Renderer backed by PyOpenGL 3.3 Core Profile + GLFW (via UIWindow)."""
 
     def __init__(self) -> None:
-        self._win = None
+        self._win: UIWindow | None = None
         self._ebo = self._prog_texture = self._prog_color = None
         self._textures: dict[TextureHandle, int] = {}
         self._texture_owner = object()
         self._started = False
         self._ready = False
         self._closed = False
-        self._shutdown_error = None
+        self._shutdown_error: ExceptionGroup[Exception] | None = None
 
     # -- Lifecycle -----------------------------------------------------------
 
@@ -151,21 +152,17 @@ class PyOpenGLRenderer:
             raise self._shutdown_error
 
     def poll_events(self) -> None:
-        self._ensure_open()
-        self._win.poll_events()
+        self._ensure_open().poll_events()
 
     def should_close(self) -> bool:
-        self._ensure_open()
-        return self._win.should_close()
+        return self._ensure_open().should_close()
 
     @property
     def viewport_size(self) -> tuple[int, int]:
-        self._ensure_open()
-        return window_viewport_size(self._win.get_window())
+        return window_viewport_size(self._ensure_open().get_window())
 
     def refresh_rate_hz(self) -> float | None:
-        self._ensure_open()
-        return window_refresh_rate_hz(self._win.get_window())
+        return window_refresh_rate_hz(self._ensure_open().get_window())
 
     # -- Texture management --------------------------------------------------
 
@@ -218,9 +215,10 @@ class PyOpenGLRenderer:
             raise
         return handle
 
-    def _ensure_open(self) -> None:
+    def _ensure_open(self) -> UIWindow:
         if self._closed or not self._ready:
             raise RuntimeError("Renderer is closed or not initialized")
+        return cast(UIWindow, self._win)
 
     def _check_handle(self, handle: TextureHandle) -> None:
         self._ensure_open()
@@ -278,8 +276,7 @@ class PyOpenGLRenderer:
     # -- Frame submission ----------------------------------------------------
 
     def end_frame(self) -> None:
-        self._ensure_open()
-        self._win.flip()
+        self._ensure_open().flip()
 
     # -- Internal setup ------------------------------------------------------
 

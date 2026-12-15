@@ -10,6 +10,7 @@ with monotonic elapsed seconds.  Trial control methods (``present_trial``,
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 from collections.abc import Mapping
 import logging
 import math
@@ -87,8 +88,8 @@ class Classic40SSVEP_2(Paradigm):
     ) -> None:
         super().__init__(parameters=parameters, resource_root=resource_root)
         self._resource_root = self.resource_root
-        self.trigger = None
-        self._renderer = None
+        self.trigger: Any = None
+        self._renderer: Any = None
 
         # GPU texture handles (populated in setup)
         self._init_tex: object | None = None

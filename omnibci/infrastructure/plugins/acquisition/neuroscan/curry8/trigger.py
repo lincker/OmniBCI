@@ -8,6 +8,7 @@ from numbers import Integral
 from pathlib import Path
 import sys
 import time
+from typing import Any
 
 from omnibci.sdk import TriggerEmitter
 
@@ -28,7 +29,7 @@ class Curry8Trigger(TriggerEmitter):
     ) -> None:
         super().__init__(parameters=parameters, resource_root=resource_root)
         self.address = int(str(parameters.get("parallel_port_address", "0x3100")), 16)
-        self._driver = None
+        self._driver: Any = None
         self._ready = False
 
     def setup(self) -> None:

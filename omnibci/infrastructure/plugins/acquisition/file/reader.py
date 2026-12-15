@@ -7,6 +7,7 @@ import asyncio
 from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
+from typing import Any, cast
 
 from omnibci.sdk import SignalInfo, SignalSource, SourceChunk
 
@@ -23,13 +24,13 @@ class FileReader(SignalSource):
         resource_root: Path = Path('.'),
     ) -> None:
         super().__init__(parameters=parameters, resource_root=resource_root)
-        self.reader_adapter = None
+        self.reader_adapter: Any = None
         self._is_streaming = False
         self.file_pointer = 0
-        self._file_identity = None
-        self._resume_checkpoint = None
+        self._file_identity: dict[str, Any] | None = None
+        self._resume_checkpoint: dict[str, Any] | None = None
         self._read_in_progress = False
-        self._chunk_size = parameters.get('file_reader_chunk_size', 100)
+        self._chunk_size = cast(int, parameters.get('file_reader_chunk_size', 100))
         file_path = parameters.get('data_file_path', '')
         if not isinstance(file_path, (str, Path)) or not str(file_path).strip():
             raise ValueError("Select a recording file before starting acquisition")

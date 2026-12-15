@@ -11,6 +11,7 @@ import logging
 import math
 from numbers import Real
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from PIL import Image
@@ -44,10 +45,12 @@ class _State(Enum):
 
 
 def _payload_id(payload: Mapping[str, object], key: str, minimum: int) -> int:
-    if (not isinstance(payload, Mapping) or set(payload) != {key}
-            or type(payload[key]) is not int or not minimum <= payload[key] <= 10):
+    if not isinstance(payload, Mapping) or set(payload) != {key}:
         raise ValueError(f"Expected exactly {key} as an integer in {minimum}..10")
-    return payload[key]
+    value = payload[key]
+    if type(value) is not int or not minimum <= value <= 10:
+        raise ValueError(f"Expected exactly {key} as an integer in {minimum}..10")
+    return value
 
 
 class Command10SSVEP(Paradigm):
@@ -63,8 +66,8 @@ class Command10SSVEP(Paradigm):
             raise ValueError("Command10 uses a fixed protocol and accepts empty parameters only")
         super().__init__(parameters=parameters, resource_root=resource_root)
         self._resource_root = self.resource_root
-        self._renderer = None
-        self._trigger = None
+        self._renderer: Any = None
+        self._trigger: Any = None
         self._textures: dict[int, object] = {}
         self._ready = False
         self._state = _State.IDLE
