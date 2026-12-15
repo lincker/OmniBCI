@@ -433,3 +433,128 @@ def test_version_copy_holds_reference_guard_until_persistence(admission_services
     assert copied.selection.version == "2.0.0"
     assert profiles.repository.get_profile(copied.profile_id) == copied
     assert packages.store.get_package("acme.device", "2.0.0").enabled
+
+
+@pytest.mark.asyncio
+async def test_execute_current_queued_package_references_do_not_crash_and_delete_fails_explicitly(
+    admission_services, tmp_path,
+):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+    from omnibci.application.plugin_management.packages import package_references_from_settings
+    from omnibci.application.services.runtime_configuration_service import RuntimeConfigurationService
+
+    engine, profiles, packages, selection = admission_services
+    entered_apply = asyncio.Event()
+    release_apply = asyncio.Event()
+
+    async def slow_execute(*args, **kwargs):
+        entered_apply.set()
+        await release_apply.wait()
+        return {"outcome": "applied"}
+
+    executor = SimpleNamespace(
+        active_kinds=lambda _: {"effector"},
+        execute=AsyncMock(side_effect=slow_execute),
+        execute_current_action=AsyncMock(return_value="started"),
+        prepare_processing=AsyncMock(),
+    )
+    runtime = RuntimeConfigurationService(
+        profiles, engine, executor=executor, reference_guard=profiles.change_guard,
+    )
+    packages.runtime_references = lambda: tuple(
+        ref
+        for snapshot in (*engine.runtime_package_snapshots, *runtime.pending_package_snapshots)
+        for ref in package_references_from_settings(snapshot)
+    )
+    raw_configuration = {
+        "expected_revision": None,
+        "settings": {**profiles.default_module_settings("actuation"), "ACTUATION.auto_spawn": True},
+        "bindings": [{
+            "slot": "actuation.effector",
+            "selection": {
+                "package_id": selection.package_id,
+                "contribution_id": selection.contribution_id,
+                "version": selection.version,
+            },
+            "parameters": {},
+            "target_mapping": {"schema_version": 1, "bindings": []},
+        }],
+    }
+
+    task_started = asyncio.Event()
+    allow_task_body = asyncio.Event()
+    real_execute_current = runtime._execute_current
+
+    async def gated_execute_current(*args, **kwargs):
+        task_started.set()
+        await allow_task_body.wait()
+        return await real_execute_current(*args, **kwargs)
+
+    # Scenario A: While queued (before validation), list() and references() succeed with empty pending refs;
+    # after validation, the candidate package IS pinned and cannot be removed.
+    runtime._execute_current = gated_execute_current
+    op_a = asyncio.create_task(
+        runtime.execute_current(
+            "actuation", "start", operation_id=str(uuid4()), configuration=raw_configuration,
+        )
+    )
+    await asyncio.wait_for(task_started.wait(), timeout=1.0)
+    assert packages.list()
+    assert packages.references() == ()
+
+    allow_task_body.set()
+    await asyncio.wait_for(entered_apply.wait(), timeout=1.0)
+    refs_while_applying = packages.references()
+    assert any(ref.selection == selection for ref in refs_while_applying)
+    with pytest.raises(PluginPackageConflictError, match="referenced"):
+        packages.remove(selection.package_id, selection.version)
+    release_apply.set()
+    result_a = await asyncio.wait_for(op_a, timeout=1.0)
+    assert result_a["status"] == "succeeded"
+
+    # Scenario B: Deleting the draft's package during the queued window causes explicit failure.
+    task_started.clear()
+    allow_task_body.clear()
+    op_b = asyncio.create_task(
+        runtime.execute_current(
+            "actuation", "start", operation_id=str(uuid4()), configuration=raw_configuration,
+        )
+    )
+    await asyncio.wait_for(task_started.wait(), timeout=1.0)
+    # Package is unreferenced while queued (D-5); disabling and removing succeeds cleanly.
+    packages.set_enabled(selection.package_id, selection.version, False)
+    packages.remove(selection.package_id, selection.version)
+    allow_task_body.set()
+    result_b = await asyncio.wait_for(op_b, timeout=1.0)
+    assert result_b["status"] == "failed"
+    assert selection.package_id in result_b["error"]
+    assert not engine.admission.requires_recovery("actuation")
+
+    # Scenario C: Re-install package, then disable+remove it between _prepare() and pinning ->
+    # protected revalidation rejects before executor.execute() is invoked.
+    packages.install(package_archive(tmp_path))
+    packages.set_enabled(selection.package_id, selection.version, True)
+    runtime._execute_current = real_execute_current
+    executor.execute.reset_mock()
+    real_prepare = runtime._prepare
+
+    def prepare_then_delete(*args, **kwargs):
+        stored = real_prepare(*args, **kwargs)
+        packages.set_enabled(selection.package_id, selection.version, False)
+        packages.remove(selection.package_id, selection.version)
+        return stored
+
+    runtime._prepare = prepare_then_delete
+    result_c = await asyncio.wait_for(
+        runtime.execute_current(
+            "actuation", "start", operation_id=str(uuid4()), configuration=raw_configuration,
+        ),
+        timeout=1.0,
+    )
+    assert result_c["status"] == "failed"
+    assert selection.package_id in result_c["error"]
+    executor.execute.assert_not_awaited()
+    assert not engine.admission.requires_recovery("actuation")

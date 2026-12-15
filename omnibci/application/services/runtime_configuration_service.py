@@ -379,9 +379,7 @@ class RuntimeConfigurationService:
                     error=None, rolled_back=False, result=None,
                 )
                 self._active_operations[module] = operation_id
-                self._pending_packages[operation_id] = scopes, {
-                    "PLUGINS.bindings": deepcopy(configuration.get("bindings", ())),
-                }
+                self._pending_packages[operation_id] = scopes, {"PLUGINS.bindings": []}
                 try:
                     task = asyncio.create_task(self._execute_current(operation_id, module, action, request[2], scopes, reservation))
                     self._tasks[operation_id] = task
@@ -406,47 +404,50 @@ class RuntimeConfigurationService:
             self._notify_state_changed()
         try:
             with self._admission.transition(scopes, reservation=reservation):
-                progress("validating")
-                candidate = self.profiles.propose(module, configuration["bindings"], settings=configuration["settings"])
-                previous = self.profiles.get_module(module)
-                if (previous.revision if previous else None) != configuration["expected_revision"]:
-                    raise ProfileRevisionConflict("The module configuration changed; reload before starting")
-                kinds = MODULE_KINDS[module] if candidate.settings.get(f"{module.upper()}.auto_spawn", True) else set()
-                self.profiles.validate_module(candidate, active_kinds=kinds)
-                required = {"acquisition": {"acquisition.source"},
-                            "processing": {"processing.decoder", "processing.epoch_detector"},
-                            "stimulation": {"stimulation.paradigm"}, "actuation": {"actuation.effector"}}[module]
-                if required - {binding.slot for binding in candidate.bindings}:
-                    raise PluginSchemaError("Missing required selections: " + ", ".join(sorted(required)))
-                if module == "acquisition":
-                    status = self.executor.acquisition_status()
-                    if status.connected or status.streaming:
-                        raise ProfileRevisionConflict("Stop reading and disconnect before connecting the source")
-                    if (previous is None or previous.revision != candidate.revision) and self.engine.is_module_running(module):
-                        await self.engine.stop_module_for_configuration(module)
-                stored = self._prepare(module, candidate, configuration["expected_revision"])
-                if stored.plan.errors:
-                    raise PluginSchemaError("; ".join(stored.plan.errors))
-                if not self._admission.owns(operation_scopes(stored)):
-                    raise ProfileRevisionConflict("Runtime scope changed; retry the current action")
-                with self._lock:
-                    operation.update(plan_id=stored.plan.plan_id, target_revisions=stored.plan.target_revisions)
-                    self._pending_packages[operation_id] = scopes, {
-                        "PLUGINS.bindings": [binding.to_dict() for binding in candidate.bindings],
-                    }
-                result = await self.executor.execute(stored, progress, operation_id=operation_id)
-                with self._lock:
-                    operation["result"] = {**result, "configuration_applied": True}
-                progress(action)
-                outcome = await self.executor.execute_current_action(stored, action)
-                with self._lock:
-                    operation["result"]["action"] = outcome
+                try:
+                    progress("validating")
+                    candidate = self.profiles.propose(module, configuration["bindings"], settings=configuration["settings"])
+                    previous = self.profiles.get_module(module)
+                    if (previous.revision if previous else None) != configuration["expected_revision"]:
+                        raise ProfileRevisionConflict("The module configuration changed; reload before starting")
+                    kinds = MODULE_KINDS[module] if candidate.settings.get(f"{module.upper()}.auto_spawn", True) else set()
+                    self.profiles.validate_module(candidate, active_kinds=kinds)
+                    required = {"acquisition": {"acquisition.source"},
+                                "processing": {"processing.decoder", "processing.epoch_detector"},
+                                "stimulation": {"stimulation.paradigm"}, "actuation": {"actuation.effector"}}[module]
+                    if required - {binding.slot for binding in candidate.bindings}:
+                        raise PluginSchemaError("Missing required selections: " + ", ".join(sorted(required)))
+                    if module == "acquisition":
+                        status = self.executor.acquisition_status()
+                        if status.connected or status.streaming:
+                            raise ProfileRevisionConflict("Stop reading and disconnect before connecting the source")
+                        if (previous is None or previous.revision != candidate.revision) and self.engine.is_module_running(module):
+                            await self.engine.stop_module_for_configuration(module)
+                    stored = self._prepare(module, candidate, configuration["expected_revision"])
+                    if stored.plan.errors:
+                        raise PluginSchemaError("; ".join(stored.plan.errors))
+                    if not self._admission.owns(operation_scopes(stored)):
+                        raise ProfileRevisionConflict("Runtime scope changed; retry the current action")
+                    with self.reference_guard(), self._lock:
+                        self.profiles.validate_module(candidate, active_kinds=kinds)
+                        operation.update(plan_id=stored.plan.plan_id, target_revisions=stored.plan.target_revisions)
+                        self._pending_packages[operation_id] = scopes, {
+                            "PLUGINS.bindings": [binding.to_dict() for binding in candidate.bindings],
+                        }
+                    result = await self.executor.execute(stored, progress, operation_id=operation_id)
+                    with self._lock:
+                        operation["result"] = {**result, "configuration_applied": True}
+                    progress(action)
+                    outcome = await self.executor.execute_current_action(stored, action)
+                    with self._lock:
+                        operation["result"]["action"] = outcome
+                except (CommandTimeoutError, CommandDeliveryError) as exc:
+                    if isinstance(exc, CommandTimeoutError) or exc.execution_unknown:
+                        self._admission.quarantine(str(exc), module)
+                    raise
             if module in ("acquisition", "processing"):
                 await self.executor.prepare_processing()
         except BaseException as exc:
-            unknown = isinstance(exc, CommandTimeoutError) or isinstance(exc, CommandDeliveryError) and exc.execution_unknown
-            if unknown:
-                self._admission.quarantine(str(exc), module)
             with self._lock:
                 operation.update(status="recovery_required" if self._admission.requires_recovery(module)
                                  or getattr(exc, "recovery_required", False) else "failed",

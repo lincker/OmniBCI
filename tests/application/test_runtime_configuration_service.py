@@ -1099,3 +1099,66 @@ def test_output_plan_tracks_only_its_owner_and_rejects_same_revision_replacement
     getattr(service, role).owner_identity = lambda: ("active", "replacement", revision)
     with pytest.raises(ProfileRevisionConflict, match="changed"):
         service.resolve_plan(plan.plan_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_ready", [True, False])
+@pytest.mark.parametrize("failure_kind", ["timeout", "delivery_unknown", "delivery_unsent"])
+async def test_execute_current_unknown_outcome_quarantines_single_module_before_releasing_reservation(
+    current_action, engine_ready, failure_kind,
+):
+    from omnibci.application.services.command_result_service import (
+        CommandDeliveryError,
+        CommandTimeoutError,
+    )
+
+    svc, executor, configuration = current_action
+    svc.engine.is_engine_ready = engine_ready
+    svc.engine.foundation_requires_cleanup = False
+
+    if failure_kind == "timeout":
+        exc = CommandTimeoutError("cmd-connect", "ConnectDataProvider", 1.0)
+        expect_quarantine = True
+    elif failure_kind == "delivery_unknown":
+        exc = CommandDeliveryError("cmd-connect", "ConnectDataProvider", "channel closed", execution_unknown=True)
+        expect_quarantine = True
+    else:
+        exc = CommandDeliveryError("cmd-connect", "ConnectDataProvider", "queue full", execution_unknown=False)
+        expect_quarantine = False
+
+    executor.execute_current_action.side_effect = exc
+
+    observed_on_release = []
+    followup_rejected = []
+    real_release = svc.engine.admission.release_reservation
+
+    def spy_release(owner):
+        observed_on_release.append(dict(svc.engine.admission.recovery_status))
+        real_release(owner)
+        if expect_quarantine:
+            try:
+                res = svc.engine.admission.reserve_transition("acquisition")
+                real_release(res)
+                followup_rejected.append(False)
+            except ProfileRevisionConflict:
+                followup_rejected.append(True)
+
+    svc.engine.admission.release_reservation = spy_release
+
+    result = await svc.execute_current(
+        "acquisition", "connect", operation_id=str(uuid4()), configuration=configuration,
+    )
+
+    assert observed_on_release, "release_reservation should be called"
+    if expect_quarantine:
+        assert result["status"] == "recovery_required"
+        # Quarantine must already be active BEFORE reservation release, and stay single-module
+        # even when ENGINE_MODULES were reserved (engine_ready=False).
+        assert observed_on_release[0] == {"acquisition": str(exc)}
+        assert svc.engine.admission.recovery_status == {"acquisition": str(exc)}
+        assert not svc.engine.admission.requires_recovery("processing")
+        assert followup_rejected == [True]
+    else:
+        assert result["status"] == "failed"
+        assert observed_on_release[0] == {}
+        assert not svc.engine.admission.recovery_required
