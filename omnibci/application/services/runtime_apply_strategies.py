@@ -15,6 +15,7 @@ from omnibci.application.configuration.definitions import (
 from omnibci.application.configuration.models import ActivationSet
 from omnibci.application.events import StreamDrainReceipt
 from omnibci.application.queries.acquisition_queries import AcquisitionStatusResult
+from omnibci.application.services.acquisition_service import AcquisitionObservation
 from omnibci.domain.ports.acquisition import SourceCheckpoint
 from omnibci.shared.events import EventType
 
@@ -78,7 +79,7 @@ class RuntimeApplyTransaction(Protocol):
 
     def runtime_target(self, stored: Any) -> PreparedModuleConfig: ...
 
-    def acquisition_status(self) -> AcquisitionStatusResult: ...
+    def acquisition_status(self) -> AcquisitionObservation | AcquisitionStatusResult: ...
 
     def persist(self, stored: Any, previous: ActivationSet) -> list[str]: ...
 

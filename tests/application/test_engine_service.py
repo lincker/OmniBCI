@@ -1714,3 +1714,54 @@ async def test_start_engine_offloads_snapshot_provider_from_event_loop():
     await asyncio.wait_for(start_task, timeout=3.0)
     assert service.is_engine_ready
     await service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_start_reading_observes_acquisition_without_triggering_runtime_settings_read():
+    from unittest.mock import Mock
+    from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
+    from omnibci.application.services.acquisition_service import (
+        AcquisitionAppService,
+        observe_acquisition_status,
+    )
+    from omnibci.bootstrap import _RuntimeSettings
+
+    get_calls = 0
+    fake_profiles = Mock(
+        selected_configuration=Mock(return_value=Mock()),
+        materialize=Mock(return_value={"PLUGINS.bindings": []}),
+    )
+    stopped_view = SimpleNamespace(is_engine_ready=False, applied_snapshot=None)
+    runtime_settings = _RuntimeSettings(stopped_view, fake_profiles)
+    orig_get = runtime_settings.get
+
+    def counting_get(key, default=None):
+        nonlocal get_calls
+        get_calls += 1
+        return orig_get(key, default)
+
+    runtime_settings.get = counting_get
+
+    acquisition = AcquisitionAppService(Mock(), settings=runtime_settings)
+    engine = NeuroEngineService(Mock())
+    engine._running = engine._accepting_commands = True
+    engine._engine = Mock()
+    engine._engine_thread = Mock(is_alive=lambda: True)
+    engine._applied_config = PreparedModuleConfig.from_snapshot(
+        {"CONFIG.generation": "gen-1", "CONFIG.module_revisions": {"acquisition": "rev-1"}}
+    )
+    engine._acquisition = acquisition
+
+    # Engine reading check observes in-memory acquisition state without calling _RuntimeSettings.get().
+    with pytest.raises(ProfileRevisionConflict, match="Source connection changed"):
+        await engine.start_reading(expected_revision="rev-1", generation="gen-1", connection_id="conn-1")
+    assert get_calls == 0
+
+    # Control: direct handle_get_status() on the same AcquisitionAppService DOES trigger _RuntimeSettings.get().
+    acquisition.handle_get_status(GetAcquisitionStatusQuery())
+    assert get_calls > 0
+
+    # Stubs without observe() (including bare Mock) fall back to handle_get_status().
+    stub = Mock(handle_get_status=Mock(return_value=SimpleNamespace(connected=True, streaming=False, connection_id="c")))
+    assert observe_acquisition_status(stub).connection_id == "c"
+    stub.handle_get_status.assert_called_once()

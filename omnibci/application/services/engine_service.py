@@ -23,7 +23,7 @@ from omnibci.application.configuration.definitions import (
 from omnibci.application.configuration.errors import ProfileRevisionConflict
 from omnibci.application.command_contracts import command_contract, command_event
 from omnibci.application.commands.acquisition_commands import StartStreamCommand
-from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
+from omnibci.application.services.acquisition_service import observe_acquisition_status
 
 from omnibci.shared.events import Event, EventType
 from omnibci.application.ports.engine_port import (
@@ -333,7 +333,7 @@ class NeuroEngineService(EnginePort):
             if not self.is_engine_ready or self._acquisition is None:
                 raise RuntimeError("Start the engine and connect the source before reading")
             identity = self.runtime_identity or RuntimeIdentity()
-            source = self._acquisition.handle_get_status(GetAcquisitionStatusQuery())
+            source = observe_acquisition_status(self._acquisition)
             if (identity.generation != generation
                     or identity.module_revision("acquisition") != expected_revision
                     or not source.connected or source.connection_id != connection_id):

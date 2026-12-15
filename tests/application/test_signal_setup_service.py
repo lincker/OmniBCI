@@ -1711,3 +1711,33 @@ async def test_signal_setup_prepare_offloads_decoder_catalog_lookup(signal_servi
 
     receipt = await asyncio.wait_for(prep_task, timeout=3.0)
     assert receipt is not None
+
+
+@pytest.mark.asyncio
+async def test_prepare_observes_acquisition_without_triggering_runtime_settings_read(signal_service):
+    from unittest.mock import Mock
+    from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
+    from omnibci.application.services.acquisition_service import AcquisitionAppService
+    from omnibci.bootstrap import _RuntimeSettings
+
+    service, _, _, _ = signal_service
+    get_calls = 0
+    stopped_view = SimpleNamespace(is_engine_ready=False, applied_snapshot=None)
+    runtime_settings = _RuntimeSettings(stopped_view, service.profiles)
+    orig_get = runtime_settings.get
+
+    def counting_get(key, default=None):
+        nonlocal get_calls
+        get_calls += 1
+        return orig_get(key, default)
+
+    runtime_settings.get = counting_get
+    service.acquisition = AcquisitionAppService(Mock(), settings=runtime_settings)
+
+    # Disconnected in-memory observation returns None cleanly without hitting _RuntimeSettings.get().
+    assert await service.prepare() is None
+    assert get_calls == 0
+
+    # Control: handle_get_status() on the same instance hits _RuntimeSettings.get().
+    service.acquisition.handle_get_status(GetAcquisitionStatusQuery())
+    assert get_calls > 0

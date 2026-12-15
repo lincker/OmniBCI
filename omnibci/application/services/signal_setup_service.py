@@ -19,7 +19,10 @@ from omnibci.application.processing_source import (
 )
 from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
 from omnibci.application.runtime_admission import admitted
-from omnibci.application.services.acquisition_service import AcquisitionObservation
+from omnibci.application.services.acquisition_service import (
+    AcquisitionObservation,
+    observe_acquisition_status,
+)
 from omnibci.application.services.command_result_service import (
     CommandDeliveryError,
     CommandExecutionError,
@@ -467,7 +470,7 @@ class SignalSetupService:
             return None
         if not self.engine.is_engine_ready:
             raise RuntimeError("Start the engine before preparing signal processing")
-        status = self.acquisition.handle_get_status(GetAcquisitionStatusQuery())
+        status = observe_acquisition_status(self.acquisition)
         if not status.connected:
             with self._state_lock:
                 if self._reset_epoch != attempt_epoch:

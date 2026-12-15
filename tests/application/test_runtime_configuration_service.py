@@ -2042,3 +2042,135 @@ async def test_submit_async_rejects_stopped_engine_plan_when_failed_start_leaves
         await asyncio.wait_for(task, timeout=3.0)
     with pytest.raises(KeyError):
         svc.operation(op_id)
+
+
+@pytest.mark.asyncio
+async def test_async_apply_and_execute_current_observe_acquisition_without_runtime_settings_read(tmp_path):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, Mock
+
+    from omnibci.application.configuration.definitions import ENGINE_SETTING_DEFAULTS
+    from omnibci.application.configuration.service import ConfigurationService
+    from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
+    from omnibci.application.services.acquisition_service import AcquisitionAppService
+    from omnibci.application.services.runtime_apply_service import RuntimeApplyCoordinator
+    from omnibci.application.services.runtime_apply_strategies import (
+        rebuild_acquisition_module,
+        rebuild_engine_foundation,
+    )
+    from omnibci.bootstrap import _RuntimeSettings
+    from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter
+    from omnibci.infrastructure.repositories.configuration_repository import TomlConfigurationRepository
+
+    repo = TomlConfigurationRepository(tmp_path / "config")
+    profiles = ConfigurationService(repo, CatalogConfigurationAdapter())
+    source = profiles.create("acquisition", builtin_selection("acquisition", "file_reader"), "Src", {"data_file_path": "a.cnt"})
+    source2 = profiles.create("acquisition", builtin_selection("acquisition", "file_reader"), "Src2", {"data_file_path": "b.cnt"})
+    eng_settings = profiles.propose_engine(dict(ENGINE_SETTING_DEFAULTS))
+    repo.save_engine(eng_settings, expected_revision=None)
+    acq_mod = profiles.propose("acquisition", [{"slot": "acquisition.source", "profile_id": source.profile_id}],
+                               settings=profiles.default_module_settings("acquisition"))
+    repo.save_module(acq_mod, expected_revision=None)
+
+    get_calls = 0
+    stopped_view = SimpleNamespace(is_engine_ready=False, applied_snapshot=None)
+    runtime_settings = _RuntimeSettings(stopped_view, profiles)
+    orig_get = runtime_settings.get
+
+    def counting_get(key, default=None):
+        nonlocal get_calls
+        get_calls += 1
+        return orig_get(key, default)
+
+    runtime_settings.get = counting_get
+    acquisition = AcquisitionAppService(Mock(), settings=runtime_settings)
+
+    admission = RuntimeAdmission()
+    accepted = profiles.selected_configuration(("acquisition",))
+    applied_snapshot = profiles.materialize(accepted, "gen-1")
+
+    class StubEngine:
+        def __init__(self):
+            self.admission = admission
+            self.is_engine_ready = False
+            self.generation = None
+            self.applied_snapshot = None
+            self.applied_revisions = None
+            self.foundation_requires_cleanup = False
+            self.restart_blocked = False
+
+        def is_module_running(self, _module):
+            return False
+
+        def prepare_module_config(self, cfg, _modules):
+            return cfg
+
+        def acknowledge_configuration(self, _cfg, *, modules=None):
+            pass
+
+        async def start_for_configuration(self, _cfg):
+            self.is_engine_ready = True
+            self.generation = "gen-1"
+            self.applied_snapshot = applied_snapshot
+
+        async def stop_for_configuration(self):
+            self.is_engine_ready = False
+
+        async def start_module_for_configuration(self, _module, _cfg):
+            pass
+
+        async def stop_module_for_configuration(self, _module):
+            pass
+
+        @asynccontextmanager
+        async def runtime_transition(self, scopes=None):
+            with self.admission.transition(scopes):
+                yield
+
+    engine = StubEngine()
+    stimulation = SimpleNamespace(is_active=False, is_connected=False, owner_identity=lambda: ("stopped", None, None))
+    coordinator = RuntimeApplyCoordinator(
+        engine, profiles, acquisition, stimulation, SimpleNamespace(request=AsyncMock()), repository=repo,
+    )
+    svc = RuntimeConfigurationService(profiles, engine, executor=coordinator, stimulation=stimulation)
+
+    # 1. RuntimeConfigurationService._execute_current() checks acquisition_status() with engine not ready.
+    acquisition.handle_connect = AsyncMock()
+    cfg = {
+        "expected_revision": acq_mod.revision,
+        "settings": acq_mod.settings,
+        "bindings": [{"slot": "acquisition.source", "profile_id": source.profile_id}],
+    }
+    res = await svc.execute_current("acquisition", "connect", operation_id=str(uuid4()), configuration=cfg)
+    assert res["status"] == "succeeded"
+    assert get_calls == 0
+
+    # 2. rebuild_acquisition_module() & rebuild_engine_foundation() check tx.acquisition_status().
+    engine.is_engine_ready = False
+    engine.applied_snapshot = None
+    previous = profiles.selected_configuration(("acquisition",))
+    acq_plan = svc.plan(
+        "acquisition", [{"slot": "acquisition.source", "profile_id": source2.profile_id}],
+        settings=acq_mod.settings, expected_revision=acq_mod.revision,
+    )
+    acq_stored = svc.resolve_plan(acq_plan.plan_id)
+    with admission.transition(("acquisition", "processing")):
+        await rebuild_acquisition_module(coordinator, acq_stored, previous, lambda _stage: None)
+    assert get_calls == 0
+
+    engine.is_engine_ready = False
+    engine.applied_snapshot = None
+    previous2 = profiles.selected_configuration(("acquisition",))
+    eng_plan = svc.plan(
+        "engine", [],
+        settings={**ENGINE_SETTING_DEFAULTS, "NEUROENGINE.queue_size": 256},
+        expected_revision=eng_settings.revision,
+    )
+    eng_stored = svc.resolve_plan(eng_plan.plan_id)
+    with admission.transition(("acquisition", "processing")):
+        await rebuild_engine_foundation(coordinator, eng_stored, previous2, lambda _stage: None)
+    assert get_calls == 0
+
+    # Control: direct handle_get_status() with stopped_view DOES invoke _RuntimeSettings.get().
+    acquisition.handle_get_status(GetAcquisitionStatusQuery())
+    assert get_calls > 0

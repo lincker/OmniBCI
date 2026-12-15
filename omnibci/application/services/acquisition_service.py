@@ -95,6 +95,16 @@ class AcquisitionObservation:
         return self.descriptor_copy()
 
 
+def observe_acquisition_status(acquisition: Any) -> AcquisitionObservation | AcquisitionStatusResult:
+    """Read in-memory acquisition state without triggering settings lookups; fall back for stubs."""
+    observe = getattr(acquisition, "observe", None)
+    if callable(observe):
+        observation = observe()
+        if isinstance(observation, AcquisitionObservation):
+            return observation
+    return acquisition.handle_get_status(GetAcquisitionStatusQuery())
+
+
 @dataclass(frozen=True)
 class _MetadataReadContext:
     binding: dict | None

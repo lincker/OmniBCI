@@ -21,9 +21,10 @@ from omnibci.application.events import StreamDrainReceipt
 from omnibci.application.configuration.models import ActivationSet
 from omnibci.application.configuration.ports import ConfigurationRepository
 from omnibci.application.configuration.errors import ProfileRevisionConflict
-from omnibci.application.queries.acquisition_queries import (
-    AcquisitionStatusResult,
-    GetAcquisitionStatusQuery,
+from omnibci.application.queries.acquisition_queries import AcquisitionStatusResult
+from omnibci.application.services.acquisition_service import (
+    AcquisitionObservation,
+    observe_acquisition_status,
 )
 from omnibci.application.source_checkpoint import checkpoint_for_restore, checkpoint_from_receipt
 from omnibci.application.services.command_result_service import (
@@ -80,9 +81,9 @@ class RuntimeApplyCoordinator:
             fallback_lock = RLock()
             self._persist_guard = lambda: fallback_lock
 
-    def acquisition_status(self) -> AcquisitionStatusResult:
+    def acquisition_status(self) -> AcquisitionObservation | AcquisitionStatusResult:
         """Query current acquisition connection and streaming state."""
-        return self.acquisition.handle_get_status(GetAcquisitionStatusQuery())
+        return observe_acquisition_status(self.acquisition)
 
     def active_kinds(self, activation_set):
         if activation_set.modules.get("stimulation") and activation_set.engine is None:
