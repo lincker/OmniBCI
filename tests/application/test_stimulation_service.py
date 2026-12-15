@@ -535,3 +535,52 @@ async def test_delayed_old_managed_exit_listener_cannot_quarantine_replacement_s
     assert svc.is_active is True
     assert not notifications
     svc._command_results.notify_state_changed.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_output_session_offloads_prepare_and_external_resolution(
+    stimulation_service, stimulation_snapshot,
+):
+    import threading
+
+    svc = stimulation_service
+    loop_tid = threading.get_ident()
+    prep_entered, prep_release = threading.Event(), threading.Event()
+    snap_entered, snap_release = threading.Event(), threading.Event()
+    tids: dict[str, int] = {}
+
+    def slow_preparer(snapshot, modules):
+        tids["prepare"] = threading.get_ident()
+        prep_entered.set()
+        assert prep_release.wait(timeout=5.0)
+        return snapshot
+
+    def slow_snapshot():
+        tids["external"] = threading.get_ident()
+        snap_entered.set()
+        assert snap_release.wait(timeout=5.0)
+        return {**stimulation_snapshot, "STIMULATION.auto_spawn": False}
+
+    svc._plugin_preparer = slow_preparer
+    svc._snapshot_provider = slow_snapshot
+
+    start_task = asyncio.create_task(start(svc, {**stimulation_snapshot, "STIMULATION.auto_spawn": True}))
+    try:
+        assert await asyncio.to_thread(prep_entered.wait, 2.0)
+        assert tids["prepare"] != loop_tid
+        for _ in range(3):
+            await asyncio.sleep(0.01)
+    finally:
+        prep_release.set()
+    await asyncio.wait_for(start_task, timeout=3.0)
+    await svc.stop()
+
+    ext_task = asyncio.create_task(svc.prepare_external())
+    try:
+        assert await asyncio.to_thread(snap_entered.wait, 2.0)
+        assert tids["external"] != loop_tid
+        for _ in range(3):
+            await asyncio.sleep(0.01)
+    finally:
+        snap_release.set()
+    await asyncio.wait_for(ext_task, timeout=3.0)

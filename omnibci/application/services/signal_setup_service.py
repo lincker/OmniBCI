@@ -513,7 +513,7 @@ class SignalSetupService:
                 self._source_fingerprint = None
                 self._preparation_error = None
             self._notify_state_changed()
-        plan, receipt = self._compile_preparation(config, metadata, value)
+        plan, receipt = await asyncio.to_thread(self._compile_preparation, config, metadata, value)
         with self._state_lock:
             if self._reset_epoch != attempt_epoch:
                 return None

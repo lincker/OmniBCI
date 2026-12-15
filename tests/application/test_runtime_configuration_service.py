@@ -1162,3 +1162,883 @@ async def test_execute_current_unknown_outcome_quarantines_single_module_before_
         assert result["status"] == "failed"
         assert observed_on_release[0] == {}
         assert not svc.engine.admission.recovery_required
+
+
+@pytest.mark.asyncio
+async def test_offloaded_apply_and_hashing_keep_event_loop_and_ws_broadcaster_responsive(tmp_path):
+    from contextlib import asynccontextmanager
+    import threading
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock, MagicMock
+
+    from omnibci.application.configuration.definitions import ENGINE_SETTING_DEFAULTS
+    from omnibci.application.configuration.service import ConfigurationService
+    from omnibci.application.services.runtime_apply_service import RuntimeApplyCoordinator
+    from omnibci.domain.classification import Classification
+    from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter
+    from omnibci.infrastructure.repositories.configuration_repository import TomlConfigurationRepository
+    from omnibci.presentation.websockets.results import ResultsBroadcaster
+    from omnibci.shared.events import Event, EventType
+
+    repo = TomlConfigurationRepository(tmp_path / "config")
+    profiles = ConfigurationService(repo, CatalogConfigurationAdapter())
+    decoder = profiles.create("decoder", builtin_selection("decoder", "THUBCI_SSVEP_classic40FBCCA"), "Dec", {})
+    detector = profiles.create("epoch_detector", builtin_selection("epoch_detector", "DEFAULT_EPOCH_DETECTOR"), "Det", {})
+    source = profiles.create("acquisition", builtin_selection("acquisition", "file_reader"), "Src", {"data_file_path": "a.cnt"})
+    repo.save_engine(profiles.propose_engine(dict(ENGINE_SETTING_DEFAULTS)), expected_revision=None)
+    acq_mod = profiles.propose("acquisition", [{"slot": "acquisition.source", "profile_id": source.profile_id}],
+                               settings=profiles.default_module_settings("acquisition"))
+    proc_mod = profiles.propose("processing", [
+        {"slot": "processing.decoder", "profile_id": decoder.profile_id},
+        {"slot": "processing.epoch_detector", "profile_id": detector.profile_id},
+    ], settings=profiles.default_module_settings("processing"))
+    repo.save_module(acq_mod, expected_revision=None)
+    repo.save_module(proc_mod, expected_revision=None)
+
+    loop = asyncio.get_running_loop()
+    loop_tid = threading.get_ident()
+    broadcaster = ResultsBroadcaster()
+    broadcaster.set_loop(loop)
+    delivered: list[str] = []
+    ws = MagicMock()
+    ws.send_text = AsyncMock(side_effect=delivered.append)
+    broadcaster._clients.add(ws)
+
+    async def assert_loop_and_ws_responsive(label: str) -> None:
+        ticks = 0
+        for _ in range(3):
+            await asyncio.sleep(0.01)
+            ticks += 1
+        assert ticks == 3, f"Event loop blocked during {label}"
+        from omnibci.application.events import TrialOutcome
+        before_count = len(delivered)
+        clf = Classification(
+            target_id=1, event_id=1, confidence=0.9, forced=False,
+            produced_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        )
+        outcome = TrialOutcome(generation="gen-offload", trial_number=before_count + 1, classification=clf)
+        t = threading.Thread(
+            target=broadcaster.on_trial_completed,
+            args=(Event(EventType.TrialCompleted, outcome),),
+            daemon=True,
+        )
+        t.start()
+        t.join(timeout=1.0)
+        for _ in range(50):
+            if len(delivered) > before_count:
+                break
+            await asyncio.sleep(0.01)
+        assert len(delivered) == before_count + 1, f"WS push stalled during {label}"
+
+    # 1. Pause resolve_plan (selected_configuration), hashing (prepare_module_config), and repo write (save_module).
+    resolve_entered, resolve_release = threading.Event(), threading.Event()
+    hash_entered, hash_release = threading.Event(), threading.Event()
+    save_entered, save_release = threading.Event(), threading.Event()
+    worker_tids: dict[str, int] = {}
+
+    accepted = profiles.selected_configuration(("acquisition", "processing"))
+    applied_snapshot = profiles.materialize(accepted, "gen-offload")
+    admission = RuntimeAdmission()
+
+    class StubEngine:
+        def __init__(self):
+            self.admission = admission
+            self.is_engine_ready = True
+            self.generation = "gen-offload"
+            self.applied_snapshot = applied_snapshot
+            self.applied_revisions = {
+                "engine": repo.get_engine().revision,
+                "acquisition": acq_mod.revision,
+                "processing": proc_mod.revision,
+            }
+            self.foundation_requires_cleanup = False
+            self.restart_blocked = False
+
+        def is_module_running(self, module):
+            return module in ("acquisition", "processing")
+
+        @asynccontextmanager
+        async def runtime_transition(self, scopes=None):
+            with self.admission.transition(scopes):
+                yield
+
+        def prepare_module_config(self, config, modules):
+            worker_tids["hash"] = threading.get_ident()
+            hash_entered.set()
+            assert hash_release.wait(timeout=5.0)
+            return config
+
+        def acknowledge_configuration(self, snapshot, *, modules=None):
+            pass
+
+    engine = StubEngine()
+    commands = SimpleNamespace(request=AsyncMock(return_value=SimpleNamespace(data={
+        "status": "applied", "generation": "gen-offload",
+        "engine_revision": engine.applied_revisions["engine"],
+        "applied_revision": None,
+    })))
+    acquisition = SimpleNamespace(handle_get_status=lambda _q: SimpleNamespace(connected=False, streaming=False))
+    stimulation = SimpleNamespace(is_active=False, is_connected=False, owner_identity=lambda: ("stopped", None, None))
+    coordinator = RuntimeApplyCoordinator(
+        engine, profiles, acquisition, stimulation, commands, repository=repo,
+        signal_detacher=AsyncMock(return_value=None), signal_preparer=AsyncMock(),
+    )
+    svc = RuntimeConfigurationService(profiles, engine, executor=coordinator, stimulation=stimulation)
+
+    # Plan a processing module-boundary update (swap decoder to classic40CCA)
+    decoder2 = profiles.create("decoder", builtin_selection("decoder", "THUBCI_SSVEP_classic40CCA"), "Dec2", {})
+    plan = svc.plan(
+        "processing",
+        [
+            {"slot": "processing.decoder", "profile_id": decoder2.profile_id},
+            {"slot": "processing.epoch_detector", "profile_id": detector.profile_id},
+        ],
+        settings=profiles.default_module_settings("processing"),
+        expected_revision=proc_mod.revision,
+    )
+    commands.request.return_value = SimpleNamespace(data={
+        "status": "applied", "generation": "gen-offload",
+        "engine_revision": engine.applied_revisions["engine"],
+        "applied_revision": plan.target_revisions["processing"],
+    })
+
+    orig_resolve = svc.resolve_plan
+    def gated_resolve(plan_id):
+        worker_tids["resolve"] = threading.get_ident()
+        resolve_entered.set()
+        assert resolve_release.wait(timeout=5.0)
+        return orig_resolve(plan_id)
+
+    orig_save_module = repo.save_module
+    def gated_save_module(*args, **kwargs):
+        worker_tids["save"] = threading.get_ident()
+        save_entered.set()
+        assert save_release.wait(timeout=5.0)
+        return orig_save_module(*args, **kwargs)
+
+    svc.resolve_plan = gated_resolve
+    repo.save_module = gated_save_module
+
+    op_id = str(uuid4())
+    submit_task = asyncio.create_task(svc.submit_async(plan.plan_id, op_id))
+    try:
+        assert await asyncio.to_thread(resolve_entered.wait, 2.0)
+        assert worker_tids["resolve"] != loop_tid
+        await assert_loop_and_ws_responsive("resolve_plan")
+    finally:
+        resolve_release.set()
+
+    operation = await asyncio.wait_for(submit_task, timeout=2.0)
+    assert operation["status"] == "queued"
+
+    try:
+        assert await asyncio.to_thread(hash_entered.wait, 2.0)
+        assert worker_tids["hash"] != loop_tid
+        await assert_loop_and_ws_responsive("plugin_hashing")
+    finally:
+        hash_release.set()
+
+    try:
+        assert await asyncio.to_thread(save_entered.wait, 2.0)
+        assert worker_tids["save"] != loop_tid
+        await assert_loop_and_ws_responsive("save_module")
+    finally:
+        save_release.set()
+
+    await asyncio.wait_for(svc.wait_for_idle(), timeout=3.0)
+    assert svc.operation(op_id)["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_submit_async_rejects_concurrent_revision_change_and_keeps_idempotency(tmp_path):
+    import threading
+    from unittest.mock import AsyncMock
+    from omnibci.application.configuration.service import ConfigurationService
+    from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter
+    from omnibci.infrastructure.repositories.configuration_repository import TomlConfigurationRepository
+
+    repo = TomlConfigurationRepository(tmp_path / "config")
+    profiles = ConfigurationService(repo, CatalogConfigurationAdapter())
+    decoder = profiles.create("decoder", builtin_selection("decoder", "THUBCI_SSVEP_classic40FBCCA"), "Dec", {})
+    detector = profiles.create("epoch_detector", builtin_selection("epoch_detector", "DEFAULT_EPOCH_DETECTOR"), "Det", {})
+    proc_mod = profiles.propose("processing", [
+        {"slot": "processing.decoder", "profile_id": decoder.profile_id},
+        {"slot": "processing.epoch_detector", "profile_id": detector.profile_id},
+    ], settings=profiles.default_module_settings("processing"))
+    repo.save_module(proc_mod, expected_revision=None)
+
+    engine = SimpleNamespace(
+        admission=RuntimeAdmission(), is_engine_ready=False, generation=None,
+        applied_revisions=None, applied_snapshot=None, foundation_requires_cleanup=False,
+        is_module_running=lambda _m: False,
+    )
+    executor = SimpleNamespace(execute=AsyncMock(return_value={"outcome": "selected"}))
+    svc = RuntimeConfigurationService(profiles, engine, executor=executor)
+    plan = svc.plan(
+        "processing",
+        [
+            {"slot": "processing.decoder", "profile_id": decoder.profile_id},
+            {"slot": "processing.epoch_detector", "profile_id": detector.profile_id},
+        ],
+        settings={**profiles.default_module_settings("processing"), "ALGORITHM.baseline_duration": 0.2},
+        expected_revision=proc_mod.revision,
+    )
+
+    entered, release = threading.Event(), threading.Event()
+    orig_resolve = svc.resolve_plan
+    calls = 0
+
+    def paused_resolve(plan_id):
+        nonlocal calls
+        calls += 1
+        resolved = orig_resolve(plan_id)
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return resolved
+
+    svc.resolve_plan = paused_resolve
+    submit_task = asyncio.create_task(svc.submit_async(plan.plan_id, str(uuid4())))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2.0)
+        engine.is_engine_ready = True
+        engine.generation = "gen-changed"
+    finally:
+        release.set()
+
+    with pytest.raises(ProfileRevisionConflict, match="changed"):
+        await submit_task
+
+    # Restore engine state + resolve_plan and verify idempotent submit_async does not re-enter resolve_plan.
+    engine.is_engine_ready = False
+    engine.generation = None
+    svc.resolve_plan = orig_resolve
+    op_id = str(uuid4())
+    first = await svc.submit_async(plan.plan_id, op_id)
+    await svc.wait_for_idle()
+    svc.resolve_plan = lambda _pid: (_ for _ in ()).throw(AssertionError("should not resolve on idempotent retry"))
+    second = await svc.submit_async(plan.plan_id, op_id)
+    assert second["operation_id"] == first["operation_id"]
+    with pytest.raises(ProfileRevisionConflict, match="different plan"):
+        await svc.submit_async("other-plan-id", op_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_kind", ["engine", "acquisition"])
+async def test_execute_current_rejects_when_stopped_during_get_engine_preread(tmp_path, stop_kind):
+    import threading
+    from unittest.mock import AsyncMock, Mock
+
+    from omnibci.application.commands.engine_commands import StartEngineCommand, StopEngineCommand
+    from omnibci.application.configuration.definitions import ENGINE_SETTING_DEFAULTS
+    from omnibci.application.configuration.service import ConfigurationService
+    from omnibci.application.services.engine_service import NeuroEngineService
+    from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter
+    from omnibci.infrastructure.repositories.configuration_repository import TomlConfigurationRepository
+
+    repo = TomlConfigurationRepository(tmp_path / "config")
+    profiles = ConfigurationService(repo, CatalogConfigurationAdapter())
+    source = profiles.create("acquisition", builtin_selection("acquisition", "file_reader"), "Src", {"data_file_path": "a.cnt"})
+    repo.save_engine(profiles.propose_engine(dict(ENGINE_SETTING_DEFAULTS)), expected_revision=None)
+    acq_mod = profiles.propose("acquisition", [{"slot": "acquisition.source", "profile_id": source.profile_id}],
+                               settings=profiles.default_module_settings("acquisition"))
+    repo.save_module(acq_mod, expected_revision=None)
+
+    starts = 0
+    stop_evt = threading.Event()
+    acq_running = True
+
+    def factory(_cfg):
+        nonlocal starts
+        starts += 1
+        stop_evt.clear()
+        fake = Mock()
+        fake.shutdown_complete = True
+        fake.run.side_effect = lambda: stop_evt.wait(timeout=5.0)
+        fake.wait_until_started.side_effect = lambda _t: None
+        fake.request_stop.side_effect = stop_evt.set
+        fake.is_module_running.side_effect = lambda m: acq_running if m == "acquisition" else False
+
+        async def _stop_mod(module):
+            nonlocal acq_running
+            if module == "acquisition":
+                acq_running = False
+
+        fake.stop_module = AsyncMock(side_effect=_stop_mod)
+        return fake
+
+    engine = NeuroEngineService(factory)
+    await engine.startup()
+    await engine.handle_start_engine(StartEngineCommand())
+    assert starts == 1
+
+    executor = SimpleNamespace(
+        acquisition_status=lambda: SimpleNamespace(connected=False, streaming=False),
+        execute=AsyncMock(return_value={"outcome": "no_change"}),
+        execute_current_action=AsyncMock(return_value="connected"),
+        prepare_processing=AsyncMock(),
+    )
+    svc = RuntimeConfigurationService(profiles, engine, executor=executor)
+
+    entered, release = threading.Event(), threading.Event()
+    orig_get_engine = profiles.get_engine
+
+    def paused_get_engine():
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return orig_get_engine()
+
+    profiles.get_engine = paused_get_engine
+    cfg = {
+        "expected_revision": acq_mod.revision,
+        "settings": acq_mod.settings,
+        "bindings": [{"slot": "acquisition.source", "profile_id": source.profile_id}],
+    }
+    try:
+        connect_task = asyncio.create_task(
+            svc.execute_current("acquisition", "connect", operation_id=str(uuid4()), configuration=cfg)
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 2.0)
+            if stop_kind == "engine":
+                await engine.handle_stop_engine(StopEngineCommand())
+                assert not engine.is_engine_ready
+            else:
+                await engine.stop_module("acquisition")
+                assert not engine.is_module_running("acquisition")
+        finally:
+            release.set()
+
+        with pytest.raises(ProfileRevisionConflict, match="Runtime state changed"):
+            await asyncio.wait_for(connect_task, timeout=3.0)
+        assert starts == 1
+        executor.execute.assert_not_awaited()
+        executor.execute_current_action.assert_not_awaited()
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_offloaded_persist_serializes_cross_section_revision_checks(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+    import threading
+    from unittest.mock import AsyncMock
+
+    from omnibci.application.configuration.definitions import ENGINE_SETTING_DEFAULTS
+    from omnibci.application.configuration.service import ConfigurationService
+    from omnibci.application.services.runtime_apply_service import RuntimeApplyCoordinator
+    from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter
+    from omnibci.infrastructure.repositories.configuration_repository import TomlConfigurationRepository
+
+    repo = TomlConfigurationRepository(tmp_path / "config")
+    profiles = ConfigurationService(repo, CatalogConfigurationAdapter())
+    source = profiles.create("acquisition", builtin_selection("acquisition", "file_reader"), "Src", {"data_file_path": "a.cnt"})
+    source2 = profiles.create("acquisition", builtin_selection("acquisition", "file_reader"), "Src2", {"data_file_path": "b.cnt"})
+    decoder = profiles.create("decoder", builtin_selection("decoder", "THUBCI_SSVEP_classic40FBCCA"), "Dec", {})
+    decoder2 = profiles.create("decoder", builtin_selection("decoder", "THUBCI_SSVEP_classic40CCA"), "Dec2", {})
+    detector = profiles.create("epoch_detector", builtin_selection("epoch_detector", "DEFAULT_EPOCH_DETECTOR"), "Det", {})
+    repo.save_engine(profiles.propose_engine(dict(ENGINE_SETTING_DEFAULTS)), expected_revision=None)
+    acq_mod = profiles.propose("acquisition", [{"slot": "acquisition.source", "profile_id": source.profile_id}],
+                               settings=profiles.default_module_settings("acquisition"))
+    proc_mod = profiles.propose("processing", [
+        {"slot": "processing.decoder", "profile_id": decoder.profile_id},
+        {"slot": "processing.epoch_detector", "profile_id": detector.profile_id},
+    ], settings=profiles.default_module_settings("processing"))
+    repo.save_module(acq_mod, expected_revision=None)
+    repo.save_module(proc_mod, expected_revision=None)
+
+    previous = profiles.selected_configuration(("acquisition", "processing"))
+    engine = SimpleNamespace(
+        admission=RuntimeAdmission(), is_engine_ready=True, generation="gen-1",
+        applied_revisions={"engine": repo.get_engine().revision, "acquisition": acq_mod.revision, "processing": proc_mod.revision},
+        applied_snapshot=profiles.materialize(previous, "gen-1"),
+        foundation_requires_cleanup=False, restart_blocked=False,
+        is_module_running=lambda m: m == "processing",
+    )
+    coordinator = RuntimeApplyCoordinator(
+        engine, profiles,
+        SimpleNamespace(handle_get_status=lambda _q: SimpleNamespace(connected=False, streaming=False)),
+        SimpleNamespace(is_active=False, is_connected=False, owner_identity=lambda: ("stopped", None, None)),
+        SimpleNamespace(request=AsyncMock()),
+        repository=repo,
+    )
+    svc = RuntimeConfigurationService(profiles, engine, executor=coordinator)
+
+    acq_plan = svc.plan(
+        "acquisition", [{"slot": "acquisition.source", "profile_id": source2.profile_id}],
+        settings=profiles.default_module_settings("acquisition"), expected_revision=acq_mod.revision,
+    )
+    proc_plan = svc.plan(
+        "processing", [
+            {"slot": "processing.decoder", "profile_id": decoder2.profile_id},
+            {"slot": "processing.epoch_detector", "profile_id": detector.profile_id},
+        ],
+        settings=profiles.default_module_settings("processing"), expected_revision=proc_mod.revision,
+    )
+    acq_stored = svc.resolve_plan(acq_plan.plan_id)
+    proc_stored = svc.resolve_plan(proc_plan.plan_id)
+
+    entered, release = threading.Event(), threading.Event()
+    orig_save = repo.save_module
+
+    def gated_save(activation, expected_revision=None):
+        if activation.module == "acquisition":
+            entered.set()
+            assert release.wait(timeout=5.0)
+        return orig_save(activation, expected_revision=expected_revision)
+
+    repo.save_module = gated_save
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        acq_fut = pool.submit(coordinator.persist, acq_stored, previous)
+        try:
+            assert await asyncio.to_thread(entered.wait, 2.0)
+            proc_fut = pool.submit(coordinator.persist, proc_stored, previous)
+            # Processing persist must serialize behind acquisition persist's guard.
+            with pytest.raises(TimeoutError):
+                proc_fut.result(timeout=0.05)
+        finally:
+            release.set()
+
+        assert acq_fut.result(timeout=3.0) == ["acquisition"]
+        with pytest.raises(ProfileRevisionConflict, match="another writer"):
+            proc_fut.result(timeout=3.0)
+
+
+@pytest.mark.asyncio
+async def test_submit_async_concurrent_identical_operation_id_returns_existing_on_resolve_conflict(tmp_path):
+    import threading
+    from unittest.mock import AsyncMock
+
+    from omnibci.application.configuration.definitions import ENGINE_SETTING_DEFAULTS
+    from omnibci.application.configuration.service import ConfigurationService
+    from omnibci.application.services.runtime_apply_service import RuntimeApplyCoordinator
+    from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter
+    from omnibci.infrastructure.repositories.configuration_repository import TomlConfigurationRepository
+
+    repo = TomlConfigurationRepository(tmp_path / "config")
+    profiles = ConfigurationService(repo, CatalogConfigurationAdapter())
+    decoder = profiles.create("decoder", builtin_selection("decoder", "THUBCI_SSVEP_classic40FBCCA"), "Dec", {})
+    detector = profiles.create("epoch_detector", builtin_selection("epoch_detector", "DEFAULT_EPOCH_DETECTOR"), "Det", {})
+    repo.save_engine(profiles.propose_engine(dict(ENGINE_SETTING_DEFAULTS)), expected_revision=None)
+    proc_mod = profiles.propose("processing", [
+        {"slot": "processing.decoder", "profile_id": decoder.profile_id},
+        {"slot": "processing.epoch_detector", "profile_id": detector.profile_id},
+    ], settings=profiles.default_module_settings("processing"))
+    repo.save_module(proc_mod, expected_revision=None)
+
+    from contextlib import asynccontextmanager
+    admission = RuntimeAdmission()
+
+    class StoppedEngine:
+        def __init__(self):
+            self.admission = admission
+            self.is_engine_ready = False
+            self.generation = None
+            self.applied_revisions = None
+            self.applied_snapshot = None
+            self.foundation_requires_cleanup = False
+            self.restart_blocked = False
+
+        def is_module_running(self, _m):
+            return False
+
+        @asynccontextmanager
+        async def runtime_transition(self, scopes=None):
+            with self.admission.transition(scopes):
+                yield
+
+    engine = StoppedEngine()
+    coordinator = RuntimeApplyCoordinator(
+        engine, profiles,
+        SimpleNamespace(handle_get_status=lambda _q: SimpleNamespace(connected=False, streaming=False)),
+        SimpleNamespace(is_active=False, is_connected=False, owner_identity=lambda: ("stopped", None, None)),
+        SimpleNamespace(request=AsyncMock()),
+        repository=repo,
+    )
+    svc = RuntimeConfigurationService(profiles, engine, executor=coordinator)
+    plan = svc.plan(
+        "processing",
+        [
+            {"slot": "processing.decoder", "profile_id": decoder.profile_id},
+            {"slot": "processing.epoch_detector", "profile_id": detector.profile_id},
+        ],
+        settings={**profiles.default_module_settings("processing"), "ALGORITHM.baseline_duration": 0.25},
+        expected_revision=proc_mod.revision,
+    )
+
+    entered, release = threading.Event(), threading.Event()
+    orig_resolve = svc.resolve_plan
+    first_call = True
+
+    def delay_first_resolve(plan_id):
+        nonlocal first_call
+        if first_call:
+            first_call = False
+            entered.set()
+            assert release.wait(timeout=5.0)
+        return orig_resolve(plan_id)
+
+    svc.resolve_plan = delay_first_resolve
+    op_id = str(uuid4())
+    first_task = asyncio.create_task(svc.submit_async(plan.plan_id, op_id))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2.0)
+        second = await svc.submit_async(plan.plan_id, op_id)
+        assert second["operation_id"] == op_id
+        await svc.wait_for_idle()
+        assert svc.operation(op_id)["status"] == "succeeded"
+    finally:
+        release.set()
+
+    first_result = await asyncio.wait_for(first_task, timeout=3.0)
+    assert first_result["operation_id"] == op_id
+    assert first_result["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_submit_async_rejects_dependent_plan_while_dependency_history_write_is_suspended(tmp_path):
+    from contextlib import asynccontextmanager
+    import threading
+    from unittest.mock import AsyncMock
+
+    from omnibci.application.configuration.definitions import ENGINE_SETTING_DEFAULTS
+    from omnibci.application.configuration.service import ConfigurationService
+    from omnibci.application.services.runtime_apply_service import RuntimeApplyCoordinator
+    from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter
+    from omnibci.infrastructure.repositories.configuration_repository import TomlConfigurationRepository
+
+    repo = TomlConfigurationRepository(tmp_path / "config")
+    profiles = ConfigurationService(repo, CatalogConfigurationAdapter())
+    source = profiles.create("acquisition", builtin_selection("acquisition", "file_reader"), "Src", {"data_file_path": "a.cnt"})
+    source2 = profiles.create("acquisition", builtin_selection("acquisition", "file_reader"), "Src2", {"data_file_path": "b.cnt"})
+    decoder = profiles.create("decoder", builtin_selection("decoder", "THUBCI_SSVEP_classic40FBCCA"), "Dec", {})
+    detector = profiles.create("epoch_detector", builtin_selection("epoch_detector", "DEFAULT_EPOCH_DETECTOR"), "Det", {})
+    repo.save_engine(profiles.propose_engine(dict(ENGINE_SETTING_DEFAULTS)), expected_revision=None)
+    acq_mod = profiles.propose("acquisition", [{"slot": "acquisition.source", "profile_id": source.profile_id}],
+                               settings=profiles.default_module_settings("acquisition"))
+    proc_mod = profiles.propose("processing", [
+        {"slot": "processing.decoder", "profile_id": decoder.profile_id},
+        {"slot": "processing.epoch_detector", "profile_id": detector.profile_id},
+    ], settings=profiles.default_module_settings("processing"))
+    repo.save_module(acq_mod, expected_revision=None)
+    repo.save_module(proc_mod, expected_revision=None)
+
+    admission = RuntimeAdmission()
+
+    class StoppedEngine:
+        def __init__(self):
+            self.admission = admission
+            self.is_engine_ready = False
+            self.generation = None
+            self.applied_revisions = None
+            self.applied_snapshot = None
+            self.foundation_requires_cleanup = False
+            self.restart_blocked = False
+
+        def is_module_running(self, _m):
+            return False
+
+        @asynccontextmanager
+        async def runtime_transition(self, scopes=None):
+            with self.admission.transition(scopes):
+                yield
+
+    engine = StoppedEngine()
+    coordinator = RuntimeApplyCoordinator(
+        engine, profiles,
+        SimpleNamespace(handle_get_status=lambda _q: SimpleNamespace(connected=False, streaming=False)),
+        SimpleNamespace(is_active=False, is_connected=False, owner_identity=lambda: ("stopped", None, None)),
+        SimpleNamespace(request=AsyncMock()),
+        repository=repo,
+    )
+    svc = RuntimeConfigurationService(profiles, engine, executor=coordinator)
+
+    acq_plan = svc.plan(
+        "acquisition", [{"slot": "acquisition.source", "profile_id": source2.profile_id}],
+        settings=profiles.default_module_settings("acquisition"), expected_revision=acq_mod.revision,
+    )
+    proc_plan = svc.plan(
+        "processing",
+        [
+            {"slot": "processing.decoder", "profile_id": decoder.profile_id},
+            {"slot": "processing.epoch_detector", "profile_id": detector.profile_id},
+        ],
+        settings={**profiles.default_module_settings("processing"), "ALGORITHM.baseline_duration": 0.3},
+        expected_revision=proc_mod.revision,
+    )
+
+    proc_resolved, release_proc = threading.Event(), threading.Event()
+    hist_entered, release_hist = threading.Event(), threading.Event()
+    orig_resolve = svc.resolve_plan
+    orig_record_history = repo.record_module_history
+
+    def gated_resolve(plan_id):
+        resolved = orig_resolve(plan_id)
+        if plan_id == proc_plan.plan_id:
+            proc_resolved.set()
+            assert release_proc.wait(timeout=5.0)
+        return resolved
+
+    def gated_history(candidate, entry_id, *, restored_from=None):
+        if candidate.module == "acquisition":
+            hist_entered.set()
+            assert release_hist.wait(timeout=5.0)
+        return orig_record_history(candidate, entry_id, restored_from=restored_from)
+
+    svc.resolve_plan = gated_resolve
+    repo.record_module_history = gated_history
+
+    proc_task = asyncio.create_task(svc.submit_async(proc_plan.plan_id, str(uuid4())))
+    try:
+        assert await asyncio.to_thread(proc_resolved.wait, 2.0)
+        acq_op = await svc.submit_async(acq_plan.plan_id, str(uuid4()))
+        assert await asyncio.to_thread(hist_entered.wait, 2.0)
+        # Acquisition has already persisted on disk while history write is suspended.
+        assert repo.get_module("acquisition").revision == acq_plan.target_revisions["acquisition"]
+    finally:
+        release_proc.set()
+
+    try:
+        with pytest.raises(ProfileRevisionConflict, match="changed"):
+            await asyncio.wait_for(proc_task, timeout=3.0)
+    finally:
+        release_hist.set()
+
+    await asyncio.wait_for(svc.wait_for_idle(), timeout=3.0)
+    assert svc.operation(acq_op["operation_id"])["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_execute_current_concurrent_identical_operation_id_returns_existing_when_preread_fails(tmp_path):
+    import threading
+    from unittest.mock import AsyncMock
+
+    from omnibci.application.configuration.definitions import ENGINE_SETTING_DEFAULTS
+    from omnibci.application.configuration.errors import PluginProfileStorageError
+    from omnibci.application.configuration.service import ConfigurationService
+    from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter
+    from omnibci.infrastructure.repositories.configuration_repository import TomlConfigurationRepository
+
+    repo = TomlConfigurationRepository(tmp_path / "config")
+    profiles = ConfigurationService(repo, CatalogConfigurationAdapter())
+    source = profiles.create("acquisition", builtin_selection("acquisition", "file_reader"), "Src", {"data_file_path": "a.cnt"})
+    repo.save_engine(profiles.propose_engine(dict(ENGINE_SETTING_DEFAULTS)), expected_revision=None)
+    acq_mod = profiles.propose("acquisition", [{"slot": "acquisition.source", "profile_id": source.profile_id}],
+                               settings=profiles.default_module_settings("acquisition"))
+    repo.save_module(acq_mod, expected_revision=None)
+
+    engine = SimpleNamespace(
+        admission=RuntimeAdmission(), is_engine_ready=True, generation="gen-1",
+        applied_revisions={"engine": repo.get_engine().revision, "acquisition": acq_mod.revision},
+        applied_snapshot={}, foundation_requires_cleanup=False,
+        is_module_running=lambda _m: False,
+    )
+    executor = SimpleNamespace(
+        acquisition_status=lambda: SimpleNamespace(connected=False, streaming=False),
+        execute=AsyncMock(return_value={"outcome": "no_change"}),
+        execute_current_action=AsyncMock(return_value="connected"),
+        prepare_processing=AsyncMock(),
+    )
+    svc = RuntimeConfigurationService(profiles, engine, executor=executor)
+    cfg = {
+        "expected_revision": acq_mod.revision,
+        "settings": acq_mod.settings,
+        "bindings": [{"slot": "acquisition.source", "profile_id": source.profile_id}],
+    }
+
+    entered, release = threading.Event(), threading.Event()
+    orig_get_engine = profiles.get_engine
+    first = True
+
+    def flaky_get_engine():
+        nonlocal first
+        if first:
+            first = False
+            entered.set()
+            assert release.wait(timeout=5.0)
+            raise PluginProfileStorageError("Timed out waiting for configuration lock")
+        return orig_get_engine()
+
+    profiles.get_engine = flaky_get_engine
+    op_id = str(uuid4())
+    first_task = asyncio.create_task(svc.execute_current("acquisition", "connect", operation_id=op_id, configuration=cfg))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2.0)
+        second = await svc.execute_current("acquisition", "connect", operation_id=op_id, configuration=cfg)
+        assert second["status"] == "succeeded"
+    finally:
+        release.set()
+
+    first_result = await asyncio.wait_for(first_task, timeout=3.0)
+    assert first_result["operation_id"] == op_id
+    assert first_result["status"] == "succeeded"
+    assert executor.execute_current_action.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_submit_async_does_not_block_event_loop_while_managed_output_start_holds_lifecycle_lock(tmp_path):
+    import threading
+    import time
+    from unittest.mock import AsyncMock, MagicMock
+
+    from omnibci.application.commands.stimulation_commands import StartStimulationCommand
+    from omnibci.application.configuration.service import ConfigurationService
+    from omnibci.application.services.stimulation_service import StimulationAppService
+    from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter
+    from omnibci.infrastructure.repositories.configuration_repository import TomlConfigurationRepository
+
+    repo = TomlConfigurationRepository(tmp_path / "config")
+    profiles = ConfigurationService(repo, CatalogConfigurationAdapter())
+    paradigm = profiles.create(
+        "paradigm", builtin_selection("paradigm", "STIMULATION_THUBCI_SSVEP_classic40"), "SSVEP", {},
+    )
+    stim_mod = profiles.propose("stimulation", [{"slot": "stimulation.paradigm", "profile_id": paradigm.profile_id}],
+                                settings=profiles.default_module_settings("stimulation"))
+    repo.save_module(stim_mod, expected_revision=None)
+
+    lifecycle_lock = threading.Lock()
+    start_entered, start_release = threading.Event(), threading.Event()
+    alive_checks = 0
+
+    class BlockingProcessManager:
+        current_paradigm = None
+
+        @property
+        def is_alive(self):
+            nonlocal alive_checks
+            alive_checks += 1
+            with lifecycle_lock:
+                return False
+
+        def set_exit_listener(self, _cb):
+            pass
+
+        def start(self, *, settings_snapshot):
+            with lifecycle_lock:
+                start_entered.set()
+                assert start_release.wait(timeout=5.0)
+
+        def stop(self):
+            pass
+
+    admission = RuntimeAdmission()
+    host = MagicMock(is_peer_connected=MagicMock(return_value=False), ensure_peer_ready=AsyncMock())
+    stim = StimulationAppService(host, BlockingProcessManager(), None, admission)
+    engine = SimpleNamespace(
+        admission=admission, is_engine_ready=False, generation=None,
+        applied_revisions=None, applied_snapshot=None, foundation_requires_cleanup=False,
+        is_module_running=lambda _m: False,
+    )
+    svc = RuntimeConfigurationService(
+        profiles, engine, executor=SimpleNamespace(execute=AsyncMock(return_value={"outcome": "selected"})),
+        stimulation=stim,
+    )
+
+    plan = svc.plan(
+        "stimulation", [{"slot": "stimulation.paradigm", "profile_id": paradigm.profile_id}],
+        settings={**stim_mod.settings, "STIMULATION.server_port": 8766},
+        expected_revision=stim_mod.revision,
+    )
+
+    # Pause submit_async right after resolve_plan, then hold lifecycle_lock inside managed start().
+    resolved_evt, release_submit = threading.Event(), threading.Event()
+    orig_resolve = svc.resolve_plan
+
+    def paused_resolve(plan_id):
+        resolved = orig_resolve(plan_id)
+        resolved_evt.set()
+        assert release_submit.wait(timeout=5.0)
+        return resolved
+
+    svc.resolve_plan = paused_resolve
+    submit_task = asyncio.create_task(svc.submit_async(plan.plan_id, str(uuid4())))
+    start_task = None
+    try:
+        assert await asyncio.to_thread(resolved_evt.wait, 2.0)
+        snap = profiles.materialize(profiles.selected_configuration(("stimulation",)))
+        start_task = asyncio.create_task(
+            stim.handle_start_stimulation(StartStimulationCommand(), settings_snapshot=snap)
+        )
+        assert await asyncio.to_thread(start_entered.wait, 2.0)
+
+        # Disabled managed output's owner_identity() must not touch process_alive / lifecycle_lock.
+        t0 = time.perf_counter()
+        assert stim.owner_identity() == ("stopped", None, None)
+        assert alive_checks == 0
+
+        release_submit.set()
+        with pytest.raises(ProfileRevisionConflict):
+            await asyncio.wait_for(submit_task, timeout=0.2)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 150.0, f"Event loop blocked behind managed startup lock ({elapsed_ms:.1f}ms)"
+        assert alive_checks == 0
+    finally:
+        release_submit.set()
+        start_release.set()
+        if start_task is not None:
+            await asyncio.wait_for(start_task, timeout=3.0)
+
+
+@pytest.mark.asyncio
+async def test_submit_async_rejects_stopped_engine_plan_when_failed_start_leaves_cleanup_pending(tmp_path):
+    import threading
+    from unittest.mock import AsyncMock, Mock
+
+    from omnibci.application.commands.engine_commands import StartEngineCommand
+    from omnibci.application.configuration.definitions import ENGINE_SETTING_DEFAULTS
+    from omnibci.application.configuration.service import ConfigurationService
+    from omnibci.application.services.engine_service import NeuroEngineService
+    from omnibci.infrastructure.plugin_management.catalog import CatalogConfigurationAdapter
+    from omnibci.infrastructure.repositories.configuration_repository import TomlConfigurationRepository
+
+    repo = TomlConfigurationRepository(tmp_path / "config")
+    profiles = ConfigurationService(repo, CatalogConfigurationAdapter())
+    eng_settings = profiles.propose_engine(dict(ENGINE_SETTING_DEFAULTS))
+    repo.save_engine(eng_settings, expected_revision=None)
+
+    def failing_factory(_cfg):
+        fake = Mock()
+        fake.shutdown_complete = False
+        fake.run.side_effect = lambda: None
+        fake.wait_until_started.side_effect = RuntimeError("bind failed")
+        fake.request_stop.side_effect = lambda: None
+        fake.is_module_running.return_value = False
+        return fake
+
+    engine = NeuroEngineService(failing_factory)
+    await engine.startup()
+    svc = RuntimeConfigurationService(
+        profiles, engine, executor=SimpleNamespace(execute=AsyncMock(return_value={"outcome": "selected"})),
+    )
+
+    plan = svc.plan(
+        "engine", [],
+        settings={**ENGINE_SETTING_DEFAULTS, "NEUROENGINE.queue_size": 256},
+        expected_revision=eng_settings.revision,
+    )
+    entered, release = threading.Event(), threading.Event()
+    orig_resolve = svc.resolve_plan
+
+    def paused_after_resolve(plan_id):
+        resolved = orig_resolve(plan_id)
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return resolved
+
+    svc.resolve_plan = paused_after_resolve
+    op_id = str(uuid4())
+    task = asyncio.create_task(svc.submit_async(plan.plan_id, op_id))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2.0)
+        with pytest.raises(RuntimeError, match="bind failed"):
+            await engine.handle_start_engine(StartEngineCommand())
+        assert not engine.is_engine_ready
+        assert engine.foundation_requires_cleanup is True
+        assert engine.admission.recovery_status == {}
+    finally:
+        release.set()
+
+    with pytest.raises(ProfileRevisionConflict, match="owns resources"):
+        await asyncio.wait_for(task, timeout=3.0)
+    with pytest.raises(KeyError):
+        svc.operation(op_id)

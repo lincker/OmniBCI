@@ -1,5 +1,6 @@
 """Session identity, external preparation and retained ownership shared by output services."""
 from abc import ABC, abstractmethod
+import asyncio
 from collections.abc import Callable
 from threading import RLock
 from typing import Any, Generic, TypeVar
@@ -117,11 +118,12 @@ class OutputSession(ABC, Generic[Process]):
         if config is None:
             return "stopped", None, None
         if config.is_auto_spawn(self.role):
+            if not enabled:
+                return "stopped", None, None
             alive = self.process_alive
-            if enabled and alive:
+            if alive:
                 return "active", config.generation, config.module_revision(self.role)
-            if enabled and not alive:
-                self._observe_managed_exit(process_alive=False, expected_epoch=epoch)
+            self._observe_managed_exit(process_alive=False, expected_epoch=epoch)
             return "stopped", None, None
         return ("active" if self.is_active else "prepared", config.generation,
                 config.module_revision(self.role))
@@ -184,7 +186,10 @@ class OutputSession(ABC, Generic[Process]):
                     self._bind_managed_exit_listener()
                 return current
             await self._release_session()
-        config = self._build_prepared_config(selected)
+        if self._plugin_preparer is None and self._external_content_pinner is None:
+            config = self._build_prepared_config(selected)
+        else:
+            config = await asyncio.to_thread(self._build_prepared_config, selected)
         with self._state_lock:
             self._config = config
         try:
@@ -217,7 +222,11 @@ class OutputSession(ABC, Generic[Process]):
 
     async def prepare_external(self, snapshot=None):
         with self._admission.transition(self.role, recovery=True):
-            await self._prepare(self._resolve_external_config(snapshot))
+            if snapshot is None and self._snapshot_provider is not None and not self._admission.requires_recovery(self.role):
+                selected = await asyncio.to_thread(self._resolve_external_config, snapshot)
+            else:
+                selected = self._resolve_external_config(snapshot)
+            await self._prepare(selected)
 
     def node_configuration_snapshot(self, selected_snapshot):
         with self._admission.command(self.role, recovery=True):

@@ -1675,3 +1675,42 @@ async def test_acquisition_stop_stale_drain_failure_after_processing_clear_does_
     assert not engine.is_module_running("acquisition")
     assert not engine.admission.requires_recovery("processing")
     assert not engine.admission.requires_recovery("acquisition")
+
+
+@pytest.mark.asyncio
+async def test_start_engine_offloads_snapshot_provider_from_event_loop():
+    import threading
+    from unittest.mock import Mock
+
+    entered, release = threading.Event(), threading.Event()
+    loop_tid = threading.get_ident()
+    provider_tid = None
+
+    def slow_snapshot():
+        nonlocal provider_tid
+        provider_tid = threading.get_ident()
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return {"PLUGINS.bindings": []}
+
+    fake_engine = Mock()
+    fake_engine.shutdown_complete = True
+    stop_evt = threading.Event()
+    fake_engine.run.side_effect = lambda: stop_evt.wait(timeout=5.0)
+    fake_engine.wait_until_started.side_effect = lambda _t: None
+    fake_engine.request_stop.side_effect = stop_evt.set
+
+    service = NeuroEngineService(lambda _cfg: fake_engine, snapshot_provider=slow_snapshot)
+    await service.startup()
+    start_task = asyncio.create_task(service.handle_start_engine(StartEngineCommand()))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2.0)
+        assert provider_tid != loop_tid
+        for _ in range(3):
+            await asyncio.sleep(0.01)
+    finally:
+        release.set()
+
+    await asyncio.wait_for(start_task, timeout=3.0)
+    assert service.is_engine_ready
+    await service.shutdown()

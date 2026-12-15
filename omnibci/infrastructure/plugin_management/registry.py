@@ -108,6 +108,8 @@ def enabled_package_directories(plugin_dir: Path) -> list[Path]:
             continue
         path = managed_package_path(registry.root / "packages", package_id, version)
         if not path.is_dir():
+            if (package_id, version) not in registry.read():
+                continue
             raise PluginPackageStorageError(f"Enabled package is missing: {package_id}@{version}")
         paths.append(path)
     return paths

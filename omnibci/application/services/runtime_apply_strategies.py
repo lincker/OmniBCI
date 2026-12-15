@@ -1,6 +1,7 @@
 """Apply strategy steps executed under RuntimeApplyCoordinator's single transaction owner."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeVar
@@ -174,7 +175,7 @@ async def apply_select_or_no_change(
     progress("persisting")
     before = tx.applied_config() if plan.running and plan.strategy == "select_on_start" else None
     target = tx.runtime_target(stored) if plan.running and plan.strategy == "select_on_start" else None
-    written = tx.persist(stored, previous)
+    written = await asyncio.to_thread(tx.persist, stored, previous)
     if plan.running and plan.strategy == "select_on_start":
         policy = ApplyRollbackPolicy(
             stored=stored,
@@ -215,7 +216,7 @@ async def apply_processing_pipeline(
     progress: Callable[[str], None],
 ) -> dict[str, Any]:
     before = tx.applied_config() or PreparedModuleConfig()
-    target = tx.prepare_config(tx.runtime_target(stored), ("processing",))
+    target = await asyncio.to_thread(tx.prepare_config, tx.runtime_target(stored), ("processing",))
     boundary = "module" if stored.plan.strategy == "module" else "trial"
     if boundary == "module":
         progress("detaching_processing")
@@ -238,7 +239,7 @@ async def apply_processing_pipeline(
 
     async def persist_and_attach() -> dict[str, Any]:
         progress("persisting")
-        policy.record_written(tx.persist(stored, previous))
+        policy.record_written(await asyncio.to_thread(tx.persist, stored, previous))
         if boundary == "module":
             policy.mark_irreversible()
             await tx.prepare_pipeline()
@@ -328,7 +329,7 @@ async def apply_output_module(
         progress("replacing_output")
         await restore(target)
         progress("persisting")
-        policy.record_written(tx.persist(stored, previous))
+        policy.record_written(await asyncio.to_thread(tx.persist, stored, previous))
         return {"outcome": "applied", "boundary": "module"}
 
     return await tx.run_transaction(
@@ -350,7 +351,7 @@ async def rebuild_acquisition_module(
 ) -> dict[str, Any]:
     module = "acquisition"
     before = tx.applied_config() or PreparedModuleConfig()
-    target = tx.prepare_config(tx.runtime_target(stored), (module,))
+    target = await asyncio.to_thread(tx.prepare_config, tx.runtime_target(stored), (module,))
     source = tx.acquisition_status()
     state = RestoreState(source.connected, source.streaming)
     policy = ApplyRollbackPolicy(
@@ -382,7 +383,7 @@ async def rebuild_acquisition_module(
         if state.streaming:
             await tx.prepare_pipeline()
         progress("persisting")
-        policy.record_written(tx.persist(stored, previous))
+        policy.record_written(await asyncio.to_thread(tx.persist, stored, previous))
         progress("restoring")
         if state.streaming:
             policy.mark_irreversible()
@@ -430,7 +431,7 @@ async def rebuild_processing_module(
     progress: Callable[[str], None],
 ) -> dict[str, Any]:
     before = tx.applied_config() or PreparedModuleConfig()
-    target = tx.prepare_config(tx.runtime_target(stored), ("processing",))
+    target = await asyncio.to_thread(tx.prepare_config, tx.runtime_target(stored), ("processing",))
     policy = ApplyRollbackPolicy(
         stored=stored,
         previous=previous,
@@ -447,7 +448,7 @@ async def rebuild_processing_module(
         await tx.engine.start_module_for_configuration("processing", target)
         tx.engine.acknowledge_configuration(target, modules=("processing",))
         progress("persisting")
-        policy.record_written(tx.persist(stored, previous))
+        policy.record_written(await asyncio.to_thread(tx.persist, stored, previous))
         progress("restoring")
         policy.mark_irreversible()
         await tx.prepare_pipeline()
@@ -497,8 +498,10 @@ async def rebuild_engine_foundation(
         acquisition=tx.engine.is_module_running("acquisition"),
         processing=tx.engine.is_module_running("processing"),
     )
-    target = tx.prepare_config(
-        target, tuple(module for module in ENGINE_MODULES if getattr(state, module)),
+    target = await asyncio.to_thread(
+        tx.prepare_config,
+        target,
+        tuple(module for module in ENGINE_MODULES if getattr(state, module)),
     )
     policy = ApplyRollbackPolicy(
         stored=stored,
@@ -529,7 +532,7 @@ async def rebuild_engine_foundation(
             require_live_resume=state.streaming and same_source and state.checkpoint is None,
         )
         progress("persisting")
-        policy.record_written(tx.persist(stored, previous))
+        policy.record_written(await asyncio.to_thread(tx.persist, stored, previous))
         progress("restoring")
         # From this point data may produce non-replayable physical output.
         # An unknown start result must never trigger a rewind of the source.

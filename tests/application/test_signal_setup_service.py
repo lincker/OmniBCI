@@ -1680,3 +1680,34 @@ async def test_dispatched_attach_failure_compensates_outside_run_serialized_with
     ]
     assert service._receipt is None and service._pending_receipt is None
     assert not service.acquisition._lifecycle_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_signal_setup_prepare_offloads_decoder_catalog_lookup(signal_service):
+    import threading
+
+    service, _, _, _ = signal_service
+    loop_tid = threading.get_ident()
+    entered, release = threading.Event(), threading.Event()
+    lookup_tid = None
+    orig_get = service.profiles.get_plugin_configuration
+
+    def paused_lookup(kind, selection):
+        nonlocal lookup_tid
+        lookup_tid = threading.get_ident()
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return orig_get(kind, selection)
+
+    service.profiles.get_plugin_configuration = paused_lookup
+    prep_task = asyncio.create_task(service.prepare())
+    try:
+        assert await asyncio.to_thread(entered.wait, 2.0)
+        assert lookup_tid != loop_tid
+        for _ in range(3):
+            await asyncio.sleep(0.01)
+    finally:
+        release.set()
+
+    receipt = await asyncio.wait_for(prep_task, timeout=3.0)
+    assert receipt is not None

@@ -1133,3 +1133,453 @@ async def test_single_active_container_per_process_rejects_second_start_until_st
     finally:
         await third.engine_service.shutdown()
         assert await third.stop() == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_offloaded_preparation_and_package_remove_no_deadlock(
+    tmp_path, isolated_composition, monkeypatch,
+):
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+    import threading
+    from unittest.mock import AsyncMock, MagicMock
+    from uuid import uuid4
+    from omnibci.application.plugin_management.packages import PluginPackageConflictError
+    from omnibci.bootstrap import build_container
+    from omnibci.infrastructure.plugin_management.preparation import PluginArtifactPreparer
+    from tests.infrastructure.test_package_store import package_archive
+
+    container = await build_container()
+    try:
+        packages = container.plugin_package_service
+        installed = packages.install(package_archive(tmp_path)).package
+        packages.set_enabled(installed.package_id, installed.version, True)
+        selection = installed.contributions[0].selection
+        profiles = container.configuration_service
+        actuation = container.actuation_service
+        actuation._host.ensure_peer_ready = AsyncMock()
+        actuation._process_manager = MagicMock(is_alive=True, current_effector="acme.device")
+
+        entered, release = threading.Event(), threading.Event()
+        orig_prepare = PluginArtifactPreparer.prepare_snapshot
+        loop_tid = threading.get_ident()
+        prep_tid = None
+
+        def paused_prepare(self_prep, snapshot, modules):
+            nonlocal prep_tid
+            prep_tid = threading.get_ident()
+            entered.set()
+            assert release.wait(timeout=5.0)
+            return orig_prepare(self_prep, snapshot, modules)
+
+        monkeypatch.setattr(PluginArtifactPreparer, "prepare_snapshot", paused_prepare)
+
+        candidate = profiles.propose(
+            "actuation",
+            [{"slot": "actuation.effector", "selection": selection.to_dict(), "parameters": {"gain": 1.0}}],
+            settings=profiles.default_module_settings("actuation"),
+        )
+        # Persist the accepted configuration to match production ownership before starting.
+        profiles.repository.save_module(candidate, expected_revision=None)
+        selected_snapshot = profiles.materialize(profiles.selected_configuration(("actuation",)))
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            start_task = asyncio.create_task(actuation.start(selected_snapshot))
+            try:
+                assert await asyncio.to_thread(entered.wait, 2.0)
+                assert prep_tid != loop_tid
+                # Concurrent remove contends on package_references_lock in a worker thread while event loop stays free.
+                remove_future = pool.submit(packages.remove, installed.package_id, installed.version)
+                with pytest.raises(TimeoutError):
+                    remove_future.result(timeout=0.05)
+                ticks = 0
+                for _ in range(3):
+                    await asyncio.sleep(0.01)
+                    ticks += 1
+                assert ticks == 3
+            finally:
+                release.set()
+
+            assert await asyncio.wait_for(start_task, timeout=3.0) == "started"
+            with pytest.raises(PluginPackageConflictError, match="referenced"):
+                remove_future.result(timeout=3.0)
+
+        # Also exercise offloaded _execute_current candidate pinning concurrently with package removal.
+        monkeypatch.setattr(PluginArtifactPreparer, "prepare_snapshot", orig_prepare)
+        actuation._process_manager.stop = MagicMock()
+        actuation._host.close_peer = AsyncMock()
+        await actuation.release()
+        profiles.repository.remove_module("actuation", expected_revision=candidate.revision)
+
+        runtime = container.runtime_configuration
+        pin_entered, pin_release = threading.Event(), threading.Event()
+        orig_validate = profiles.validate_module
+        validate_calls = 0
+
+        def paused_pin_validate(*args, **kwargs):
+            nonlocal validate_calls
+            validate_calls += 1
+            if validate_calls == 3:
+                pin_entered.set()
+                assert pin_release.wait(timeout=5.0)
+            return orig_validate(*args, **kwargs)
+
+        monkeypatch.setattr(profiles, "validate_module", paused_pin_validate)
+        cfg = {
+            "expected_revision": None,
+            "settings": profiles.default_module_settings("actuation"),
+            "bindings": [{"slot": "actuation.effector", "selection": selection.to_dict(), "parameters": {"gain": 1.0}}],
+        }
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            exec_task = asyncio.create_task(
+                runtime.execute_current("actuation", "start", operation_id=str(uuid4()), configuration=cfg)
+            )
+            try:
+                assert await asyncio.to_thread(pin_entered.wait, 2.0)
+                remove_future2 = pool.submit(packages.remove, installed.package_id, installed.version)
+                with pytest.raises(TimeoutError):
+                    remove_future2.result(timeout=0.05)
+                await asyncio.sleep(0.01)
+            finally:
+                pin_release.set()
+
+            result = await asyncio.wait_for(exec_task, timeout=3.0)
+            assert result["status"] == "succeeded"
+            with pytest.raises(PluginPackageConflictError, match="referenced"):
+                remove_future2.result(timeout=3.0)
+    finally:
+        await container.engine_service.shutdown()
+        await container.stop()
+
+
+@pytest.mark.asyncio
+async def test_submit_async_rejects_draft_package_disabled_and_removed_after_resolve_plan(
+    tmp_path, isolated_composition,
+):
+    import asyncio
+    import threading
+    from uuid import uuid4
+    from omnibci.application.configuration.errors import ProfileRevisionConflict
+    from omnibci.bootstrap import build_container
+    from tests.infrastructure.test_package_store import package_archive
+
+    container = await build_container()
+    try:
+        packages = container.plugin_package_service
+        installed = packages.install(package_archive(tmp_path)).package
+        packages.set_enabled(installed.package_id, installed.version, True)
+        selection = installed.contributions[0].selection
+        profiles = container.configuration_service
+        runtime = container.runtime_configuration
+
+        plan = runtime.plan(
+            "actuation",
+            [{"slot": "actuation.effector", "selection": selection.to_dict(), "parameters": {"gain": 2.0}}],
+            settings=profiles.default_module_settings("actuation"),
+            expected_revision=None,
+        )
+        entered, release = threading.Event(), threading.Event()
+        orig_resolve = runtime.resolve_plan
+
+        def paused_after_resolve(plan_id):
+            resolved = orig_resolve(plan_id)
+            entered.set()
+            assert release.wait(timeout=5.0)
+            return resolved
+
+        runtime.resolve_plan = paused_after_resolve
+        op_id = str(uuid4())
+        task = asyncio.create_task(runtime.submit_async(plan.plan_id, op_id))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2.0)
+            await asyncio.to_thread(packages.set_enabled, installed.package_id, installed.version, False)
+            await asyncio.to_thread(packages.remove, installed.package_id, installed.version)
+        finally:
+            release.set()
+
+        with pytest.raises(ProfileRevisionConflict, match="changed"):
+            await asyncio.wait_for(task, timeout=3.0)
+        assert runtime.pending_package_snapshots == ()
+        with pytest.raises(KeyError):
+            runtime.operation(op_id)
+    finally:
+        await container.engine_service.shutdown()
+        await container.stop()
+
+
+@pytest.mark.asyncio
+async def test_submit_async_rejects_engine_plan_when_startup_snapshot_initializes_defaults(
+    tmp_path, isolated_composition,
+):
+    import asyncio
+    import threading
+    from unittest.mock import Mock
+    from uuid import uuid4
+    from omnibci.application.commands.engine_commands import StartEngineCommand, StopEngineCommand
+    from omnibci.application.configuration.definitions import ENGINE_SETTING_DEFAULTS
+    from omnibci.application.configuration.errors import ProfileRevisionConflict
+    from omnibci.bootstrap import build_container
+
+    container = await build_container()
+    try:
+        profiles = container.configuration_service
+        runtime = container.runtime_configuration
+        engine = container.engine_service
+        assert profiles.repository.get_engine() is None
+
+        stop_evt = threading.Event()
+
+        def fake_engine_factory(_cfg):
+            stop_evt.clear()
+            fake = Mock()
+            fake.shutdown_complete = True
+            fake.run.side_effect = lambda: stop_evt.wait(timeout=5.0)
+            fake.wait_until_started.side_effect = lambda _t: None
+            fake.request_stop.side_effect = stop_evt.set
+            fake.is_module_running.return_value = False
+            return fake
+
+        engine._engine_factory = fake_engine_factory
+
+        plan = runtime.plan(
+            "engine", [],
+            settings={**ENGINE_SETTING_DEFAULTS, "NEUROENGINE.queue_size": 256},
+            expected_revision=None,
+        )
+        entered, release = threading.Event(), threading.Event()
+        orig_resolve = runtime.resolve_plan
+
+        def paused_after_resolve(plan_id):
+            resolved = orig_resolve(plan_id)
+            entered.set()
+            assert release.wait(timeout=5.0)
+            return resolved
+
+        runtime.resolve_plan = paused_after_resolve
+        op_id = str(uuid4())
+        task = asyncio.create_task(runtime.submit_async(plan.plan_id, op_id))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2.0)
+            await engine.handle_start_engine(StartEngineCommand())
+            await engine.handle_stop_engine(StopEngineCommand())
+            assert profiles.repository.get_engine() is not None
+        finally:
+            release.set()
+
+        with pytest.raises(ProfileRevisionConflict, match="changed"):
+            await asyncio.wait_for(task, timeout=3.0)
+        with pytest.raises(KeyError):
+            runtime.operation(op_id)
+    finally:
+        await container.engine_service.shutdown()
+        await container.stop()
+
+
+@pytest.mark.asyncio
+async def test_failed_and_unrelated_package_mutations_do_not_invalidate_submit_async(
+    tmp_path, isolated_composition, monkeypatch,
+):
+    import asyncio
+    import threading
+    from uuid import uuid4
+    from omnibci.application.configuration.definitions import ENGINE_SETTING_DEFAULTS
+    from omnibci.application.configuration.errors import ProfileRevisionConflict
+    from omnibci.application.plugin_management.packages import (
+        PluginPackageConflictError,
+        PluginPackageNotFoundError,
+        PluginPackageStorageError,
+    )
+    from omnibci.bootstrap import build_container
+    from tests.infrastructure.test_package_store import package_archive
+
+    container = await build_container()
+    try:
+        packages = container.plugin_package_service
+        profiles = container.configuration_service
+        runtime = container.runtime_configuration
+        installed = packages.install(package_archive(tmp_path)).package
+        packages.set_enabled(installed.package_id, installed.version, True)
+        selection = installed.contributions[0].selection
+
+        # 1. Engine-only plan (no plugin dependencies) is unaffected by 404 remove AND real package disable/remove.
+        eng_plan = runtime.plan(
+            "engine", [],
+            settings={**ENGINE_SETTING_DEFAULTS, "NEUROENGINE.queue_size": 256},
+            expected_revision=None,
+        )
+        entered, release = threading.Event(), threading.Event()
+        orig_resolve = runtime.resolve_plan
+
+        def paused_after_resolve(plan_id):
+            resolved = orig_resolve(plan_id)
+            entered.set()
+            assert release.wait(timeout=5.0)
+            return resolved
+
+        runtime.resolve_plan = paused_after_resolve
+        eng_op = str(uuid4())
+        eng_task = asyncio.create_task(runtime.submit_async(eng_plan.plan_id, eng_op))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2.0)
+            with pytest.raises(PluginPackageNotFoundError):
+                await asyncio.to_thread(packages.set_enabled, "missing.pkg", "1.0.0", False)
+            await asyncio.to_thread(packages.set_enabled, installed.package_id, installed.version, False)
+            await asyncio.to_thread(packages.remove, installed.package_id, installed.version)
+        finally:
+            release.set()
+
+        assert (await asyncio.wait_for(eng_task, timeout=3.0))["status"] == "queued"
+        await asyncio.wait_for(runtime.wait_for_idle(), timeout=3.0)
+        assert runtime.operation(eng_op)["status"] == "succeeded"
+
+        # 2. Reinstall package; failed pre-mutation remove (409 enabled / 404 missing) does not invalidate draft plan.
+        installed = packages.install(package_archive(tmp_path)).package
+        packages.set_enabled(installed.package_id, installed.version, True)
+        act_plan = runtime.plan(
+            "actuation",
+            [{"slot": "actuation.effector", "selection": selection.to_dict(), "parameters": {"gain": 2.0}}],
+            settings=profiles.default_module_settings("actuation"),
+            expected_revision=None,
+        )
+        entered.clear()
+        release.clear()
+        act_op = str(uuid4())
+        act_task = asyncio.create_task(runtime.submit_async(act_plan.plan_id, act_op))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2.0)
+            with pytest.raises(PluginPackageConflictError):
+                await asyncio.to_thread(packages.remove, installed.package_id, installed.version)
+            with pytest.raises(PluginPackageNotFoundError):
+                await asyncio.to_thread(packages.set_enabled, "missing.pkg", "1.0.0", False)
+        finally:
+            release.set()
+
+        assert (await asyncio.wait_for(act_task, timeout=3.0))["status"] == "queued"
+        await asyncio.wait_for(runtime.wait_for_idle(), timeout=3.0)
+        assert runtime.operation(act_op)["status"] == "succeeded"
+
+        # 3. Partially completed removal (PluginPackageStorageError) MUST still advance package epoch and reject draft plan.
+        profiles.repository.remove_module("actuation", expected_revision=act_plan.target_revisions["actuation"])
+        act_plan2 = runtime.plan(
+            "actuation",
+            [{"slot": "actuation.effector", "selection": selection.to_dict(), "parameters": {"gain": 3.0}}],
+            settings=profiles.default_module_settings("actuation"),
+            expected_revision=None,
+        )
+        entered.clear()
+        release.clear()
+
+        def partial_remove(_pid, _ver):
+            raise PluginPackageStorageError("Package is no longer installed; cleanup remains")
+
+        monkeypatch.setattr(packages.store, "remove", partial_remove)
+        act_op2 = str(uuid4())
+        act_task2 = asyncio.create_task(runtime.submit_async(act_plan2.plan_id, act_op2))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2.0)
+            with pytest.raises(PluginPackageStorageError):
+                await asyncio.to_thread(packages.remove, installed.package_id, installed.version)
+        finally:
+            release.set()
+
+        with pytest.raises(ProfileRevisionConflict, match="changed"):
+            await asyncio.wait_for(act_task2, timeout=3.0)
+        with pytest.raises(KeyError):
+            runtime.operation(act_op2)
+
+        # 4. Malformed package identities never create retained _package_epochs entries.
+        epochs_before = dict(packages._package_epochs)
+        for bad_pkg, bad_ver in (("../escape", "1.0.0"), ("acme.device", "not-a-version"), ("bad", "1.0.0")):
+            with pytest.raises(Exception):
+                packages.set_enabled(bad_pkg, bad_ver, False)
+            with pytest.raises(Exception):
+                packages.remove(bad_pkg, bad_ver)
+        assert packages._package_epochs == epochs_before
+    finally:
+        await container.engine_service.shutdown()
+        await container.stop()
+
+
+@pytest.mark.asyncio
+async def test_submit_async_tolerates_unrelated_package_removal_during_registry_resolution(
+    tmp_path, isolated_composition, monkeypatch,
+):
+    import asyncio
+    import shutil
+    import threading
+    from uuid import uuid4
+    from omnibci.application.configuration.definitions import ENGINE_SETTING_DEFAULTS
+    from omnibci.application.plugin_management.packages import PluginPackageStorageError
+    from omnibci.bootstrap import build_container
+    from omnibci.infrastructure.plugin_management.registry import (
+        InstalledPackageRegistry,
+        enabled_package_directories,
+    )
+    from tests.infrastructure.test_package_store import package_archive
+    from tests.plugin_configuration_helpers import builtin_selection
+
+    container = await build_container()
+    try:
+        packages = container.plugin_package_service
+        profiles = container.configuration_service
+        runtime = container.runtime_configuration
+        installed = packages.install(package_archive(tmp_path)).package
+        packages.set_enabled(installed.package_id, installed.version, True)
+
+        decoder = profiles.create("decoder", builtin_selection("decoder", "THUBCI_SSVEP_classic40FBCCA"), "Dec", {})
+        detector = profiles.create("epoch_detector", builtin_selection("epoch_detector", "DEFAULT_EPOCH_DETECTOR"), "Det", {})
+        profiles.repository.save_engine(profiles.propose_engine(dict(ENGINE_SETTING_DEFAULTS)), expected_revision=None)
+        plan = runtime.plan(
+            "processing",
+            [
+                {"slot": "processing.decoder", "profile_id": decoder.profile_id},
+                {"slot": "processing.epoch_detector", "profile_id": detector.profile_id},
+            ],
+            settings=profiles.default_module_settings("processing"),
+            expected_revision=None,
+        )
+
+        # Suspend right after InstalledPackageRegistry.read() during submit_async() resolution.
+        entered, release = threading.Event(), threading.Event()
+        orig_read = InstalledPackageRegistry.read
+        paused_once = False
+        pause_lock = threading.Lock()
+
+        def paused_first_read(self_reg):
+            nonlocal paused_once
+            entries = orig_read(self_reg)
+            should_pause = False
+            with pause_lock:
+                if not paused_once and (installed.package_id, installed.version) in entries:
+                    paused_once = True
+                    should_pause = True
+            if should_pause:
+                entered.set()
+                assert release.wait(timeout=5.0)
+            return entries
+
+        monkeypatch.setattr(InstalledPackageRegistry, "read", paused_first_read)
+        op_id = str(uuid4())
+        submit_task = asyncio.create_task(runtime.submit_async(plan.plan_id, op_id))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2.0)
+            await asyncio.to_thread(packages.set_enabled, installed.package_id, installed.version, False)
+            await asyncio.to_thread(packages.remove, installed.package_id, installed.version)
+        finally:
+            release.set()
+
+        operation = await asyncio.wait_for(submit_task, timeout=3.0)
+        assert operation["status"] == "queued"
+        await asyncio.wait_for(runtime.wait_for_idle(), timeout=3.0)
+        assert runtime.operation(op_id)["status"] == "succeeded"
+
+        # Genuinely missing enabled package directory still raises PluginPackageStorageError.
+        monkeypatch.setattr(InstalledPackageRegistry, "read", orig_read)
+        installed2 = packages.install(package_archive(tmp_path)).package
+        packages.set_enabled(installed2.package_id, installed2.version, True)
+        shutil.rmtree(packages.store._path(installed2.package_id, installed2.version))
+        with pytest.raises(PluginPackageStorageError, match="Enabled package is missing"):
+            enabled_package_directories(packages.store.plugin_dir)
+    finally:
+        await container.engine_service.shutdown()
+        await container.stop()

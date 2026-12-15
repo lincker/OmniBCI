@@ -1,9 +1,12 @@
 """Own pause/rebuild/restore as one admitted operation with explicit recovery."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import asdict
 import logging
+from threading import RLock
 from typing import Any, TypeVar
 
 from omnibci.application.commands.acquisition_commands import ConnectDataProviderCommand, StartStreamCommand
@@ -70,6 +73,12 @@ class RuntimeApplyCoordinator:
         self.signal_preparer = signal_preparer
         self.signal_detacher = signal_detacher
         self.signal_try_preparer = signal_try_preparer
+        change_guard = getattr(profiles, "change_guard", None)
+        if callable(change_guard) and change_guard is not nullcontext:
+            self._persist_guard = change_guard
+        else:
+            fallback_lock = RLock()
+            self._persist_guard = lambda: fallback_lock
 
     def acquisition_status(self) -> AcquisitionStatusResult:
         """Query current acquisition connection and streaming state."""
@@ -128,7 +137,7 @@ class RuntimeApplyCoordinator:
             return await self.stimulation.handle_start_stimulation(
                 StartStimulationCommand(), settings_snapshot=config,
             )
-        engine_settings = self.repository.get_engine()
+        engine_settings = await asyncio.to_thread(self.repository.get_engine)
         if not self.engine.is_engine_ready:
             foundation = self.materialize(ActivationSet({}, engine_settings))
             async with self.engine.runtime_transition("engine"):
@@ -137,7 +146,7 @@ class RuntimeApplyCoordinator:
             self.profiles.materialize(ActivationSet(stored.candidates, engine_settings), self.engine.generation)
         )
         config = (self.applied_config() or PreparedModuleConfig()).merge_modules(selected, (module,))
-        config = self.prepare_config(config, (module,))
+        config = await asyncio.to_thread(self.prepare_config, config, (module,))
         if not self.engine.is_module_running(module):
             await self.engine.start_module_for_configuration(module, config)
         self.engine.acknowledge_configuration(config, modules=(module,))
@@ -218,9 +227,14 @@ class RuntimeApplyCoordinator:
             try:
                 if rollback_before_repo is not None:
                     await rollback_before_repo()
-                self.rollback_saved(policy.stored, policy.previous, policy.written)
-                if check_selected_on_rollback:
-                    self.check_selected(policy.previous, policy.stored.plan.expected_revisions)
+
+                def _rollback_repo() -> None:
+                    with self._persist_guard():
+                        self.rollback_saved(policy.stored, policy.previous, policy.written)
+                        if check_selected_on_rollback:
+                            self.check_selected(policy.previous, policy.stored.plan.expected_revisions)
+
+                await asyncio.to_thread(_rollback_repo)
                 if rollback_after_repo is not None:
                     await rollback_after_repo()
             except caught as recovery:
@@ -233,7 +247,7 @@ class RuntimeApplyCoordinator:
     async def execute(self, stored, progress, *, operation_id):
         plan = stored.plan
         async with self.engine.runtime_transition(operation_scopes(stored)):
-            previous = read_configuration(self.repository, plan.expected_revisions)
+            previous = await asyncio.to_thread(read_configuration, self.repository, plan.expected_revisions)
             revisions = previous.revisions()
             if (any(revisions[k] != v for k, v in plan.expected_revisions.items())
                     or not plan_matches(plan, self.engine, self.stimulation, self.actuation)):
@@ -245,9 +259,19 @@ class RuntimeApplyCoordinator:
             if (plan.running and plan.module in ("acquisition", "processing") and plan.strategy != "no_change"
                     and self.engine.is_module_running(plan.module) == (plan.strategy == "select_on_start")):
                 raise ProfileRevisionConflict("Module state changed before configuration application")
-            for candidate in (combined.modules if plan.module == "engine" else stored.candidates).values():
-                if candidate is not None:
-                    self.profiles.validate_module(candidate, active_kinds=self.active_kinds(combined))
+            candidates = tuple(
+                candidate
+                for candidate in (combined.modules if plan.module == "engine" else stored.candidates).values()
+                if candidate is not None
+            )
+            if candidates:
+                active_kinds = self.active_kinds(combined)
+
+                def _validate_candidates() -> None:
+                    for candidate in candidates:
+                        self.profiles.validate_module(candidate, active_kinds=active_kinds)
+
+                await asyncio.to_thread(_validate_candidates)
             if plan.strategy in ("select_on_start", "no_change"):
                 result = await apply_select_or_no_change(self, stored, previous, progress)
             elif plan.strategy == "trial_boundary" or plan.module == "processing" and plan.strategy == "module":
@@ -263,34 +287,38 @@ class RuntimeApplyCoordinator:
             if plan.strategy != "no_change":
                 result.update(applied=True, history_saved=True)
                 try:
-                    for candidate in stored.candidates.values():
-                        self.repository.record_module_history(
-                            candidate, operation_id, restored_from=stored.restored_from)
+                    def _record_history() -> None:
+                        for candidate in stored.candidates.values():
+                            self.repository.record_module_history(
+                                candidate, operation_id, restored_from=stored.restored_from)
+
+                    await asyncio.to_thread(_record_history)
                 except Exception as exc:
                     result.update(history_saved=False,
                                   warning=f"Configuration applied, but its history could not be saved: {exc}")
             return result
 
     def persist(self, stored, previous):
-        written = []
-        repository = self.repository
-        self.check_selected(previous, stored.plan.expected_revisions)
-        try:
-            if stored.engine is not None:
-                repository.save_engine(stored.engine, expected_revision=previous.revisions()["engine"])
-                written.append("engine")
-            for module in ("acquisition", "stimulation", "processing", "actuation"):
-                if module in stored.candidates:
-                    repository.save_module(stored.candidates[module], expected_revision=previous.revisions()[module])
-                    written.append(module)
-        except Exception as exc:
+        with self._persist_guard():
+            written = []
+            repository = self.repository
+            self.check_selected(previous, stored.plan.expected_revisions)
             try:
-                self.rollback_saved(stored, previous, written)
-            except Exception as recovery:
-                raise RuntimeApplyFailure(f"Saving failed: {exc}; restoration failed: {recovery}",
-                                          recovery_required=True) from recovery
-            raise
-        return written
+                if stored.engine is not None:
+                    repository.save_engine(stored.engine, expected_revision=previous.revisions()["engine"])
+                    written.append("engine")
+                for module in ("acquisition", "stimulation", "processing", "actuation"):
+                    if module in stored.candidates:
+                        repository.save_module(stored.candidates[module], expected_revision=previous.revisions()[module])
+                        written.append(module)
+            except Exception as exc:
+                try:
+                    self.rollback_saved(stored, previous, written)
+                except Exception as recovery:
+                    raise RuntimeApplyFailure(f"Saving failed: {exc}; restoration failed: {recovery}",
+                                              recovery_required=True) from recovery
+                raise
+            return written
 
     def rollback_saved(self, stored, previous, written):
         repository = self.repository

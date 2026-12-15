@@ -6,11 +6,13 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
+from omnibci.application.plugin_management.identity import is_valid_package_id, is_valid_version
 from omnibci.application.plugin_management.packages import (
     MarketVerification,
     PackageReference,
     PluginPackageConflictError,
     PluginPackageError,
+    PluginPackageNotFoundError,
     PluginPackageStore,
 )
 
@@ -28,6 +30,15 @@ class PluginPackageService:
         self.configuration_references = configuration_references or (lambda: ())
         self.runtime_references = runtime_references or (lambda: ())
         self.admission_guard = admission_guard or nullcontext
+        self._package_epochs: dict[tuple[str, str], int] = {}
+
+    def package_mutation_epoch(self, package_id: str, version: str) -> int:
+        return self._package_epochs.get((package_id, version), 0)
+
+    def _bump_package_epoch(self, package_id: str, version: str) -> None:
+        if is_valid_package_id(package_id) and is_valid_version(version):
+            pair = (package_id, version)
+            self._package_epochs[pair] = self._package_epochs.get(pair, 0) + 1
 
     @property
     def max_archive_bytes(self) -> int:
@@ -85,9 +96,26 @@ class PluginPackageService:
         with self.admission_guard():
             if not enabled:
                 self._require_unused(package_id, version)
-            return self.store.set_enabled(package_id, version, enabled)
+            try:
+                result = self.store.set_enabled(package_id, version, enabled)
+            except (PluginPackageNotFoundError, PluginPackageConflictError, ValueError):
+                raise
+            except BaseException:
+                if enabled is False:
+                    self._bump_package_epoch(package_id, version)
+                raise
+            if enabled is False:
+                self._bump_package_epoch(package_id, version)
+            return result
 
     def remove(self, package_id: str, version: str) -> None:
         with self.admission_guard():
             self._require_unused(package_id, version)
-            self.store.remove(package_id, version)
+            try:
+                self.store.remove(package_id, version)
+            except (PluginPackageNotFoundError, PluginPackageConflictError, ValueError):
+                raise
+            except BaseException:
+                self._bump_package_epoch(package_id, version)
+                raise
+            self._bump_package_epoch(package_id, version)

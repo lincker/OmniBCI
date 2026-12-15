@@ -185,7 +185,7 @@ class NeuroEngineService(EnginePort):
             # the new EventBus — they were registered on the discarded one.
             snapshot: PreparedModuleConfig | RuntimeSnapshot | None = settings_snapshot
             if snapshot is None and self._snapshot_provider is not None:
-                snapshot = self._snapshot_provider()
+                snapshot = await asyncio.to_thread(self._snapshot_provider)
             if snapshot is None:
                 if self._snapshot_provider is not None:
                     raise ValueError("snapshot_provider must return a configuration dictionary")
