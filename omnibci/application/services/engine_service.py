@@ -396,16 +396,18 @@ class NeuroEngineService(EnginePort):
                 return
             boundary_error = None
             quarantine_processing = module == "processing"
+            proc_epoch = None
             try:
                 if module == "processing" and self._signal_setup is not None:
                     await self._signal_setup.detach()
                 if module == "acquisition" and self._acquisition is not None and self.is_module_running(module):
+                    proc_epoch = self._admission.quarantine_epoch("processing")
                     quarantine_processing = self.is_module_running("processing")
                     await self._acquisition.handle_stop_and_drain()
             except Exception as exc:
                 boundary_error = exc
                 if quarantine_processing:
-                    self._admission.quarantine(str(exc), "processing")
+                    self._admission.quarantine(str(exc), "processing", expected_epoch=proc_epoch)
             try:
                 await self.stop_module_for_configuration(module)
             except Exception as exc:

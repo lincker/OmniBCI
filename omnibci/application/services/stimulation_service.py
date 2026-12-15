@@ -31,16 +31,17 @@ class StimulationAppService(OutputSession[StimulationProcess]):
         return self._process_manager.current_paradigm if self._process_manager else None
 
     def status(self, engine_ready):
+        epoch = self._admission.quarantine_epoch(self.role)
+        with self._state_lock:
+            config = self._config
+            enabled = self._enabled
         # Read process state outside _state_lock so slow child join() calls
         # cannot stall callers that only inspect in-memory session state.
         process_alive = self.process_alive
         paradigm = self.current_paradigm
-        with self._state_lock:
-            config = self._config
-            enabled = self._enabled
         managed = config is not None and config.is_auto_spawn(self.role)
         if managed and enabled and not process_alive:
-            self._observe_managed_exit(process_alive=False)
+            self._observe_managed_exit(process_alive=False, expected_epoch=epoch)
         connected = self.is_connected
         active = bool(enabled and (process_alive if managed else connected))
         return {"active": active, "connected": connected, "process_alive": process_alive,

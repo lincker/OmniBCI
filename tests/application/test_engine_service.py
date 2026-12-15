@@ -1656,3 +1656,22 @@ async def test_engine_stop_normal_shutdown_resets_before_clearing_quarantine(run
     ]
     assert not engine.admission.requires_recovery("acquisition")
     assert not engine.admission.requires_recovery("processing")
+
+
+@pytest.mark.asyncio
+async def test_acquisition_stop_stale_drain_failure_after_processing_clear_does_not_requarantine(running_modules):
+    engine, graph, acquisition, _, _, _ = running_modules
+    graph.acquisition_worker.is_alive.return_value = True
+    graph.signal_processing_worker.is_alive.return_value = True
+
+    async def drain_then_clear_and_fail():
+        engine.admission.clear_quarantine("processing")
+        raise CommandTimeoutError("drain", "StopAndDrain", 0.01)
+
+    acquisition.handle_stop_and_drain.side_effect = drain_then_clear_and_fail
+
+    await engine.stop_module("acquisition")
+
+    assert not engine.is_module_running("acquisition")
+    assert not engine.admission.requires_recovery("processing")
+    assert not engine.admission.requires_recovery("acquisition")

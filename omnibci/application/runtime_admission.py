@@ -18,6 +18,7 @@ class RuntimeAdmission:
         self._owners = {}
         self._stopping = {}
         self._quarantine = {}
+        self._clear_epochs: dict[str, int] = {"engine": 0, **{module: 0 for module in MODULES}}
         self._waiters = set()
         self._state_listeners = []
         self._owner = ContextVar(f"runtime_owner_{id(self)}", default=None)
@@ -224,27 +225,47 @@ class RuntimeAdmission:
             return bool(scopes and (scopes & self._quarantine.keys() or
                                     "engine" in self._quarantine and scopes.intersection(ENGINE_MODULES)))
 
-    def quarantine(self, reason: str, scopes=None):
+    def quarantine_epoch(self, scope: str) -> int:
+        """Return the monotonic clear-quarantine epoch for one scope."""
         with self._lock:
-            previous = dict(self._quarantine)
+            if scope not in self._clear_epochs:
+                raise ValueError("Unsupported runtime scope")
+            return self._clear_epochs[scope]
+
+    def quarantine(self, reason: str, scopes=None, *, expected_epoch: int | None = None) -> bool:
+        with self._lock:
             if scopes == "engine" or scopes is None or self._scopes(scopes) == frozenset(ENGINE_MODULES):
-                self._quarantine["engine"] = reason
+                target_keys: tuple[str, ...] = ("engine",)
             else:
-                self._quarantine.update({module: reason for module in self._scopes(scopes)})
+                target_keys = tuple(sorted(self._scopes(scopes)))
+            if expected_epoch is not None:
+                if len(target_keys) != 1:
+                    raise ValueError("expected_epoch requires a single quarantine scope")
+                if self._clear_epochs[target_keys[0]] != expected_epoch:
+                    return False
+            previous = dict(self._quarantine)
+            for key in target_keys:
+                self._quarantine[key] = reason
             changed = self._quarantine != previous
         if changed:
             self._notify_state_changed()
+        return True
 
     def clear_quarantine(self, scopes=None):
         with self._lock:
             previous = dict(self._quarantine)
             if scopes == "engine":
                 self._quarantine.pop("engine", None)
+                for key in ("engine", *ENGINE_MODULES):
+                    self._clear_epochs[key] += 1
             elif scopes is None or scopes == "all":
                 self._quarantine.clear()
+                for key in self._clear_epochs:
+                    self._clear_epochs[key] += 1
             else:
                 for module in self._scopes(scopes):
                     self._quarantine.pop(module, None)
+                    self._clear_epochs[module] += 1
             changed = self._quarantine != previous
         if changed:
             self._notify_state_changed()

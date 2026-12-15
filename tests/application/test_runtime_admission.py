@@ -311,3 +311,54 @@ def test_can_admit_command_enforces_nested_and_ordinary_rules_without_mutating_o
     assert gate.can_admit_command("stimulation") is True
     assert gate.can_admit_command("actuation") is False
     assert tracked.mutations == before
+
+
+def test_clear_quarantine_unconditionally_advances_epochs_and_rejects_stale_quarantine():
+    gate = RuntimeAdmission()
+    notifications = []
+    gate.add_state_listener(lambda: notifications.append(gate.recovery_status))
+
+    for scope in ("engine", "acquisition", "processing", "stimulation", "actuation"):
+        assert gate.quarantine_epoch(scope) == 0
+
+    with pytest.raises(ValueError, match="Unsupported runtime scope"):
+        gate.quarantine_epoch("unknown")
+
+    # Unconditional advance even when _quarantine is empty.
+    gate.clear_quarantine("processing")
+    assert gate.quarantine_epoch("processing") == 1
+    assert gate.quarantine_epoch("acquisition") == 0
+    assert gate.quarantine_epoch("engine") == 0
+    assert not notifications
+
+    # Stale expected_epoch is rejected with False and no listener notification.
+    assert gate.quarantine("late fault", "processing", expected_epoch=0) is False
+    assert not gate.requires_recovery("processing")
+    assert not notifications
+
+    # Matching expected_epoch succeeds and notifies.
+    assert gate.quarantine("current fault", "processing", expected_epoch=1) is True
+    assert gate.requires_recovery("processing")
+    assert len(notifications) == 1
+
+    # clear_quarantine("engine") advances engine + acquisition + processing, not outputs.
+    gate.clear_quarantine("engine")
+    assert gate.quarantine_epoch("engine") == 1
+    assert gate.quarantine_epoch("acquisition") == 1
+    assert gate.quarantine_epoch("processing") == 2
+    assert gate.quarantine_epoch("stimulation") == 0
+    assert gate.quarantine_epoch("actuation") == 0
+
+    # clear_quarantine("all") and None advance every scope.
+    gate.clear_quarantine("all")
+    assert gate.quarantine_epoch("engine") == 2
+    assert gate.quarantine_epoch("stimulation") == 1
+    assert gate.quarantine_epoch("actuation") == 1
+    gate.clear_quarantine(None)
+    assert gate.quarantine_epoch("engine") == 3
+    assert gate.quarantine_epoch("processing") == 4
+    assert gate.quarantine_epoch("actuation") == 2
+
+    # Multi-scope expected_epoch is rejected explicitly.
+    with pytest.raises(ValueError, match="single quarantine scope"):
+        gate.quarantine("ambiguous", ("stimulation", "actuation"), expected_epoch=1)

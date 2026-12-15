@@ -78,6 +78,7 @@ class ActuationAppService(OutputSession[ActuationProcess]):
 
     @property
     def is_active(self):
+        epoch = self._admission.quarantine_epoch(self.role)
         with self._state_lock:
             if not self._enabled or self._config is None:
                 return False
@@ -85,25 +86,26 @@ class ActuationAppService(OutputSession[ActuationProcess]):
         if managed:
             alive = self.process_alive
             if not alive:
-                self._observe_managed_exit(process_alive=False)
+                self._observe_managed_exit(process_alive=False, expected_epoch=epoch)
             return alive
         return self._accepts_intents()
 
     def status(self, engine_ready):
-        # Read process state outside _state_lock so IPC loop eligibility checks
-        # (_accepts_intents) never block on _process_manager._lifecycle_lock.
-        process_alive = self.process_alive
-        effector = self.current_effector
+        epoch = self._admission.quarantine_epoch(self.role)
         with self._state_lock:
             config = self._config
             enabled = self._enabled
             last_fault = deepcopy(self._last_fault)
             last_state = deepcopy(self._last_state)
+        # Read process state outside _state_lock so IPC loop eligibility checks
+        # (_accepts_intents) never block on _process_manager._lifecycle_lock.
+        process_alive = self.process_alive
+        effector = self.current_effector
         managed = config is not None and config.is_auto_spawn(self.role)
         if managed and enabled and not process_alive:
-            self._observe_managed_exit(process_alive=False)
+            self._observe_managed_exit(process_alive=False, expected_epoch=epoch)
         connected = self.is_connected
-        active = bool(enabled and process_alive) if managed else self._accepts_intents()
+        active = bool(enabled and (process_alive if managed else self._accepts_intents()))
         return {"active": active, "connected": connected,
                 "engine_linked": bool(engine_ready and active and self._admitted_for_status()),
                 "process_alive": process_alive, "effector": effector,

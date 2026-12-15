@@ -365,3 +365,173 @@ async def test_shielded_request_cleans_up_when_cancelled_before_entry_or_timed_o
     assert engine_service.admission.requires_recovery("stimulation")
     with engine_service.admission.transition("stimulation", recovery=True):
         assert engine_service.admission.owns("stimulation")
+
+
+@pytest.mark.asyncio
+async def test_stimulation_startup_status_interleaving_k2_no_false_quarantine(
+    stimulation_service, stimulation_snapshot, engine_service,
+):
+    import threading
+
+    svc = stimulation_service
+    selected = {**stimulation_snapshot, "STIMULATION.auto_spawn": True}
+    start_entered = threading.Event()
+    allow_start_finish = threading.Event()
+    start_completed = threading.Event()
+
+    class RacingManager:
+        current_paradigm = None
+
+        def __init__(self):
+            self._alive = False
+            self._raced = False
+
+        @property
+        def is_alive(self):
+            if not self._raced and start_entered.is_set():
+                self._raced = True
+                # Let start() finish and set _enabled=True while status() holds a stale False reading.
+                allow_start_finish.set()
+                assert start_completed.wait(timeout=2.0)
+                return False
+            return self._alive
+
+        def start(self, **kwargs):
+            start_entered.set()
+            assert allow_start_finish.wait(timeout=2.0)
+            self._alive = True
+
+        def stop(self):
+            self._alive = False
+
+    svc._process_manager = RacingManager()
+
+    async def run_start():
+        await start(svc, selected)
+        start_completed.set()
+
+    start_task = asyncio.create_task(run_start())
+    assert await asyncio.to_thread(start_entered.wait, 2.0)
+
+    mid = await asyncio.to_thread(svc.status, True)
+    await asyncio.wait_for(start_task, timeout=2.0)
+
+    assert mid["process_alive"] is False
+    assert mid["active"] is False
+    assert not engine_service.admission.requires_recovery("stimulation")
+
+    after = svc.status(True)
+    assert after["process_alive"] is True
+    assert after["active"] is True
+    assert not engine_service.admission.requires_recovery("stimulation")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader_name", ["status", "owner_identity", "is_active"])
+async def test_stimulation_stale_exit_across_stop_restart_rejected_by_epoch(
+    stimulation_service, stimulation_snapshot, engine_service, reader_name,
+):
+    import threading
+
+    svc = stimulation_service
+    selected = {**stimulation_snapshot, "STIMULATION.auto_spawn": True}
+    await start(svc, selected)
+
+    # Simulate old child exiting, reader sampling process_alive=False, then pausing before quarantine.
+    svc._process_manager.is_alive = False
+    observed_dead = threading.Event()
+    resume_reader = threading.Event()
+    real_observe = svc._observe_managed_exit
+
+    def paused_observe(*, process_alive: bool, expected_epoch: int | None = None) -> bool:
+        observed_dead.set()
+        assert resume_reader.wait(timeout=2.0)
+        return real_observe(process_alive=process_alive, expected_epoch=expected_epoch)
+
+    svc._observe_managed_exit = paused_observe
+
+    def run_reader():
+        if reader_name == "status":
+            svc.status(True)
+        elif reader_name == "owner_identity":
+            svc.owner_identity()
+        else:
+            _ = svc.is_active
+
+    reader = threading.Thread(target=run_reader, daemon=True)
+    reader.start()
+    try:
+        assert await asyncio.to_thread(observed_dead.wait, 2.0)
+        # Meanwhile stop() clears quarantine (advancing epoch) and a fresh healthy child starts.
+        await svc.stop()
+        await start(svc, selected)
+        assert svc._process_manager.is_alive is True
+        resume_reader.set()
+        await asyncio.to_thread(reader.join, 2.0)
+    finally:
+        resume_reader.set()
+        svc._observe_managed_exit = real_observe
+
+    assert not engine_service.admission.requires_recovery("stimulation")
+    assert svc.is_active is True
+
+
+def test_stimulation_stale_exit_callback_and_peer_fault_after_clear_do_not_quarantine(
+    stimulation_service, stimulation_host, engine_service,
+):
+    svc = stimulation_service
+    svc._command_results = MagicMock()
+    real_quarantine = engine_service.admission.quarantine
+
+    def clear_before_quarantine(reason, scopes=None, *, expected_epoch=None):
+        engine_service.admission.clear_quarantine("stimulation")
+        return real_quarantine(reason, scopes, expected_epoch=expected_epoch)
+
+    engine_service.admission.quarantine = clear_before_quarantine
+    # 1. Stale peer delivery fault
+    svc.on_peer_delivery_fault(Event(EventType.PeerDeliveryFault, {
+        "peer": "stimulation", "channel_id": "current", "reason": "late write error",
+    }))
+    assert not engine_service.admission.requires_recovery("stimulation")
+    svc._command_results.on_peer_delivery_fault.assert_not_called()
+
+    # 2. Stale managed exit callback
+    from omnibci.application.configuration.definitions import PreparedModuleConfig
+    svc._config = PreparedModuleConfig.from_snapshot({
+        "CONFIG.module_revisions": {"stimulation": "a" * 64}, "STIMULATION.auto_spawn": True,
+    })
+    svc._enabled = True
+    svc.on_managed_process_exit()
+    assert not engine_service.admission.requires_recovery("stimulation")
+
+
+@pytest.mark.asyncio
+async def test_delayed_old_managed_exit_listener_cannot_quarantine_replacement_session(
+    stimulation_service, stimulation_snapshot, engine_service,
+):
+    svc = stimulation_service
+    selected = {**stimulation_snapshot, "STIMULATION.auto_spawn": True}
+    registered_listeners = []
+    svc._process_manager.set_exit_listener = registered_listeners.append
+
+    await start(svc, selected)
+    assert len(registered_listeners) == 1
+    old_listener = registered_listeners[0]
+
+    # Stop old session (advancing epoch) and start a healthy replacement session.
+    await svc.stop()
+    await start(svc, selected)
+    assert len(registered_listeners) == 2
+    assert svc.is_active is True
+
+    notifications = []
+    svc.add_state_listener(lambda: notifications.append("changed"))
+    svc._command_results = MagicMock()
+
+    # Delayed watcher callback from the prior child fires AFTER replacement is active.
+    old_listener()
+
+    assert not engine_service.admission.requires_recovery("stimulation")
+    assert svc.is_active is True
+    assert not notifications
+    svc._command_results.notify_state_changed.assert_not_called()

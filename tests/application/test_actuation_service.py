@@ -443,3 +443,206 @@ async def test_actuation_deferred_eligible_rejects_once_stop_transition_begins(
     await asyncio.wait_for(stop_entered.wait(), timeout=1.0)
     release_stop.set()
     await asyncio.wait_for(stop_task, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_actuation_startup_status_interleaving_k2_no_false_quarantine(
+    actuation_service, actuation_host,
+):
+    import asyncio
+    import threading
+
+    owner = actuation_service
+    actuation_host.is_peer_connected.return_value = True
+    start_entered = threading.Event()
+    allow_start_finish = threading.Event()
+    start_completed = threading.Event()
+
+    class RacingManager:
+        current_effector = None
+
+        def __init__(self):
+            self._alive = False
+            self._raced = False
+
+        @property
+        def is_alive(self):
+            if not self._raced and start_entered.is_set():
+                self._raced = True
+                allow_start_finish.set()
+                assert start_completed.wait(timeout=2.0)
+                return False
+            return self._alive
+
+        def start(self, **kwargs):
+            start_entered.set()
+            assert allow_start_finish.wait(timeout=2.0)
+            self._alive = True
+
+        def stop(self):
+            self._alive = False
+
+    # 1. Pre-prepare status() snapshot (config=None, enabled=False) racing with start() completion
+    #    must never mix into active=True, process_alive=False.
+    pre_status_in_alive = threading.Event()
+
+    class PrePrepareManager:
+        current_effector = None
+
+        def __init__(self):
+            self._alive = False
+            self._raced = False
+
+        @property
+        def is_alive(self):
+            if not self._raced:
+                self._raced = True
+                pre_status_in_alive.set()
+                assert start_completed.wait(timeout=2.0)
+                return False
+            return self._alive
+
+        def start(self, **kwargs):
+            self._alive = True
+
+        def stop(self):
+            self._alive = False
+
+    owner._process_manager = PrePrepareManager()
+    pre_status_task = asyncio.create_task(asyncio.to_thread(owner.status, True))
+    assert await asyncio.to_thread(pre_status_in_alive.wait, 2.0)
+    await owner.start(selection(True))
+    start_completed.set()
+    pre_mid = await asyncio.wait_for(pre_status_task, timeout=2.0)
+    assert pre_mid["process_alive"] is False
+    assert pre_mid["active"] is False
+    assert pre_mid["engine_linked"] is False
+    assert not owner._admission.requires_recovery("actuation")
+
+    await owner.stop()
+
+    # 2. Mid-start status() snapshot (config set, enabled=False) racing with start() completion (K2).
+    start_completed.clear()
+    owner._process_manager = RacingManager()
+
+    async def run_start():
+        await owner.start(selection(True))
+        start_completed.set()
+
+    start_task = asyncio.create_task(run_start())
+    assert await asyncio.to_thread(start_entered.wait, 2.0)
+
+    mid = await asyncio.to_thread(owner.status, True)
+    await asyncio.wait_for(start_task, timeout=2.0)
+
+    assert mid["process_alive"] is False
+    assert mid["active"] is False
+    assert mid["engine_linked"] is False
+    assert not owner._admission.requires_recovery("actuation")
+
+    after = owner.status(True)
+    assert after["process_alive"] is True
+    assert after["active"] is True
+    assert not owner._admission.requires_recovery("actuation")
+
+
+@pytest.mark.asyncio
+async def test_actuation_delayed_old_managed_exit_listener_cannot_quarantine_replacement_session(
+    actuation_service, actuation_host,
+):
+    from unittest.mock import MagicMock
+
+    owner = actuation_service
+    actuation_host.is_peer_connected.return_value = True
+    registered_listeners = []
+    owner._process_manager.set_exit_listener = registered_listeners.append
+
+    await owner.start(selection(True))
+    assert len(registered_listeners) == 1
+    old_listener = registered_listeners[0]
+
+    await owner.stop()
+    await owner.start(selection(True))
+    assert len(registered_listeners) == 2
+    assert owner.is_active is True
+
+    notifications = []
+    owner.add_state_listener(lambda: notifications.append("changed"))
+    owner._command_results = MagicMock()
+
+    old_listener()
+
+    assert not owner._admission.requires_recovery("actuation")
+    assert owner.is_active is True
+    assert not notifications
+    owner._command_results.notify_state_changed.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader_name", ["status", "owner_identity", "is_active"])
+async def test_actuation_stale_exit_across_stop_restart_rejected_by_epoch(
+    actuation_service, actuation_host, reader_name,
+):
+    import asyncio
+    import threading
+
+    owner = actuation_service
+    actuation_host.is_peer_connected.return_value = True
+    await owner.start(selection(True))
+
+    owner._process_manager.is_alive = False
+    observed_dead = threading.Event()
+    resume_reader = threading.Event()
+    real_observe = owner._observe_managed_exit
+
+    def paused_observe(*, process_alive: bool, expected_epoch: int | None = None) -> bool:
+        observed_dead.set()
+        assert resume_reader.wait(timeout=2.0)
+        return real_observe(process_alive=process_alive, expected_epoch=expected_epoch)
+
+    owner._observe_managed_exit = paused_observe
+
+    def run_reader():
+        if reader_name == "status":
+            owner.status(True)
+        elif reader_name == "owner_identity":
+            owner.owner_identity()
+        else:
+            _ = owner.is_active
+
+    reader = threading.Thread(target=run_reader, daemon=True)
+    reader.start()
+    try:
+        assert await asyncio.to_thread(observed_dead.wait, 2.0)
+        await owner.stop()
+        await owner.start(selection(True))
+        assert owner._process_manager.is_alive is True
+        resume_reader.set()
+        await asyncio.to_thread(reader.join, 2.0)
+    finally:
+        resume_reader.set()
+        owner._observe_managed_exit = real_observe
+
+    assert not owner._admission.requires_recovery("actuation")
+    assert owner.is_active is True
+
+
+def test_actuation_stale_peer_delivery_fault_after_clear_does_not_quarantine(
+    actuation_service, actuation_host,
+):
+    from unittest.mock import MagicMock
+
+    owner = actuation_service
+    owner._command_results = MagicMock()
+    real_quarantine = owner._admission.quarantine
+
+    def clear_before_quarantine(reason, scopes=None, *, expected_epoch=None):
+        owner._admission.clear_quarantine("actuation")
+        return real_quarantine(reason, scopes, expected_epoch=expected_epoch)
+
+    owner._admission.quarantine = clear_before_quarantine
+    owner.on_peer_delivery_fault(Event(EventType.PeerDeliveryFault, {
+        "peer": "actuation", "channel_id": "current", "reason": "stale link write error",
+    }))
+    assert not owner._admission.requires_recovery("actuation")
+    owner._command_results.on_peer_delivery_fault.assert_not_called()
