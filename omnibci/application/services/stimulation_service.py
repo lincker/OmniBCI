@@ -108,6 +108,8 @@ class StimulationAppService(OutputSession[StimulationProcess]):
                         return
                     if not self._host.is_peer_ready(STIMULATION_PEER):
                         await self._host.ensure_peer_ready(STIMULATION_PEER, config.to_dict())
+                    if self._command_results is None:
+                        raise RuntimeError("No Stimulation command broker is configured")
                     await self._command_results.request(EventType.StopStimulation)
                     self._stop_confirmed = True
                 await self._host.close_peer(STIMULATION_PEER)
@@ -126,6 +128,9 @@ class StimulationAppService(OutputSession[StimulationProcess]):
         entered = False
         try:
             reservation = self._admission.reserve_command(STIMULATION_PEER)
+            command_results = self._command_results
+            if command_results is None:
+                raise RuntimeError("No Stimulation command broker is configured")
             if not self.is_active or not self.is_connected:
                 raise RuntimeError("Start stimulation before starting a trial" if event_type == EventType.StartStimTrial
                                    else "Start stimulation before sending a command")
@@ -136,7 +141,7 @@ class StimulationAppService(OutputSession[StimulationProcess]):
                 try:
                     with self._admission.command(STIMULATION_PEER, reservation=reservation):
                         try:
-                            return await self._command_results.request(event_type, payload)
+                            return await command_results.request(event_type, payload)
                         except (CommandTimeoutError, CommandDeliveryError) as exc:
                             if isinstance(exc, CommandTimeoutError) or exc.execution_unknown:
                                 self._admission.quarantine(str(exc), STIMULATION_PEER)

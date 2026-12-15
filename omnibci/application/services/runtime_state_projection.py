@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import asdict
 import inspect
@@ -75,6 +76,7 @@ class RuntimeStateProjection:
     def _read_signal_setup(self, acq_observation):
         read_fn = self._signal_setup.read
         if acq_observation is not None:
+            params: Mapping[str, inspect.Parameter]
             try:
                 params = inspect.signature(read_fn).parameters
             except (TypeError, ValueError):

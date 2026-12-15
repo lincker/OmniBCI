@@ -86,6 +86,7 @@ markers = [
 # ============================================================================
 [tool.mypy]
 python_version = "3.14"
+check_untyped_defs = true
 show_error_codes = true
 warn_unused_ignores = true
 warn_redundant_casts = true

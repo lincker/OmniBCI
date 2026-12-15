@@ -262,8 +262,9 @@ class OutputSession(ABC, Generic[Process]):
         if not self._host.is_current_peer_channel(self.role, fault.get("channel_id")):
             return
         if self._admission.quarantine(fault["reason"], self.role, expected_epoch=epoch):
-            if self._command_results is not None:
-                self._command_results.on_peer_delivery_fault(event)
+            on_fault = getattr(self._command_results, "on_peer_delivery_fault", None)
+            if callable(on_fault):
+                on_fault(event)
             self._notify_state_changed()
 
     @property

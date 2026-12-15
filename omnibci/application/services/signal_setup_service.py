@@ -245,7 +245,7 @@ class SignalSetupService:
                 "acquisition_descriptor": metadata, "source_error": source_error,
                 "accepted_input": accepted_input,
                 "active_input": active_input,
-                "readiness": {"ready": ready, "receipt": receipt.to_dict() if ready else None}}
+                "readiness": {"ready": ready, "receipt": receipt.to_dict() if ready and receipt is not None else None}}
 
     def _profile(self, binding):
         if binding and binding.get("profile_id"):

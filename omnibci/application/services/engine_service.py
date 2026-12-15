@@ -433,11 +433,12 @@ class NeuroEngineService(EnginePort):
         await self._owned_lifecycle("stop", module, stop)
 
     async def start_module_for_configuration(self, module, snapshot):
+        engine = self._engine
         if (not self._admission.is_transition_owner or not self._admission.owns(module)
-                or not self.is_engine_ready):
+                or not self.is_engine_ready or engine is None):
             raise RuntimeError("A running transition must own module startup")
         config = PreparedModuleConfig.from_snapshot(snapshot)
-        await self._engine.start_module(module, config.to_dict())
+        await engine.start_module(module, config.to_dict())
         if module == "processing" and self._signal_setup is not None:
             self._signal_setup.reset()
         self._notify_state_changed(module)
@@ -445,7 +446,10 @@ class NeuroEngineService(EnginePort):
     async def stop_module_for_configuration(self, module):
         if not self._admission.is_transition_owner or not self._admission.owns(module):
             raise RuntimeError("A runtime transition must own module shutdown")
-        await self._engine.stop_module(module)
+        engine = self._engine
+        if engine is None:
+            raise RuntimeError("NeuroEngine is not initialised")
+        await engine.stop_module(module)
         self._notify_command_waiters(module)
         if module == "acquisition" and self._acquisition is not None:
             self._acquisition.reset()
