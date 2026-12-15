@@ -49,14 +49,29 @@ export function createDesktopHost(getBridge: () => DesktopApi | undefined = desk
       const owner = currentConnection()?.id;
       if (!bridge || !owner) throw new Error("No server connection selected.");
       let closed = false;
-      const unsubscribe = bridge.subscribeResults(owner, (event) => {
-        if (!closed && currentConnection()?.id === owner) listener(event);
+      let unsubscribed = false;
+      let unsubscribe: (() => void) | undefined;
+      const release = () => {
+        if (unsubscribed || !unsubscribe) return;
+        unsubscribed = true;
+        unsubscribe();
+      };
+      unsubscribe = bridge.subscribeResults(owner, (event) => {
+        if (closed) return;
+        if (event.type === "closed") {
+          closed = true;
+          release();
+          if (currentConnection()?.id === owner) listener(event);
+          return;
+        }
+        if (currentConnection()?.id === owner) listener(event);
       });
+      if (closed) release();
       return {
         close: () => {
           if (closed) return;
           closed = true;
-          unsubscribe();
+          release();
           listener({ type: "closed" });
         },
       };

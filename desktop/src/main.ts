@@ -5,7 +5,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { ServerConnection, serverOrigin, handleApiRequest } from "./connection.js";
 import { LocalServer, type ControlResult } from "./local-server.js";
-import type { ConnectionTarget } from "@omnibci/web/platform/contracts";
+import type { ConnectionTarget, ResultsEvent } from "@omnibci/web/platform/contracts";
 import { desktopText } from "./i18n.js";
 
 protocol.registerSchemesAsPrivileged([{ scheme: "app", privileges: { standard: true, secure: true, supportFetchAPI: true } }]);
@@ -16,7 +16,7 @@ if (process.env.OMNIBCI_DESKTOP_USER_DATA) {
 }
 
 const connection = new ServerConnection((url, init) => net.fetch(url, init));
-const subscriptions = new Map<string, () => void>();
+const subscriptions = new Map<string, { stop: () => void }>();
 let window: BrowserWindow;
 let server: LocalServer | undefined;
 let quitAllowed = false;
@@ -48,9 +48,21 @@ async function exclusive<T>(action: () => Promise<T>): Promise<T> {
   try { return await action(); } finally { transition = false; }
 }
 
+function sendResultsEvent(subscription: string, event: ResultsEvent): void {
+  try {
+    if (window && !window.isDestroyed()) {
+      window.webContents.send("results:event", { subscription, event });
+    }
+  } catch { /* Ignore sends to a destroyed or unavailable renderer. */ }
+}
+
 function clearSubscriptions(): void {
-  for (const stop of subscriptions.values()) stop();
+  const entries = Array.from(subscriptions.entries());
   subscriptions.clear();
+  for (const [id, entry] of entries) {
+    entry.stop();
+    sendResultsEvent(id, { type: "closed" });
+  }
 }
 
 async function awaitStop(operation: Promise<ControlResult | void>, owned: LocalServer): Promise<ControlResult | void> {
@@ -258,16 +270,41 @@ async function start(): Promise<void> {
   ipcMain.on("results:subscribe", (event, value) => {
     try {
       trusted(event);
-      if (typeof value?.subscription !== "string" || value.subscription.length > 64 || value.connectionId !== connection.info.id) return;
-      subscriptions.get(value.subscription)?.();
-      if (subscriptions.size >= 8) return;
-      subscriptions.set(value.subscription, connection.subscribe(value.connectionId, result => {
-        if (!window.isDestroyed()) window.webContents.send("results:event", { subscription: value.subscription, event: result });
-      }));
+      if (typeof value?.subscription !== "string" || value.subscription.length > 64) return;
+      const id = value.subscription;
+      const existing = subscriptions.get(id);
+      if (existing) {
+        subscriptions.delete(id);
+        existing.stop();
+      }
+      if (value.connectionId !== connection.info.id
+        || connection.info.status === "stopping"
+        || subscriptions.size >= 8) {
+        sendResultsEvent(id, { type: "closed" });
+        return;
+      }
+      const entry = { stop: () => {} };
+      subscriptions.set(id, entry);
+      try {
+        entry.stop = connection.subscribe(value.connectionId, result => {
+          if (subscriptions.get(id) !== entry) return;
+          if (result.type === "closed") subscriptions.delete(id);
+          sendResultsEvent(id, result);
+        });
+      } catch {
+        if (subscriptions.get(id) === entry) subscriptions.delete(id);
+        sendResultsEvent(id, { type: "closed" });
+      }
     } catch { /* Reject untrusted sender. */ }
   });
   ipcMain.on("results:unsubscribe", (event, value) => {
-    try { trusted(event); subscriptions.get(value)?.(); subscriptions.delete(value); } catch { /* Reject untrusted sender. */ }
+    try {
+      trusted(event);
+      const existing = subscriptions.get(value);
+      if (!existing) return;
+      subscriptions.delete(value);
+      existing.stop();
+    } catch { /* Reject untrusted sender. */ }
   });
   window.once("ready-to-show", () => window.show());
   await window.loadURL(devOrigin ? process.env.OMNIBCI_DESKTOP_DEV_URL! : "app://omnibci/");

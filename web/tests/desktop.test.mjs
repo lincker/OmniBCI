@@ -122,6 +122,38 @@ test("desktop results subscriptions suppress old connection events and close onc
   assert.equal(unsubscribed, 1);
 });
 
+test("desktop results subscription unsubscribes on closed even after connection switch", () => {
+  let deliver;
+  let unsubscribed = 0;
+  window.omnibciDesktop.subscribeResults = (id, listener) => {
+    assert.equal(id, "server-A"); deliver = listener;
+    return () => { unsubscribed += 1; };
+  };
+  const events = [];
+  const socket = openResultsSocket((event) => events.push(event));
+  deliver({ type: "open" });
+  desktop.setDesktopConnection(ready("server-B"));
+  deliver({ type: "closed" });
+  assert.equal(unsubscribed, 1);
+  assert.deepEqual(events, [{ type: "open" }]);
+  socket.close();
+  assert.equal(unsubscribed, 1);
+});
+
+test("desktop results subscription releases synchronously closed bridge subscriptions once", () => {
+  let unsubscribed = 0;
+  window.omnibciDesktop.subscribeResults = (_id, listener) => {
+    listener({ type: "closed" });
+    return () => { unsubscribed += 1; };
+  };
+  const events = [];
+  const socket = openResultsSocket((event) => events.push(event));
+  assert.deepEqual(events, [{ type: "closed" }]);
+  assert.equal(unsubscribed, 1);
+  socket.close();
+  assert.equal(unsubscribed, 1);
+});
+
 test("file fields offer native selection according to the connected Server capability", () => {
   const schema = { type: "object", required: ["path"], properties: {
     path: { type: "string", default: "", format: "path", "x-scope": "machine" },
