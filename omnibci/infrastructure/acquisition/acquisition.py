@@ -212,7 +212,11 @@ class AcquisitionRuntime:
     async def shutdown(self) -> None:
         logger.info('Acquisition shutting down')
         self.preview.finish("engine_stopped")
-        await self._on_disconnect()
+        try:
+            await self._on_disconnect()
+        except Exception:
+            logger.exception("Acquisition failed to disconnect source during shutdown")
+            raise
 
     def _stop_requested(self) -> bool:
         return self.should_exit or (self._stop_event is not None and self._stop_event.is_set())

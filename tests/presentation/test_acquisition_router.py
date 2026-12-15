@@ -66,31 +66,131 @@ class TestAcquisitionConnect:
         assert mock_engine.signal_processing_worker.is_alive()
 
     def test_disconnect_recovers_an_already_exited_acquisition(
-        self, api_client, engine_service, mock_engine,
+        self, api_client, engine_service, acquisition_service, mock_engine,
     ):
+        from omnibci.application.events import AcquisitionSnapshot
+        from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
+        from omnibci.shared.events import Event, EventType
+
         mock_engine.acquisition_worker.is_alive.return_value = False
+        acquisition_service.on_acquisition_state(
+            Event(EventType.AcquisitionState, AcquisitionSnapshot(True, True, "conn-exited"))
+        )
         engine_service.admission.quarantine("source exited", "acquisition")
         response = api_client.post("/api/v1/acquisition/disconnect")
         assert response.status_code == 200
         assert not engine_service.admission.requires_recovery("acquisition")
         mock_engine.stop_module.assert_awaited_once_with("acquisition")
+        status = acquisition_service.handle_get_status(GetAcquisitionStatusQuery())
+        assert status.connected is False and status.streaming is False
 
-    def test_disconnect_failure_still_releases_acquisition_worker(
-        self, api_client, acquisition_service, mock_engine,
+    def test_disconnect_while_streaming_drains_before_stopping_worker(
+        self, api_client, engine_service, acquisition_service, mock_engine,
     ):
         from omnibci.application.events import AcquisitionSnapshot
         from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
         from omnibci.shared.events import Event, EventType
 
         mock_engine.acquisition_worker.is_alive.return_value = True
+        mock_engine.signal_processing_worker.is_alive.return_value = True
         acquisition_service.on_acquisition_state(
-            Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-fail"))
+            Event(EventType.AcquisitionState, AcquisitionSnapshot(True, True, "conn-stream"))
         )
-        acquisition_service.handle_disconnect = AsyncMock(side_effect=_rejected("DisconnectDataProvider"))
+        order = []
+        original_drain = acquisition_service.handle_stop_and_drain
+        original_stop = mock_engine.stop_module.side_effect
+
+        async def record_drain(*args, **kwargs):
+            order.append("drain")
+            return await original_drain(*args, **kwargs)
+
+        async def record_stop(module):
+            order.append(f"stop:{module}")
+            await original_stop(module)
+
+        acquisition_service.handle_stop_and_drain = AsyncMock(side_effect=record_drain)
+        mock_engine.stop_module.side_effect = record_stop
+
         response = api_client.post("/api/v1/acquisition/disconnect")
-        assert response.status_code == 409
+        assert response.status_code == 200
+        assert order == ["drain", "stop:acquisition"]
+        status = acquisition_service.handle_get_status(GetAcquisitionStatusQuery())
+        assert status.connected is False and status.streaming is False
+        assert not engine_service.admission.requires_recovery("acquisition")
+        assert not engine_service.admission.requires_recovery("processing")
+
+    @pytest.mark.parametrize("processing_running", [True, False])
+    @pytest.mark.parametrize("failure", [
+        _rejected("StopAndDrain"),
+        CommandTimeoutError("cmd-timeout", "StopAndDrain", 1.0),
+        CommandExecutionError(CommandResult(
+            command_id="cmd-dead",
+            command="StopAndDrain",
+            ok=False,
+            message="acquisition worker stopped before confirmation",
+            error_code="MODULE_STOPPED",
+            failure_kind=CommandFailureKind.EXECUTION_FAILED,
+        )),
+    ])
+    def test_disconnect_drain_failure_returns_200_and_quarantines_only_running_processing(
+        self, api_client, engine_service, acquisition_service, mock_engine, processing_running, failure,
+    ):
+        from omnibci.application.events import AcquisitionSnapshot
+        from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
+        from omnibci.shared.events import Event, EventType
+
+        mock_engine.acquisition_worker.is_alive.return_value = True
+        mock_engine.signal_processing_worker.is_alive.return_value = processing_running
+        acquisition_service.on_acquisition_state(
+            Event(EventType.AcquisitionState, AcquisitionSnapshot(True, True, "conn-fail"))
+        )
+        acquisition_service.handle_stop_and_drain = AsyncMock(side_effect=failure)
+
+        response = api_client.post("/api/v1/acquisition/disconnect")
+        assert response.status_code == 200
         mock_engine.stop_module.assert_awaited_once_with("acquisition")
-        assert not acquisition_service.handle_get_status(GetAcquisitionStatusQuery()).connected
+        status = acquisition_service.handle_get_status(GetAcquisitionStatusQuery())
+        assert status.connected is False and status.streaming is False
+        assert not engine_service.admission.requires_recovery("acquisition")
+        assert engine_service.admission.requires_recovery("processing") is processing_running
+
+    def test_disconnect_worker_stop_failure_returns_503(
+        self, api_client, engine_service, acquisition_service, mock_engine,
+    ):
+        from omnibci.application.events import AcquisitionSnapshot
+        from omnibci.shared.events import Event, EventType
+
+        mock_engine.acquisition_worker.is_alive.return_value = True
+        acquisition_service.on_acquisition_state(
+            Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-stuck"))
+        )
+        mock_engine.stop_module.side_effect = RuntimeError("acquisition worker did not stop")
+
+        response = api_client.post("/api/v1/acquisition/disconnect")
+        assert response.status_code == 503
+        assert engine_service.admission.requires_recovery("acquisition")
+
+    def test_disconnect_when_engine_not_ready_clears_projection_and_recovery(
+        self, api_client, engine_service, acquisition_service, mock_engine,
+    ):
+        from omnibci.application.events import AcquisitionSnapshot
+        from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
+        from omnibci.shared.events import Event, EventType
+
+        engine_service._running = False
+        engine_service._accepting_commands = False
+        engine_service._restart_blocked = False
+        acquisition_service.on_acquisition_state(
+            Event(EventType.AcquisitionState, AcquisitionSnapshot(True, True, "conn-stale"))
+        )
+        engine_service.admission.quarantine("stale failure", "acquisition")
+
+        response = api_client.post("/api/v1/acquisition/disconnect")
+        assert response.status_code == 200
+        mock_engine.stop_module.assert_not_awaited()
+        status = acquisition_service.handle_get_status(GetAcquisitionStatusQuery())
+        assert status.connected is False and status.streaming is False
+        assert not engine_service.admission.requires_recovery("acquisition")
 
 
 class TestAcquisitionStream:

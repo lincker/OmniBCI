@@ -21,10 +21,7 @@ from omnibci.presentation.schemas.acquisition import (
     StartAcquisitionPreviewRequest,
     StartReadingRequest,
 )
-from omnibci.application.commands.acquisition_commands import (
-    DisconnectDataProviderCommand,
-    StopStreamCommand,
-)
+from omnibci.application.commands.acquisition_commands import StopStreamCommand
 from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
 from omnibci.application.services.acquisition_service import AcquisitionAppService
 from omnibci.application.services.engine_service import NeuroEngineService
@@ -50,15 +47,9 @@ async def connect(body: ModuleActionRequest, runtime=Depends(get_runtime_configu
     responses=COMMAND_EXECUTION_RESPONSES,
     summary="Disconnect data source and wait for execution",
 )
-async def disconnect(svc: AcquisitionAppService = Depends(get_acquisition_service),
-                     engine: NeuroEngineService = Depends(get_engine_service)):
+async def disconnect(engine: NeuroEngineService = Depends(get_engine_service)):
     with command_errors():
-        try:
-            if engine.is_module_running("acquisition"):
-                await svc.handle_disconnect(DisconnectDataProviderCommand())
-        finally:
-            await engine.stop_module("acquisition")
-            svc.reset()
+        await engine.stop_module("acquisition")
         return ApiResponse(message="Data provider disconnected")
 
 

@@ -65,6 +65,23 @@ class TestEngineStop:
             assert resp.status_code == 200
             mock_stop.assert_awaited_once()
 
+    def test_stop_early_return_clears_stale_acquisition_projection(
+        self, api_client, engine_service, acquisition_service,
+    ):
+        from omnibci.application.events import AcquisitionSnapshot
+        from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
+        from omnibci.shared.events import Event, EventType
+
+        engine_service._running = False
+        engine_service._restart_blocked = False
+        acquisition_service.on_acquisition_state(
+            Event(EventType.AcquisitionState, AcquisitionSnapshot(True, True, "conn-stale"))
+        )
+        resp = api_client.post("/api/v1/engine/stop")
+        assert resp.status_code == 200
+        status = acquisition_service.handle_get_status(GetAcquisitionStatusQuery())
+        assert status.connected is False and status.streaming is False
+
 
 @pytest.mark.parametrize("path", [
     "/api/v1/engine/modules/processing/start",

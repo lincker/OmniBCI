@@ -11,11 +11,6 @@ class ConnectDataProviderCommand:
 
 
 @dataclass(frozen=True)
-class DisconnectDataProviderCommand:
-    """Disconnect from the current data source."""
-
-
-@dataclass(frozen=True)
 class StartStreamCommand:
     """Begin streaming EEG data from the connected source."""
 

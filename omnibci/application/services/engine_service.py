@@ -391,16 +391,21 @@ class NeuroEngineService(EnginePort):
             if not self.is_engine_ready:
                 if self._running or self._restart_blocked:
                     raise RuntimeError("Stop the unavailable engine to release its module resources")
+                if module == "acquisition" and self._acquisition is not None:
+                    self._acquisition.reset()
                 return
             boundary_error = None
+            quarantine_processing = module == "processing"
             try:
                 if module == "processing" and self._signal_setup is not None:
                     await self._signal_setup.detach()
                 if module == "acquisition" and self._acquisition is not None and self.is_module_running(module):
+                    quarantine_processing = self.is_module_running("processing")
                     await self._acquisition.handle_stop_and_drain()
             except Exception as exc:
                 boundary_error = exc
-                self._admission.quarantine(str(exc), "processing")
+                if quarantine_processing:
+                    self._admission.quarantine(str(exc), "processing")
             try:
                 await self.stop_module_for_configuration(module)
             except Exception as exc:
@@ -468,11 +473,15 @@ class NeuroEngineService(EnginePort):
     async def _stop_engine_locked(self, cmd: StopEngineCommand) -> None:
         # Stop admission excludes new commands while the owned cleanup still
         # drains acquisition before disposing the graph.
-        if self._engine is None:
-            return
-        if not self._running and not self._restart_blocked and (
-            self._engine_thread is None or not self._engine_thread.is_alive()
+        if self._engine is None or (
+            not self._running
+            and not self._restart_blocked
+            and (self._engine_thread is None or not self._engine_thread.is_alive())
         ):
+            if self._acquisition is not None:
+                self._acquisition.reset()
+            if self._signal_setup is not None:
+                self._signal_setup.reset()
             return
         if self._acquisition is not None and self.is_module_running("acquisition"):
             try:
@@ -512,11 +521,11 @@ class NeuroEngineService(EnginePort):
             )
         self._needs_rebuild = True
         self._restart_blocked = False
-        self._admission.clear_quarantine(("acquisition", "processing"))
         if self._acquisition is not None:
             self._acquisition.reset()
         if self._signal_setup is not None:
             self._signal_setup.reset()
+        self._admission.clear_quarantine(("acquisition", "processing"))
         self._notify_state_changed(None)
         logger.info("NeuroEngine stopped")
 

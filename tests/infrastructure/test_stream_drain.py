@@ -651,3 +651,74 @@ async def test_flush_processing_queue_emits_sentinel_barrier_on_saturated_queue(
     assert popped[1].command == "FlushProcessingQueue"
     assert popped[1].command_id == "flush-123"
     assert not [event for event in bus.events if event.type is EventType.ProcessingInputFault]
+
+
+@pytest.mark.asyncio
+async def test_disconnect_stop_module_drains_tail_epoch_before_stopping_worker():
+    from omnibci.application.services.engine_service import NeuroEngineService
+
+    event_bus = EventBus(queue.Queue())
+    data = DataManager(queue.Queue())
+    processor = _processor(decoder=_Decoder(delay=0.1), bus=event_bus, data=data)
+    acquisition = AcquisitionRuntime(
+        _Source(), queue.Queue(), data, event_bus,
+        source_id="test-source",
+        generation="generation-1", acquisition_revision="revision-1", engine_revision="engine",
+    )
+    acquisition._connected = acquisition._streaming = True
+    acquisition._last_sequence = 1
+    acquisition._last_processing_sequence = 1
+    data.put_data(_chunk(0, start=True))
+    data.put_data(_chunk(1))
+
+    events_order = []
+    outcomes = []
+
+    graph = MagicMock()
+    graph.dispatch.side_effect = event_bus.put_event
+    graph.acquisition_worker.is_alive.return_value = True
+    graph.signal_processing_worker.is_alive.return_value = True
+    graph.is_module_running.side_effect = lambda m: (
+        graph.acquisition_worker.is_alive() if m == "acquisition" else graph.signal_processing_worker.is_alive()
+    )
+
+    async def stop_worker(module):
+        events_order.append(("stop_worker", module, len(outcomes)))
+        graph.acquisition_worker.is_alive.return_value = False
+
+    graph.stop_module = AsyncMock(side_effect=stop_worker)
+
+    engine = NeuroEngineService(engine_factory=lambda _snapshot: graph)
+    engine._engine = graph
+    engine._running = engine._accepting_commands = True
+    engine._engine_thread = MagicMock()
+    engine._engine_thread.is_alive.return_value = True
+    broker = CommandResultBroker(engine, timeout_s=3, admission=engine.admission)
+    acq_service = AcquisitionAppService(broker, admission=engine.admission)
+    engine._acquisition = acq_service
+
+    event_bus.register_event_listener(EventType.CommandResult, broker.on_result)
+
+    def on_trial(event):
+        outcomes.append(event.data)
+        events_order.append(("trial", len(outcomes)))
+
+    event_bus.register_event_listener(EventType.TrialCompleted, on_trial)
+
+    async def on_stop_and_drain(event):
+        events_order.append(("stop_and_drain",))
+        await acquisition.execute((AcquisitionCommand.stop_and_drain, event.data))
+
+    event_bus.register_event_listener(EventType.StopAndDrain, on_stop_and_drain)
+    await event_bus.start()
+    processing_task = asyncio.create_task(processor.serve())
+    try:
+        await engine.stop_module("acquisition")
+        assert len(outcomes) == 1
+        assert events_order == [("stop_and_drain",), ("trial", 1), ("stop_worker", "acquisition", 1)]
+        assert not engine.admission.requires_recovery("processing")
+        assert not engine.admission.requires_recovery("acquisition")
+    finally:
+        processor._should_stop = True
+        await processing_task
+        await event_bus.stop()

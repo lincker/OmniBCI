@@ -1528,3 +1528,131 @@ async def test_processing_stop_drains_abandoned_queue_and_blocks_dirty_restart(r
     graph.processing_queue_dirty = False
     await service.stop_module("processing")
     assert not service.admission.requires_recovery("processing")
+
+
+@pytest.mark.asyncio
+async def test_acquisition_stop_drains_then_stops_and_resets_before_clearing_quarantine(running_modules):
+    engine, graph, acquisition, _, _, calls = running_modules
+    graph.acquisition_worker.is_alive.return_value = True
+    graph.signal_processing_worker.is_alive.return_value = True
+    engine.admission.quarantine("previous source fault", "acquisition")
+
+    def on_reset():
+        assert engine.admission.is_transition_owner
+        assert engine.admission.owns("acquisition")
+        assert engine.admission.requires_recovery("acquisition")
+        calls.append("reset acquisition")
+
+    acquisition.reset.side_effect = on_reset
+    original_clear = engine.admission.clear_quarantine
+
+    def track_clear(scopes=None):
+        calls.append(f"clear:{scopes}")
+        return original_clear(scopes)
+
+    engine.admission.clear_quarantine = track_clear
+
+    await engine.stop_module("acquisition")
+
+    assert calls == ["drain", "stop acquisition", "reset acquisition", "clear:acquisition"]
+    assert not engine.admission.requires_recovery("acquisition")
+    assert not engine.admission.requires_recovery("processing")
+
+
+@pytest.mark.asyncio
+async def test_acquisition_stop_drain_failure_does_not_quarantine_stopped_processing(running_modules):
+    engine, graph, acquisition, _, _, calls = running_modules
+    graph.acquisition_worker.is_alive.return_value = True
+    graph.signal_processing_worker.is_alive.return_value = False
+    acquisition.handle_stop_and_drain.side_effect = CommandTimeoutError("drain", "StopAndDrain", 0.01)
+
+    await engine.stop_module("acquisition")
+
+    assert calls == ["stop acquisition"]
+    acquisition.reset.assert_called_once()
+    assert not engine.admission.requires_recovery("processing")
+    assert not engine.admission.requires_recovery("acquisition")
+
+
+@pytest.mark.asyncio
+async def test_acquisition_stop_when_engine_not_ready_resets_before_clearing_quarantine(running_modules):
+    engine, graph, acquisition, _, _, calls = running_modules
+    engine._running = False
+    engine._accepting_commands = False
+    engine._restart_blocked = False
+    engine.admission.quarantine("stale fault", "acquisition")
+
+    def on_reset():
+        assert engine.admission.is_transition_owner
+        assert engine.admission.owns("acquisition")
+        assert engine.admission.requires_recovery("acquisition")
+        calls.append("reset acquisition")
+
+    acquisition.reset.side_effect = on_reset
+    await engine.stop_module("acquisition")
+
+    assert calls == ["reset acquisition"]
+    graph.stop_module.assert_not_awaited()
+    assert not engine.admission.requires_recovery("acquisition")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_none", [True, False])
+async def test_engine_stop_early_return_resets_projections_before_clearing_quarantine(running_modules, engine_none):
+    engine, _, acquisition, _, signal, calls = running_modules
+    if engine_none:
+        engine._engine = None
+    else:
+        engine._running = False
+        engine._restart_blocked = False
+        engine._engine_thread = None
+    engine.admission.quarantine("stale fault", "engine")
+
+    def mark(name):
+        def _reset():
+            assert engine.admission.is_transition_owner
+            assert engine.admission.owns("engine")
+            assert engine.admission.requires_recovery("engine")
+            calls.append(name)
+        return _reset
+
+    acquisition.reset.side_effect = mark("reset acquisition")
+    signal.reset.side_effect = mark("reset signal")
+
+    await engine.handle_stop_engine(StopEngineCommand())
+
+    assert calls == ["reset acquisition", "reset signal"]
+    assert not engine.admission.requires_recovery("engine")
+
+
+@pytest.mark.asyncio
+async def test_engine_stop_normal_shutdown_resets_before_clearing_quarantine(running_modules):
+    engine, _, acquisition, _, signal, calls = running_modules
+    engine._engine_thread.join.side_effect = lambda _: setattr(engine._engine_thread.is_alive, "return_value", False)
+    engine.admission.quarantine("acq fault", "acquisition")
+    engine.admission.quarantine("proc fault", "processing")
+
+    acquisition.reset.side_effect = lambda: calls.append(
+        ("reset acquisition", engine.admission.requires_recovery("acquisition"))
+    )
+    signal.reset.side_effect = lambda: calls.append(
+        ("reset signal", engine.admission.requires_recovery("processing"))
+    )
+    original_clear = engine.admission.clear_quarantine
+
+    def track_clear(scopes=None):
+        calls.append(("clear", scopes))
+        return original_clear(scopes)
+
+    engine.admission.clear_quarantine = track_clear
+
+    await engine.handle_stop_engine(StopEngineCommand())
+
+    assert calls == [
+        ("reset acquisition", True),
+        ("reset signal", True),
+        ("clear", ("acquisition", "processing")),
+        ("clear", "engine"),
+    ]
+    assert not engine.admission.requires_recovery("acquisition")
+    assert not engine.admission.requires_recovery("processing")

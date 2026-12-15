@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, MagicMock, call
 
 from omnibci.application.commands.acquisition_commands import (
     ConnectDataProviderCommand,
-    DisconnectDataProviderCommand,
     StartStreamCommand,
     StopStreamCommand,
 )
@@ -47,12 +46,6 @@ class TestAcquisitionConnect:
         # AcquisitionState events (on_acquisition_state) move the flags.
         await acquisition_service.handle_connect(ConnectDataProviderCommand())
         assert acquisition_service.handle_get_status(GetAcquisitionStatusQuery()).connected is False
-
-    @pytest.mark.asyncio
-    async def test_disconnect_dispatches_event(self, acquisition_service, mock_engine):
-        await acquisition_service.handle_disconnect(DisconnectDataProviderCommand())
-        event = mock_engine.dispatch.call_args[0][0]
-        assert event.type == EventType.DisconnectDataProvider
 
 
 class TestAcquisitionStream:
@@ -284,11 +277,20 @@ async def test_cached_signal_metadata_belongs_to_the_running_acquisition_binding
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalidation", ["disconnect", "reset", "worker-disconnect", "failed-read"])
-async def test_raw_and_signal_metadata_are_cleared_with_the_connection(invalidation):
+async def test_raw_and_signal_metadata_are_cleared_with_the_connection(
+    invalidation, engine_service, mock_engine,
+):
     service, executor, _, binding, _, _ = _metadata_service()
     await service.get_metadata()
     if invalidation == "disconnect":
-        await service.handle_disconnect(DisconnectDataProviderCommand())
+        service._admission = engine_service.admission
+        engine_service._acquisition = service
+        mock_engine.acquisition_worker.is_alive.return_value = True
+        executor.request.return_value = CommandResult(
+            "drain", "StopAndDrain", True,
+            data=StreamDrainReceipt(None, None, -1, 0, False).to_dict(),
+        )
+        await engine_service.stop_module("acquisition")
     elif invalidation == "reset":
         service.reset()
     elif invalidation == "worker-disconnect":
@@ -792,59 +794,6 @@ async def test_descriptor_lookup_returns_independent_copy_for_owning_binding_and
     assert service.cached_descriptor == deepcopy(metadata)
     assert service.cached_descriptor_for(binding.to_dict()) == deepcopy(metadata)
     assert service.cached_descriptor_for(replace(binding, parameters={"sample_rate": 1000}).to_dict()) is None
-
-
-@pytest.mark.asyncio
-async def test_async_disconnect_clears_metadata_before_dispatch_and_accepts_worker_disconnect():
-    service, executor, admission, binding, _, _, calls = _async_acquisition_harness()
-    notifications = []
-    service.add_state_listener(lambda: notifications.append(service.handle_get_status(GetAcquisitionStatusQuery())))
-
-    service.on_acquisition_state(
-        Event(EventType.AcquisitionState, AcquisitionSnapshot(True, False, "conn-1"))
-    )
-    await service.get_descriptor(refresh=True)
-    assert service.cached_descriptor_for(binding.to_dict()) is not None
-    service.on_acquisition_state(
-        Event(EventType.AcquisitionState, AcquisitionSnapshot(True, True, "conn-1"))
-    )
-    assert service.cached_descriptor_for(binding.to_dict()) is not None
-
-    observed_during_disconnect = {}
-
-    def on_command(event_type, payload, timeout_s):
-        if event_type is EventType.DisconnectDataProvider:
-            observed_during_disconnect["transition_owner"] = admission.is_transition_owner
-            observed_during_disconnect["owns_acquisition"] = admission.owns("acquisition")
-            observed_during_disconnect["descriptor"] = service.cached_descriptor_for(binding.to_dict())
-            observed_during_disconnect["metadata_available"] = (
-                service.handle_get_status(GetAcquisitionStatusQuery()).metadata_available
-            )
-            service.on_acquisition_state(
-                Event(EventType.AcquisitionState, AcquisitionSnapshot(False, False))
-            )
-        return None
-
-    executor.on_command = on_command
-    notifications.clear()
-
-    await service.handle_disconnect(DisconnectDataProviderCommand())
-
-    assert calls[-1][0] is EventType.DisconnectDataProvider
-    assert observed_during_disconnect == {
-        "transition_owner": True,
-        "owns_acquisition": True,
-        "descriptor": None,
-        "metadata_available": False,
-    }
-    status = service.handle_get_status(GetAcquisitionStatusQuery())
-    assert status.connected is False
-    assert status.streaming is False
-    assert status.connection_id is None
-    assert status.metadata_available is False
-    assert service.cached_descriptor is None
-    assert service.cached_descriptor_for(binding.to_dict()) is None
-    assert notifications and notifications[-1].connected is False
 
 
 @pytest.mark.asyncio
