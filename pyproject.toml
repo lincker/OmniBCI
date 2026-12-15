@@ -79,10 +79,10 @@ markers = [
 ]
 
 # ============================================================================
-# mypy (D2 type gate: omnibci.domain + omnibci.sdk + omnibci.application)
+# mypy (D2 type gate: omnibci.domain + omnibci.sdk + omnibci.application + omnibci.bootstrap + omnibci.presentation)
 #
 # Run locally with:
-#   mypy -p omnibci.domain -p omnibci.sdk -p omnibci.application
+#   mypy -p omnibci.domain -p omnibci.sdk -p omnibci.application -p omnibci.bootstrap -p omnibci.presentation
 # ============================================================================
 [tool.mypy]
 python_version = "3.14"

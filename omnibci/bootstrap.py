@@ -381,7 +381,8 @@ async def _build_container_services(host_settings, allow_process_termination, pa
     )
     container.node_configuration = NodeConfigurationService(configuration, stimulation=container.stimulation_service,
                                                           actuation=container.actuation_service)
-    container.runtime_configuration = RuntimeConfigurationService(
+    packages: PluginPackageService
+    runtime_configuration = RuntimeConfigurationService(
         configuration, engine_service, stimulation=container.stimulation_service, actuation=container.actuation_service,
         reference_guard=lambda: package_references_lock,
         package_epoch=lambda package_id, version: packages.package_mutation_epoch(package_id, version),
@@ -393,12 +394,14 @@ async def _build_container_services(host_settings, allow_process_termination, pa
                                           signal_detacher=container.signal_setup_service.detach,
                                           signal_try_preparer=container.signal_setup_service.try_prepare),
     )
+    container.runtime_configuration = runtime_configuration
     packages = PluginPackageService(
         package_store, configuration_references=configuration.package_references,
         runtime_references=lambda: tuple(
             reference
             for snapshot in (*engine_service.runtime_package_snapshots, *container.stimulation_service.runtime_package_snapshots,
-                             *container.actuation_service.runtime_package_snapshots, *container.runtime_configuration.pending_package_snapshots)
+                             *(container.actuation_service.runtime_package_snapshots if container.actuation_service is not None else ()),
+                             *runtime_configuration.pending_package_snapshots)
             for reference in package_references_from_settings(snapshot)
         ),
         admission_guard=lambda: package_references_lock,

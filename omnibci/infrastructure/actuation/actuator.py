@@ -9,7 +9,7 @@ No render loop — the actuator is command-driven.
 
 import logging
 from copy import deepcopy
-from typing import Mapping, Optional
+from typing import Mapping, Optional, cast
 
 from omnibci.domain.classification import MAX_SAFE_TARGET_ID
 from omnibci.domain.ports.effector import ActionCommand, Effector
@@ -43,7 +43,7 @@ class Actuator:
         if binding is None or binding.target_mapping is None:
             raise RuntimeError(f"{_SLOT} requires a target_mapping")
         loaded = load_configured_plugin_bundle(
-            self._settings_snapshot, _SLOT, "effector", Effector,
+            self._settings_snapshot, _SLOT, "effector", Effector,  # type: ignore[type-abstract]
             loader=self._plugin_loader,
         )
         binding.target_mapping.validate_actions(loaded.descriptor.actions)
@@ -70,7 +70,7 @@ class Actuator:
             )
         self.effector = effector
         try:
-            if effector.setup() is not None:
+            if effector.setup() is not None:  # type: ignore[func-returns-value]
                 raise TypeError("Effector.setup must return None")
         except BaseException as setup_exc:
             # setup() may fail after opening a serial port, claiming a device,
@@ -94,7 +94,7 @@ class Actuator:
         action = self._target_mapping.action_for(target_id)
         if action is None:
             return None
-        return ActionCommand(action_id=action, confidence=parameters.get("confidence"))
+        return ActionCommand(action_id=action, confidence=cast(float | None, parameters.get("confidence")))
 
     def execute(self, command: ActionCommand) -> None:
         """Carry out one translated ActionCommand.
@@ -117,7 +117,7 @@ class Actuator:
     def teardown(self) -> None:
         """Release the device; safe to call when setup never completed."""
         if self.effector is not None:
-            if self.effector.teardown() is not None:
+            if self.effector.teardown() is not None:  # type: ignore[func-returns-value]
                 raise TypeError("Effector.teardown must return None")
             self.effector = None
             self._declared_actions = None

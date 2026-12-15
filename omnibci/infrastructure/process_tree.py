@@ -35,7 +35,10 @@ def own_windows_process_tree():
             ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t),
         ]
 
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    win_dll = getattr(ctypes, "WinDLL")
+    win_error = getattr(ctypes, "WinError")
+    get_last_error = getattr(ctypes, "get_last_error")
+    kernel = win_dll("kernel32", use_last_error=True)
     kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
     kernel.CreateJobObjectW.restype = wintypes.HANDLE
     kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
@@ -48,14 +51,14 @@ def own_windows_process_tree():
     kernel.CloseHandle.restype = wintypes.BOOL
     handle = kernel.CreateJobObjectW(None, None)
     if not handle:
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise win_error(get_last_error())
     limits = ExtendedLimits()
     limits.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     try:
         if not kernel.SetInformationJobObject(handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise win_error(get_last_error())
         if not kernel.AssignProcessToJobObject(handle, kernel.GetCurrentProcess()):
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise win_error(get_last_error())
     except BaseException:
         kernel.CloseHandle(handle)
         raise

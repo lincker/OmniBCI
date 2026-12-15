@@ -118,10 +118,14 @@ class _ArtifactFinder(MetaPathFinder):
         spec = PathFinder.find_spec(fullname, path)
         if spec is not None:
             if isinstance(spec.loader, SourceFileLoader):
+                if spec.origin is None:
+                    raise PluginLoadError("Plugin source module has no file origin")
                 spec.loader = _ArtifactSourceLoader(fullname, spec.origin)
             elif isinstance(spec.loader, SourcelessFileLoader):
                 raise PluginLoadError("Plugin modules require Python source, not bytecode-only imports")
             elif isinstance(spec.loader, ExtensionFileLoader):
+                if spec.origin is None:
+                    raise PluginLoadError("Plugin extension module has no file origin")
                 _verified_source(fullname, spec.origin, Path(spec.origin).read_bytes())
         return spec
 

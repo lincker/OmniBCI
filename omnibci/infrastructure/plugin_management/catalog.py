@@ -423,7 +423,7 @@ def adapt_descriptor(
         kind=descriptor.category,
         label=descriptor.display_name,
         description=descriptor.description,
-        schema=deepcopy(descriptor.configuration_schema),
+        schema=deepcopy(dict(descriptor.configuration_schema)) if descriptor.configuration_schema is not None else None,
         configuration_version=descriptor.configuration_version,
         available=availability_error is None,
         availability_error=availability_error,

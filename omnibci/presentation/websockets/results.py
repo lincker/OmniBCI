@@ -168,7 +168,8 @@ class ResultsBroadcaster:
         wire = event_to_wire(event)
         if wire is None:
             return
-        model_cls = _WIRE_MODELS.get(wire.get("event"))
+        event_name = wire.get("event")
+        model_cls = _WIRE_MODELS.get(event_name) if isinstance(event_name, str) else None
         if model_cls is None:
             logger.warning("No ws model for outbound event %r", wire.get("event"))
             return
@@ -181,7 +182,7 @@ class ResultsBroadcaster:
     async def publish_runtime_state(self, projection) -> None:
         """Push ``RuntimeStateChanged`` messages whenever projected runtime state changes."""
         async def push(snapshot: dict) -> None:
-            await self._broadcast(RuntimeStateChangedMessage(data=snapshot).model_dump_json())
+            await self._broadcast(RuntimeStateChangedMessage.model_validate({"data": snapshot}).model_dump_json())
 
         await projection.publish_loop(push, has_subscribers=lambda: bool(self._clients))
 
@@ -202,6 +203,8 @@ class ResultsBroadcaster:
     # ------------------------------------------------------------------
 
     def _schedule(self, json_str: str) -> None:
+        if self._loop is None:
+            return
         asyncio.run_coroutine_threadsafe(self._broadcast(json_str), self._loop)
 
     async def _broadcast(self, message: str) -> None:

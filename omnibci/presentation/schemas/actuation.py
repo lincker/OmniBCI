@@ -27,7 +27,7 @@ class ActuationStatusResponse(BaseModel):
     last_fault: Optional[ActuationFaultResponse] = None
     last_state: Optional[dict[str, JsonValue]] = None
 
-    @computed_field(json_schema_extra={"deprecated": True})
+    @computed_field(json_schema_extra={"deprecated": True})  # type: ignore[prop-decorator]
     @property
     def engine_connected(self) -> bool:
         """Legacy name for the controller's IPC connection."""

@@ -6,6 +6,7 @@ import multiprocessing as mp
 import threading
 from contextlib import AsyncExitStack
 from copy import deepcopy
+from typing import Any
 
 from omnibci.infrastructure.acquisition.logging import AcquisitionLogListener
 from omnibci.infrastructure.acquisition.preview_cache import PreviewCache
@@ -32,12 +33,12 @@ class NeuroEngine:
         self,
         event_bus: EventBus,
         data_manager: DataManager,
-        acquisition_worker: AcquisitionWorker,
+        acquisition_worker: AcquisitionWorker | None,
         acquisition_command_queue: mp.Queue,
-        signal_processing_worker: SignalProcessingWorker,
+        signal_processing_worker: SignalProcessingWorker | None,
         processor_command_queue: mp.Queue,
         debug: bool = False,
-        owned_ipc_queues: tuple[mp.Queue, ...] = (),
+        owned_ipc_queues: tuple[Any, ...] = (),
         startup_channels: tuple[StartupChannel, ...] = (),
         startup_timeout_s: float = 5.0,
         module_revisions: dict[str, str] | None = None,

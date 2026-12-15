@@ -7,6 +7,7 @@ import os
 import socket
 import sys
 import threading
+from typing import Any
 
 _CONTROL_LIMIT = 65536
 _WINDOWS_JOB = None
@@ -43,7 +44,7 @@ async def _desktop_server(token, launch_id, control_input, control_output):
 
     app = create_app(api_token=token, desktop=True)
     loop = asyncio.get_running_loop()
-    messages = asyncio.Queue()
+    messages: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
     def emit(message):
         control_output.write(json.dumps(message, ensure_ascii=True, separators=(",", ":")) + "\n")

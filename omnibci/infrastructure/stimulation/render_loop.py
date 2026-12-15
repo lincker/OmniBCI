@@ -40,23 +40,27 @@ def validate_display_refresh_rate(renderer, paradigm) -> float | None:
     required_hz = required_refresh_rate_hz(paradigm)
     query = getattr(renderer, "refresh_rate_hz", None)
     observed_hz = query() if callable(query) else None
-    valid_observed = (
-        observed_hz is not None
-        and not isinstance(observed_hz, bool)
-        and isinstance(observed_hz, (int, float))
-        and math.isfinite(observed_hz)
-        and observed_hz > 0
+    valid_hz: float | None = (
+        float(observed_hz)
+        if (
+            observed_hz is not None
+            and not isinstance(observed_hz, bool)
+            and isinstance(observed_hz, (int, float))
+            and math.isfinite(observed_hz)
+            and observed_hz > 0
+        )
+        else None
     )
     if required_hz is None:
-        if valid_observed:
+        if valid_hz is not None:
             logger.info(
                 "Display refresh rate reported by system: %g Hz (%s has no fixed rate requirement)",
                 observed_hz,
                 type(paradigm).__name__,
             )
-            return float(observed_hz)
+            return valid_hz
         return None
-    if not valid_observed or round(observed_hz) != round(required_hz):
+    if valid_hz is None or round(valid_hz) != round(required_hz):
         if observed_hz is None:
             observed = "unavailable"
         elif isinstance(observed_hz, (int, float)) and not isinstance(observed_hz, bool):
@@ -73,7 +77,7 @@ def validate_display_refresh_rate(renderer, paradigm) -> float | None:
         required_hz,
         type(paradigm).__name__,
     )
-    return float(observed_hz)
+    return valid_hz
 
 
 class RenderLoop:

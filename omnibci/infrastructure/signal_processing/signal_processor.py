@@ -38,8 +38,8 @@ class SignalProcessor:
 
     def __init__(
         self,
-        detector: EpochDetector,
-        decoder: Decoder,
+        detector: EpochDetector | None,
+        decoder: Decoder | None,
         command_queue,
         data_manager,
         event_bus,

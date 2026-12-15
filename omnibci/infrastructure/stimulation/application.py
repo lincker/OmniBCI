@@ -68,12 +68,12 @@ class Stimulation(OutputNodeHost):
             stop_event=stop_event,
             startup_reporter=startup_reporter,
         )
-        self.stim_command_queue = Queue()
-        self.result_command_queue = Queue()
+        self.stim_command_queue: Queue[Any] = Queue()
+        self.result_command_queue: Queue[Any] = Queue()
         self.stimulator = Stimulator(settings_snapshot=self._runtime_snapshot)
-        self._render_task = None  # The IPC process survives a closed render window.
+        self._render_task: asyncio.Task[None] | None = None  # The IPC process survives a closed render window.
         self._paused = False
-        self._stop_requests = []
+        self._stop_requests: list[Any] = []
 
     async def serve(self):
         startup_complete = False
@@ -90,17 +90,18 @@ class Stimulation(OutputNodeHost):
                     return
                 # Render loop runs as a concurrent coroutine on the asyncio main
                 # thread. On macOS this keeps Cocoa event polling on that thread.
-                self._render_task = asyncio.create_task(
+                render_task = asyncio.create_task(
                     self.stimulator.start_async()
                 )
-                self._render_task.add_done_callback(lambda _task: self._signal_wake())
+                self._render_task = render_task
+                render_task.add_done_callback(lambda _task: self._signal_wake())
                 # Let start_async() install its RenderLoop before checking the
                 # stop flag again. Without this hand-off an immediate stop can
                 # make stimulator.request_stop() a no-op and strand the renderer.
                 await asyncio.sleep(0)
 
-                if self._render_task.done() and not self._render_task.cancelled():
-                    render_error = self._render_task.exception()
+                if render_task.done() and not render_task.cancelled():
+                    render_error = render_task.exception()
                     if render_error is not None:
                         raise render_error
                     if (getattr(self, "_startup_reporter", None) is not None

@@ -38,7 +38,7 @@ class _ConsoleFallback(logging.Handler):
         self.owner, self.target = owner, target
 
     def emit(self, record: logging.LogRecord) -> None:
-        logger = logging.getLogger(record.name)
+        logger: logging.Logger | None = logging.getLogger(record.name)
         while logger is not None:
             if any(handler not in (self, self.owner._handler) for handler in logger.handlers):
                 return
@@ -61,7 +61,7 @@ class _FileHandler(RotatingFileHandler):
     def createLock(self) -> None:
         # Only the writer uses this sink. A handler lock would let the global
         # logging.shutdown() wait indefinitely for blocked writer I/O.
-        self.lock = nullcontext()
+        self.lock = nullcontext()  # type: ignore[assignment]
 
     def acquire(self) -> None:
         pass
@@ -203,8 +203,9 @@ class ServerLogging:
             self._logger.removeHandler(self._fallback)
             self._fallback.close()
             self._fallback = None
-        self._logger.setLevel(self._previous[0])
-        self._logger.propagate = self._previous[1]
+        if self._previous is not None:
+            self._logger.setLevel(self._previous[0])
+            self._logger.propagate = self._previous[1]
 
     def stop(self) -> bool:
         with self._ownership_lock:

@@ -35,7 +35,7 @@ _PUBLIC_HEADER_FIELDS = (
 )
 
 
-def _validated_wire_dtype(wire_dtype: str) -> np.dtype:
+def _validated_wire_dtype(wire_dtype: object) -> np.dtype:
     if not isinstance(wire_dtype, str) or not _WIRE_DTYPE_RE.fullmatch(wire_dtype):
         raise ValueError(f"Unsupported preview wire dtype: {wire_dtype!r}")
     dtype = np.dtype(wire_dtype)

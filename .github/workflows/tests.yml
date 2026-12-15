@@ -41,8 +41,8 @@ jobs:
         id: install
         run: pip install -e ".[dev]"
 
-      - name: Type-check domain, SDK, and application
-        run: python -m mypy -p omnibci.domain -p omnibci.sdk -p omnibci.application
+      - name: Type-check domain, SDK, application, bootstrap, and presentation
+        run: python -m mypy -p omnibci.domain -p omnibci.sdk -p omnibci.application -p omnibci.bootstrap -p omnibci.presentation
 
       - name: Run test suite
         run: python -m pytest -m "not gui and not hardware and not integration"

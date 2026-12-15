@@ -1,6 +1,6 @@
 """Acquisition runtime and worker command contracts."""
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict
 import errno
 import inspect
@@ -10,7 +10,7 @@ import time
 from uuid import uuid4
 from enum import Enum
 from queue import Empty
-from typing import Optional, Protocol
+from typing import Any, Optional, Protocol, cast
 
 from omnibci.application.command_contracts import command_contract
 from omnibci.application.events import (
@@ -26,6 +26,7 @@ from omnibci.domain.signal import SignalChunk
 from omnibci.application.acquisition_preview import PreviewSelection
 from omnibci.infrastructure.acquisition.metadata_inspector import (
     AcquisitionCommandRejected as AcquisitionCommandRejected,
+    AcquisitionProvenance,
     MetadataInspector,
 )
 from omnibci.infrastructure.acquisition.preprocessing import ChunkPreprocessor, TriggerEdgePreprocessor
@@ -97,7 +98,7 @@ class AcquisitionRuntime:
         self,
         data_source: SignalSource,
         command_queue: CommandQueue,
-        data_manager: DataSink,
+        data_manager: DataSink | None,
         event_bus=None,
         *,
         source_id: str,
@@ -119,7 +120,7 @@ class AcquisitionRuntime:
         if provenance not in ("device-reported", "file-reported", "protocol-defined", "user-declared"):
             raise ValueError("Invalid acquisition provenance")
         self._resume_mode = resume_mode
-        self._provenance = provenance
+        self._provenance: AcquisitionProvenance = cast(AcquisitionProvenance, provenance)
         self._preprocessors: tuple[ChunkPreprocessor, ...] = (
             (TriggerEdgePreprocessor(),) if trigger_mode == "level" else ()
         )
@@ -165,7 +166,7 @@ class AcquisitionRuntime:
             flush_timeout_s=lambda: self.FLUSH_ENQUEUE_TIMEOUT_S,
             barrier_poll_s=lambda: self._BARRIER_POLL_S,
         )
-        self.connection_id = None
+        self.connection_id: str | None = None
 
     @property
     def _observation(self) -> SourceObservation | None:
@@ -235,7 +236,8 @@ class AcquisitionRuntime:
 
     def _get_command_blocking(self, timeout_s: float):
         try:
-            return self.command_queue.get(timeout=timeout_s)
+            command_queue: Any = self.command_queue
+            return command_queue.get(timeout=timeout_s)
         except Empty:
             return None
 
@@ -251,7 +253,7 @@ class AcquisitionRuntime:
                     wait_s = min(wait_s, max(0.0, deadline - self.preview._clock()))
                 if wait_s <= 0:
                     try:
-                        item = self.command_queue.get_nowait()
+                        item = getattr(self.command_queue, "get_nowait")()
                     except Empty:
                         item = None
                 else:
@@ -292,7 +294,7 @@ class AcquisitionRuntime:
         if command in (AcquisitionCommand.get_checkpoint, AcquisitionCommand.restore_checkpoint):
             self._configuration_command(command, request)
             return
-        handler = {
+        handlers: dict[AcquisitionCommand, Callable[..., Any]] = {
             AcquisitionCommand.connect:          self._on_connect,
             AcquisitionCommand.disconnect:       self._on_disconnect,
             AcquisitionCommand.start_stream:     self._on_start_stream,
@@ -301,7 +303,8 @@ class AcquisitionRuntime:
             AcquisitionCommand.get_metadata:     self._on_get_metadata,
             AcquisitionCommand.start_preview:    self._preview_command,
             AcquisitionCommand.get_preview:      self._preview_command,
-        }.get(command)
+        }
+        handler = handlers.get(command)
         if handler is None:
             logger.warning('Unknown acquisition command: %s', command)
             if request is not None:
@@ -327,6 +330,7 @@ class AcquisitionRuntime:
             else:
                 await handler()
             if command is AcquisitionCommand.stop_and_drain:
+                assert request is not None
                 self._require_healthy_stream()
                 await self.processing.stop_and_drain(request, last_sequence=self._last_sequence)
                 # When attached, the processor alone can confirm consumption of prior data.
@@ -417,6 +421,7 @@ class AcquisitionRuntime:
             self._require_healthy_stream()
             if not self._connected or self._streaming or self.fetch_task is not None:
                 raise ValueError("Connect, stop and join acquisition before accessing a source checkpoint")
+            data: dict[str, Any]
             if command is AcquisitionCommand.get_checkpoint:
                 raw_checkpoint = self.data_source.checkpoint()
                 if self._resume_mode == "checkpoint":
@@ -424,9 +429,9 @@ class AcquisitionRuntime:
                         "resource_id", "resource_revision", "state",
                     }:
                         checkpoint = SourceCheckpoint(
-                            resource_id=raw_checkpoint["resource_id"],
-                            resource_revision=raw_checkpoint["resource_revision"],
-                            state=raw_checkpoint["state"],
+                            resource_id=cast(str, raw_checkpoint["resource_id"]),
+                            resource_revision=cast(str, raw_checkpoint["resource_revision"]),
+                            state=cast(Mapping[str, object], raw_checkpoint["state"]),
                         )
                     else:
                         raise ValueError(

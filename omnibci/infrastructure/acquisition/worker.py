@@ -109,5 +109,5 @@ class AcquisitionWorker(mp.Process):
     def _load_data_source(self) -> None:
         from omnibci.infrastructure.plugin_management.runtime import load_configured_plugin
         self.data_source = load_configured_plugin(
-            self.settings_snapshot, "acquisition.source", "acquisition", SignalSource,
+            self.settings_snapshot, "acquisition.source", "acquisition", SignalSource,  # type: ignore[type-abstract]
         )

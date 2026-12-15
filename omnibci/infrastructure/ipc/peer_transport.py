@@ -18,7 +18,7 @@ what goes on the EventBus — inbound Events are handed to the handler installed
 import abc
 import asyncio
 import logging
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from omnibci.shared.events import Event
 from omnibci.infrastructure.ipc.network import NetworkServer, NetworkClient
@@ -83,7 +83,7 @@ class ListenTransport(PeerTransport):
         identity: PeerIdentity | None = None,
         record_execution=None,
     ) -> None:
-        timeout_options = {
+        timeout_options: dict[str, Any] = {
             name: value
             for name, value in (
                 ("idle_timeout", idle_timeout),
@@ -191,7 +191,7 @@ class ConnectTransport(PeerTransport):
         reconnect: bool = True,
         on_disconnect: Callable[[], None] | None = None,
     ) -> None:
-        client_options = {
+        client_options: dict[str, Any] = {
             "connect_timeout": connect_timeout,
             "reconnect_initial": reconnect_initial,
             "reconnect_max": reconnect_max,

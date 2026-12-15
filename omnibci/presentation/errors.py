@@ -9,6 +9,7 @@ exceptions map through the helpers below) rather than raw HTTP exceptions.
 
 import logging
 from contextlib import contextmanager
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -36,7 +37,7 @@ logger = logging.getLogger(__name__)
 # Attach only to routes that actually wait for a correlated worker result.
 # Keeping it out of the app-wide response table avoids claiming that read-only
 # GET endpoints can fail with a command timeout.
-COMMAND_EXECUTION_RESPONSES = {
+COMMAND_EXECUTION_RESPONSES: dict[int | str, dict[str, Any]] = {
     504: {"model": ErrorResponse, "description": "Command execution timeout"},
 }
 

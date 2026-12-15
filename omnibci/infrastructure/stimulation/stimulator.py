@@ -8,12 +8,14 @@ import importlib
 import inspect
 import threading
 from copy import deepcopy
+from typing import Any
 
 from omnibci.application.configuration.definitions import MODULE_SETTING_DEFAULTS
 from omnibci.application.plugin_management.schema import validate_parameters
 from omnibci.domain.ports.acquisition import TriggerEmitter
 from omnibci.domain.ports.algorithm import Prediction
 from omnibci.domain.ports.paradigm import Paradigm
+from omnibci.domain.ports.renderer import Renderer
 from omnibci.infrastructure.stimulation.render_loop import (
     RenderLoop,
     validate_display_refresh_rate,
@@ -37,7 +39,7 @@ _RENDERER_REGISTRY: dict[str, str] = {
 }
 
 
-def _create_renderer(name: str):
+def _create_renderer(name: str) -> Renderer:
     cls_path = _RENDERER_REGISTRY.get(name)
     if cls_path is None:
         raise ValueError(
@@ -74,15 +76,15 @@ class _NoTrigger(TriggerEmitter):
 class Stimulator:
     def __init__(self, *, settings_snapshot: dict) -> None:
         self._snapshot = deepcopy(settings_snapshot)
-        self._trial_schema = None
+        self._trial_schema: dict[str, Any] | None = None
         self.paradigm: Paradigm | None    = None
         self.trigger:  TriggerEmitter | None = None
         self._loop:    RenderLoop | None  = None
-        self._renderer = None
+        self._renderer: Renderer | None = None
         self._running = False
         self._stop_requested = False
-        self._owner_thread = None
-        self._cleanup_error = None
+        self._owner_thread: int | None = None
+        self._cleanup_error: BaseException | None = None
         self.cleanup_confirmed = False
         self._renderer_started = False
         self._trigger_started = False
@@ -97,13 +99,13 @@ class Stimulator:
         if not any(binding.slot == "stimulation.trigger" for binding in configured_bindings(self._snapshot)):
             return _NoTrigger()
         return load_configured_plugin(
-            self._snapshot, "stimulation.trigger", "trigger", TriggerEmitter,
+            self._snapshot, "stimulation.trigger", "trigger", TriggerEmitter,  # type: ignore[type-abstract]
         )
 
     def _load_paradigm(self) -> Paradigm:
         from omnibci.infrastructure.plugin_management.runtime import load_configured_plugin_bundle
         loaded = load_configured_plugin_bundle(
-            self._snapshot, "stimulation.paradigm", "paradigm", Paradigm,
+            self._snapshot, "stimulation.paradigm", "paradigm", Paradigm,  # type: ignore[type-abstract]
         )
         if loaded.trial_schema is None:
             raise RuntimeError("Paradigm requires a declared trial_schema")
@@ -120,18 +122,19 @@ class Stimulator:
         renderer_name = self._snapshot.get(
             "STIMULATION.renderer", MODULE_SETTING_DEFAULTS["stimulation"]["STIMULATION.renderer"],
         )
-        self._renderer = _create_renderer(renderer_name)
+        renderer = _create_renderer(renderer_name)
+        self._renderer = renderer
         self._renderer_started = True
-        self._require_none(self._renderer.initialize(width=1920, height=1080, title="OmniBCI Stimulation"),
+        self._require_none(renderer.initialize(width=1920, height=1080, title="OmniBCI Stimulation"),  # type: ignore[func-returns-value]
                            "Renderer.initialize")
-        validate_display_refresh_rate(self._renderer, self.paradigm)
+        validate_display_refresh_rate(renderer, self.paradigm)
         self._trigger_started = True
-        self._require_none(self.trigger.setup(), "TriggerEmitter.setup")
+        self._require_none(self.trigger.setup(), "TriggerEmitter.setup")  # type: ignore[func-returns-value]
         self._trigger_ready = True
         self._require_none(self.trigger.clear(), "TriggerEmitter.clear")
         self._paradigm_started = True
-        self._require_none(self.paradigm.setup(self._renderer, self.trigger), "Paradigm.setup")
-        self._loop = RenderLoop(self._renderer, self.paradigm)
+        self._require_none(self.paradigm.setup(renderer, self.trigger), "Paradigm.setup")
+        self._loop = RenderLoop(renderer, self.paradigm)
         if self._stop_requested:
             self._loop.request_stop()
 
@@ -141,8 +144,8 @@ class Stimulator:
             raise TypeError(f"{operation} must return None")
 
     def _cleanup(self) -> None:
-        errors = []
-        actions = []
+        errors: list[BaseException] = []
+        actions: list[tuple[object, str, str]] = []
         if self._paradigm_started:
             actions.append((self.paradigm, "teardown", "Paradigm.teardown"))
         if self._trigger_ready:
@@ -177,6 +180,7 @@ class Stimulator:
         failure = None
         try:
             self._setup()
+            assert self._loop is not None
             await self._loop.run_async()
         except BaseException as exc:
             failure = exc
@@ -228,4 +232,4 @@ class Stimulator:
             raise RuntimeError("Stimulation paradigm has not been initialized")
         if not isinstance(prediction, Prediction):
             raise TypeError(f"Feedback prediction must be a Prediction, got {type(prediction).__name__}")
-        self._require_none(self.paradigm.present_result(prediction), "Paradigm.present_result")
+        self._require_none(self.paradigm.present_result(prediction), "Paradigm.present_result")  # type: ignore[func-returns-value]

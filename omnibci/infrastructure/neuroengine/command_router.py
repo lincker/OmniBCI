@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 import logging
 import multiprocessing as mp
 from queue import Full
@@ -67,7 +68,7 @@ class CommandRouter:
                     queue,
                     command,
                     event_bus=self._event_bus,
-                    is_running=lambda module=module: self._is_module_running(module),
+                    is_running=partial(self._is_module_running, module),
                 ),
             )
         self._event_bus.register_event_listener(
