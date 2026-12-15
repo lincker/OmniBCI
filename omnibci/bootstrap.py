@@ -330,13 +330,21 @@ async def _build_container_services(host_settings, allow_process_termination, pa
     )
 
     # Processes are single-use, so every restart requires a fresh engine graph.
+    container: AppContainer | None = None
+
     def startup_snapshot():
         try:
             engine_settings = repository.get_engine()
         except (ValueError, KeyError, RuntimeError, OSError) as exc:
             raise RuntimeError(f"Engine configuration is invalid: {exc}") from exc
         if engine_settings is None:
-            repository.save_engine(configuration.propose_engine(ENGINE_SETTING_DEFAULTS), expected_revision=None)
+            with package_references_lock:
+                if repository.get_engine() is None:
+                    try:
+                        repository.save_engine(configuration.propose_engine(ENGINE_SETTING_DEFAULTS), expected_revision=None)
+                    finally:
+                        if container is not None and container.runtime_configuration is not None:
+                            container.runtime_configuration.notify_section_changed("engine")
         return accepted_runtime_settings(profiles=configuration, active_kinds=set())
 
     engine_service = NeuroEngineService(
@@ -373,9 +381,11 @@ async def _build_container_services(host_settings, allow_process_termination, pa
     )
     container.node_configuration = NodeConfigurationService(configuration, stimulation=container.stimulation_service,
                                                           actuation=container.actuation_service)
-    container.runtime_configuration = RuntimeConfigurationService(
+    packages: PluginPackageService
+    runtime_configuration = RuntimeConfigurationService(
         configuration, engine_service, stimulation=container.stimulation_service, actuation=container.actuation_service,
         reference_guard=lambda: package_references_lock,
+        package_epoch=lambda package_id, version: packages.package_mutation_epoch(package_id, version),
         executor=RuntimeApplyCoordinator(engine_service, configuration, container.acquisition_service,
                                           container.stimulation_service,
                                           container.command_results, repository=repository,
@@ -384,12 +394,14 @@ async def _build_container_services(host_settings, allow_process_termination, pa
                                           signal_detacher=container.signal_setup_service.detach,
                                           signal_try_preparer=container.signal_setup_service.try_prepare),
     )
+    container.runtime_configuration = runtime_configuration
     packages = PluginPackageService(
         package_store, configuration_references=configuration.package_references,
         runtime_references=lambda: tuple(
             reference
             for snapshot in (*engine_service.runtime_package_snapshots, *container.stimulation_service.runtime_package_snapshots,
-                             *container.actuation_service.runtime_package_snapshots, *container.runtime_configuration.pending_package_snapshots)
+                             *(container.actuation_service.runtime_package_snapshots if container.actuation_service is not None else ()),
+                             *runtime_configuration.pending_package_snapshots)
             for reference in package_references_from_settings(snapshot)
         ),
         admission_guard=lambda: package_references_lock,

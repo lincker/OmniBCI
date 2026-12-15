@@ -3,6 +3,7 @@ import multiprocessing as mp
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from omnibci.infrastructure.plugin_management.execution_history import PluginExecutionHistory
@@ -25,9 +26,9 @@ class NeuroEngineConfig:
     """
     Host controls for NeuroEngineBuilder, resolved from its runtime snapshot.
     """
-    queue_size: int = ENGINE_SETTING_DEFAULTS["NEUROENGINE.queue_size"]
-    debug: bool = ENGINE_SETTING_DEFAULTS["debug"]
-    startup_timeout_s: float = ENGINE_SETTING_DEFAULTS["NEUROENGINE.startup_timeout_s"]
+    queue_size: int = int(ENGINE_SETTING_DEFAULTS["NEUROENGINE.queue_size"])
+    debug: bool = bool(ENGINE_SETTING_DEFAULTS["debug"])
+    startup_timeout_s: float = float(ENGINE_SETTING_DEFAULTS["NEUROENGINE.startup_timeout_s"])
 
     def __post_init__(self):
         if self.queue_size <= 0:
@@ -83,11 +84,11 @@ class NeuroEngineBuilder:
         engine_revision = snapshot.get("CONFIG.engine_revision")
         generation = snapshot.get("CONFIG.generation")
         # 1. EventBus — event_queue must be mp.Queue for cross-process delivery
-        event_queue = mp.Queue()
+        event_queue: mp.Queue[Any] = mp.Queue()
         event_bus = EventBus(event_queue)
 
         # 2. Shared data buffer
-        data_buffer = mp.Queue(cfg.queue_size)
+        data_buffer: mp.Queue[Any] = mp.Queue(cfg.queue_size)
         processing_active = mp.Event()
         acquisition_stop_event = mp.Event()
         data_manager = DataManager(buffer=data_buffer, processing_active=processing_active)
@@ -95,12 +96,12 @@ class NeuroEngineBuilder:
         runtime_counters = mp.Array("q", (0, 0, -1))
         preview_queue = PreviewChannel()
         preview_cache = PreviewCache(preview_queue, generation=generation)
-        acquisition_log_queue = mp.Queue(maxsize=256)
+        acquisition_log_queue: mp.Queue[Any] = mp.Queue(maxsize=256)
         acquisition_logs = AcquisitionLogListener(acquisition_log_queue)
 
         # 3. Command queues
-        acquisition_command_queue = mp.Queue(cfg.queue_size)
-        processor_command_queue = mp.Queue(cfg.queue_size)
+        acquisition_command_queue: mp.Queue[Any] = mp.Queue(cfg.queue_size)
+        processor_command_queue: mp.Queue[Any] = mp.Queue(cfg.queue_size)
 
         # Workers are constructed only when their module starts. Shared result
         # counters keep trial/epoch identities unique across processing restarts.
@@ -119,6 +120,7 @@ class NeuroEngineBuilder:
                 generation=runtime_snapshot.get("CONFIG.generation"),
             )
             try:
+                worker: mp.Process
                 if module == "acquisition":
                     worker = AcquisitionWorker(
                         command_queue=acquisition_command_queue, data_manager=data_manager,

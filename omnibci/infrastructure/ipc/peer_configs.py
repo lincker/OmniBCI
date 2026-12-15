@@ -24,7 +24,7 @@ def _actuation_failsafe():
     return [Event(EventType.ActuationFault, ACTUATION_LINK_LOST)]
 
 
-def actuation_peer_config(host: str, port: int, watchdog_timeout_s: float = 1.0, *,
+def actuation_peer_config(host: str, port: int, watchdog_timeout_s: float | None = 1.0, *,
                           identity: PeerIdentity | None = None, record_execution=None) -> PeerConfig:
     idle_timeout = watchdog_timeout_s * 2 if watchdog_timeout_s and watchdog_timeout_s > 0 else None
     transport = ListenTransport(host, port, max_clients=1, idle_timeout=idle_timeout,

@@ -182,12 +182,12 @@ class ManagedPluginPackageStore:
                                     enabled=pair in enabled, available=False, error=str(exc),
                                 )
                             )
-            for package_id, version in sorted(enabled - seen):
-                if is_legacy_package_identity(package_id, version):
+            for package_id, package_version in sorted(enabled - seen):
+                if is_legacy_package_identity(package_id, package_version):
                     packages.append(
                         PackageVersion(
-                            package_id, version, package_id, None, None, (),
-                            enabled=True, available=False, error=_legacy_identity_error(package_id, version),
+                            package_id, package_version, package_id, None, None, (),
+                            enabled=True, available=False, error=_legacy_identity_error(package_id, package_version),
                         )
                     )
             return packages

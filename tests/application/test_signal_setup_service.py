@@ -926,3 +926,818 @@ async def test_try_prepare_quarantines_timeout_and_propagates_cancellation(signa
         await service.try_prepare()
     assert not service.engine.admission.requires_recovery("processing")
     assert not service._input_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_try_prepare_rejected_by_admission_preserves_ready_state(signal_service):
+    import contextvars
+
+    service, _, _, _ = signal_service
+    await service.prepare()
+    assert service.read()["readiness"]["ready"] is True
+
+    # Hold a processing transition in this context and run try_prepare() from a fresh context.
+    with service.engine.admission.transition("processing"):
+        foreign = contextvars.Context()
+        result = await asyncio.create_task(service.try_prepare(), context=foreign)
+        assert result is None
+
+    state = service.read()
+    assert state["readiness"]["ready"] is True
+    assert state["source_error"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_kind", ["reset", "fault"])
+async def test_external_reset_or_fault_during_get_descriptor_does_not_refill_stale_result(
+    signal_service, event_kind,
+):
+    service, metadata, _, calls = signal_service
+    first = await service.prepare()
+    calls.clear()
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_descriptor(**kwargs):
+        entered.set()
+        await release.wait()
+        return {**deepcopy(metadata), "connection_id": "new-connection"}
+
+    service.acquisition.get_descriptor = slow_descriptor
+    prep_task = asyncio.create_task(service.prepare())
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+
+    if event_kind == "reset":
+        service.reset()
+    else:
+        service.on_input_fault(Event(EventType.ProcessingInputFault, {
+            **{k: first[k] for k in ("generation", "engine_revision", "acquisition_revision", "input_id")},
+            "reason": "Input queue overflow",
+        }))
+
+    release.set()
+    result = await asyncio.wait_for(prep_task, timeout=1.0)
+    assert result is None
+    assert calls == []
+    state = service.read()
+    assert state["readiness"]["ready"] is False
+    if event_kind == "reset":
+        assert service._receipt is None
+        assert state["source_error"] is None
+    else:
+        assert state["source_error"] == "Input queue overflow"
+        assert service.engine.admission.requires_recovery("processing")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["prepare_signal", "attach_input"])
+async def test_external_reset_during_worker_commands_compensates_without_refilling(
+    signal_service, stage,
+):
+    service, _, _, calls = signal_service
+    original_request = service.commands.request
+
+    async def resetting_request(event, payload=None, *, timeout_s=None):
+        result = await original_request(event, payload)
+        if (stage == "prepare_signal" and event is EventType.PrepareSignalProcessing) or (
+            stage == "attach_input" and event is EventType.AttachProcessingInput
+        ):
+            service.reset()
+        return result
+
+    service.commands = SimpleNamespace(request=resetting_request)
+    assert await service.prepare() is None
+    assert service._receipt is None
+    assert service._pending_receipt is None
+    assert service._preparation_error is None
+    assert service.read()["readiness"]["ready"] is False
+    assert calls[-1][0] is EventType.DetachProcessingInput
+
+
+@pytest.mark.asyncio
+async def test_prepare_direct_unknown_outcomes_quarantine_and_cancellation_does_not(signal_service):
+    from omnibci.application.events import CommandFailureKind, CommandResult
+    from omnibci.application.services.command_result_service import (
+        CommandDeliveryError,
+        CommandExecutionError,
+        CommandTimeoutError,
+    )
+
+    service, _, _, _ = signal_service
+
+    # 1. CommandTimeoutError -> quarantines
+    async def fail_with(exc):
+        async def _req(event, payload=None, *, timeout_s=None):
+            raise exc
+        service.commands = SimpleNamespace(request=_req)
+        with pytest.raises(type(exc)):
+            await service.prepare()
+
+    await fail_with(CommandTimeoutError("t1", "PrepareSignalProcessing", 0.5))
+    assert service.engine.admission.requires_recovery("processing")
+
+    # 2. CommandDeliveryError(execution_unknown=True) -> quarantines; execution_unknown=False -> does not
+    service.engine.admission.clear_quarantine("processing")
+    service.reset()
+    await fail_with(CommandDeliveryError("d1", "PrepareSignalProcessing", "unsent", execution_unknown=False))
+    assert not service.engine.admission.requires_recovery("processing")
+
+    service.reset()
+    await fail_with(CommandDeliveryError("d2", "PrepareSignalProcessing", "lost", execution_unknown=True))
+    assert service.engine.admission.requires_recovery("processing")
+
+    # 3. PROCESSING_CLEANUP_FAILED -> quarantines; other CommandExecutionError -> does not
+    service.engine.admission.clear_quarantine("processing")
+    service.reset()
+    await fail_with(CommandExecutionError(CommandResult(
+        "e1", "PrepareSignalProcessing", False, "bad state", "OTHER_ERROR", CommandFailureKind.EXECUTION_FAILED,
+    )))
+    assert not service.engine.admission.requires_recovery("processing")
+
+    service.reset()
+    await fail_with(CommandExecutionError(CommandResult(
+        "e2", "PrepareSignalProcessing", False, "cleanup failed", "PROCESSING_CLEANUP_FAILED",
+        CommandFailureKind.EXECUTION_FAILED,
+    )))
+    assert service.engine.admission.requires_recovery("processing")
+
+    # 4. Compensation failure on AttachProcessingInput error -> quarantines
+    service.engine.admission.clear_quarantine("processing")
+    service.reset()
+    original_request = service.commands.request
+
+    async def attach_and_detach_fail(event, payload=None, *, timeout_s=None):
+        if event is EventType.PrepareSignalProcessing:
+            return SimpleNamespace(data=deepcopy(payload["receipt"]))
+        if event is EventType.AttachProcessingInput:
+            raise RuntimeError("attach failed")
+        if event is EventType.DetachProcessingInput:
+            raise RuntimeError("detach compensation failed")
+        return await original_request(event, payload)
+
+    service.commands = SimpleNamespace(request=attach_and_detach_fail)
+    with pytest.raises(RuntimeError, match="attach failed"):
+        await service.prepare()
+    assert service.engine.admission.requires_recovery("processing")
+
+    # 5. CancelledError -> propagates without quarantine
+    service.engine.admission.clear_quarantine("processing")
+    service.reset()
+
+    async def cancel_req(event, payload=None, *, timeout_s=None):
+        raise asyncio.CancelledError()
+
+    service.commands = SimpleNamespace(request=cancel_req)
+    with pytest.raises(asyncio.CancelledError):
+        await service.prepare()
+    assert not service.engine.admission.requires_recovery("processing")
+
+
+@pytest.mark.asyncio
+async def test_stale_input_fault_after_clear_quarantine_cannot_requarantine(signal_service):
+    service, _, _, _ = signal_service
+    receipt = await service.prepare()
+
+    # Simulate clear_quarantine arriving after on_input_fault sampled epoch but before quarantine().
+    real_quarantine = service.engine.admission.quarantine
+
+    def racing_quarantine(reason, scopes=None, *, expected_epoch=None):
+        service.reset()
+        service.engine.admission.clear_quarantine("processing")
+        return real_quarantine(reason, scopes, expected_epoch=expected_epoch)
+
+    service.engine.admission.quarantine = racing_quarantine
+    fault = {
+        **{k: receipt[k] for k in ("generation", "engine_revision", "acquisition_revision", "input_id")},
+        "reason": "late input overflow",
+    }
+    service.on_input_fault(Event(EventType.ProcessingInputFault, fault))
+    assert not service.engine.admission.requires_recovery("processing")
+    assert service._receipt is None
+    assert service._preparation_error is None
+
+
+@pytest.mark.asyncio
+async def test_bound_key_independent_copy_and_listeners_run_outside_state_lock(signal_service):
+    import threading
+
+    service, _, _, calls = signal_service
+    lock_free_in_listener = []
+
+    def check_listener():
+        # Verify another thread can acquire _state_lock immediately (proves current thread does not hold it).
+        acquired = []
+
+        def probe():
+            got = service._state_lock.acquire(blocking=False)
+            if got:
+                service._state_lock.release()
+            acquired.append(got)
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join(timeout=1.0)
+        lock_free_in_listener.append(acquired == [True])
+
+    service.add_state_listener(check_listener)
+    original = await service.prepare()
+    assert len(calls) == 2
+    assert lock_free_in_listener and all(lock_free_in_listener)
+
+    # Mutate processing_revision only (keeping source/input equal) -> revision reuse still sends only 2 commands.
+    service.engine.applied_snapshot["CONFIG.module_revisions"]["processing"] = "rev-2"
+    reused = await service.prepare()
+    assert reused["input_id"] == original["input_id"]
+    assert reused["processing_revision"] == "rev-2"
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_queued_prepare_rejects_after_preceding_prepare_quarantines_processing(signal_service):
+    from omnibci.application.configuration.errors import ProfileRevisionConflict
+    from omnibci.application.services.command_result_service import CommandTimeoutError
+
+    service, _, _, calls = signal_service
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_request = service.commands.request
+    attempt = 0
+
+    async def first_times_out(event, payload=None, *, timeout_s=None):
+        nonlocal attempt
+        attempt += 1
+        if attempt == 1:
+            entered.set()
+            await release.wait()
+            raise CommandTimeoutError("cmd-timeout", event.name, 0.1)
+        return await original_request(event, payload)
+
+    service.commands = SimpleNamespace(request=first_times_out)
+
+    first = asyncio.create_task(service.prepare())
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+
+    # Second caller passes @admitted("processing") while first holds _input_lock.
+    second = asyncio.create_task(service.prepare())
+    await asyncio.sleep(0)
+    assert not second.done()
+
+    release.set()
+    with pytest.raises(CommandTimeoutError, match="cmd-timeout") as first_err:
+        await asyncio.wait_for(first, timeout=1.0)
+    assert service.engine.admission.requires_recovery("processing")
+
+    with pytest.raises(ProfileRevisionConflict, match="recovery"):
+        await asyncio.wait_for(second, timeout=1.0)
+
+    # Queued caller must not have dispatched worker commands or overwritten the timeout error.
+    assert attempt == 1
+    assert calls == []
+    assert service._receipt is None
+    assert service._pending_receipt is None
+    assert service._preparation_error == str(first_err.value)
+    assert service.read()["readiness"]["ready"] is False
+
+
+@pytest.mark.asyncio
+async def test_queued_prepare_rejects_when_input_fault_has_not_yet_published_quarantine(signal_service):
+    import threading
+    from omnibci.application.configuration.errors import ProfileRevisionConflict
+
+    service, _, _, calls = signal_service
+    first = await service.prepare()
+    calls.clear()
+
+    # Pause on_input_fault after updating _state_lock (setting _fault_epoch & _preparation_error)
+    # and before quarantine() runs.
+    fault_in_quarantine = threading.Event()
+    release_fault = threading.Event()
+    real_quarantine = service.engine.admission.quarantine
+
+    def paused_quarantine(reason, scopes=None, *, expected_epoch=None):
+        fault_in_quarantine.set()
+        assert release_fault.wait(timeout=2.0)
+        return real_quarantine(reason, scopes, expected_epoch=expected_epoch)
+
+    service.engine.admission.quarantine = paused_quarantine
+
+    fault = Event(EventType.ProcessingInputFault, {
+        **{k: first[k] for k in ("generation", "engine_revision", "acquisition_revision", "input_id")},
+        "reason": "Input overflow before quarantine publish",
+    })
+    fault_thread = threading.Thread(target=service.on_input_fault, args=(fault,), daemon=True)
+    fault_thread.start()
+    try:
+        assert await asyncio.to_thread(fault_in_quarantine.wait, 2.0)
+        assert not service.engine.admission.requires_recovery("processing")
+
+        # Preparation sees _fault_epoch == current quarantine_epoch and rejects without worker commands.
+        with pytest.raises(ProfileRevisionConflict, match="recovery"):
+            await service.prepare()
+        assert calls == []
+        assert service._preparation_error == "Input overflow before quarantine publish"
+        assert service.read()["readiness"]["ready"] is False
+    finally:
+        release_fault.set()
+        fault_thread.join(timeout=2.0)
+        service.engine.admission.quarantine = real_quarantine
+
+    assert service.engine.admission.requires_recovery("processing")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason,fault_timing", [
+    ("stopped-acquisition", "waiting-lock"),
+    ("stopped-acquisition", "during-command"),
+    ("disconnected-source", "waiting-lock"),
+    ("disconnected-source", "during-command"),
+])
+async def test_early_return_cleanup_does_not_overwrite_concurrent_input_fault(
+    signal_service, reason, fault_timing,
+):
+    service, _, _, calls = signal_service
+    first = await service.prepare()
+    calls.clear()
+    fault_event = Event(EventType.ProcessingInputFault, {
+        **{k: first[k] for k in ("generation", "engine_revision", "acquisition_revision", "input_id")},
+        "reason": "overflow",
+    })
+
+    if reason == "stopped-acquisition":
+        service.engine.is_module_running = lambda module: module == "processing"
+    else:
+        service.acquisition.handle_get_status = lambda query: SimpleNamespace(streaming=False, connected=False)
+
+    if fault_timing == "waiting-lock":
+        # Hold acquisition._lifecycle_lock so _detach_input waits, then fire on_input_fault before releasing.
+        await service.acquisition._lifecycle_lock.acquire()
+        try:
+            prep = asyncio.create_task(service.prepare())
+            await asyncio.sleep(0)
+            service.on_input_fault(fault_event)
+        finally:
+            service.acquisition._lifecycle_lock.release()
+        assert await asyncio.wait_for(prep, timeout=1.0) is None
+        assert calls == []
+    else:
+        original_request = service.commands.request
+
+        async def fault_during_cleanup(event, payload=None, *, timeout_s=None):
+            result = await original_request(event, payload)
+            service.on_input_fault(fault_event)
+            return result
+
+        service.commands = SimpleNamespace(request=fault_during_cleanup)
+        assert await service.prepare() is None
+        expected_cmd = (
+            EventType.ResetProcessingInput if reason == "stopped-acquisition"
+            else EventType.DetachProcessingInput
+        )
+        assert [event for event, _ in calls] == [expected_cmd]
+
+    assert service.engine.admission.requires_recovery("processing")
+    assert service._preparation_error == "overflow"
+    assert service._fault_epoch == service.engine.admission.quarantine_epoch("processing")
+    state = service.read()
+    assert state["source_error"] == "overflow"
+    assert state["readiness"]["ready"] is False
+
+
+@pytest.mark.asyncio
+async def test_signal_setup_thread_interleaving_stress_10000_iterations(signal_service):
+    import threading
+    import time
+
+    service, _, _, _ = signal_service
+    errors = []
+    stop = threading.Event()
+    read_count = 0
+    prepare_count = 0
+    fault_count = 0
+    faulted_inputs = set()
+    deadline = time.monotonic() + 15.0
+
+    def goals_met() -> bool:
+        return (
+            read_count >= 10_000
+            and prepare_count >= 100
+            and fault_count >= 50
+            and len(faulted_inputs) >= 10
+        )
+
+    def reader_loop():
+        nonlocal read_count
+        try:
+            while not stop.is_set():
+                state = service.read()
+                ready = state["readiness"]["ready"]
+                assert isinstance(ready, bool)
+                if ready:
+                    assert state["source_error"] is None
+                    assert state["readiness"]["receipt"] is not None
+                else:
+                    assert state["readiness"]["receipt"] is None
+                if state["source_error"] is not None:
+                    assert ready is False
+                read_count += 1
+                if goals_met() or time.monotonic() >= deadline:
+                    stop.set()
+        except BaseException as exc:
+            errors.append(exc)
+            stop.set()
+
+    def fault_loop():
+        nonlocal fault_count
+        try:
+            while not stop.is_set():
+                with service._state_lock:
+                    candidate = service._receipt or service._pending_receipt
+                if candidate is not None:
+                    service.on_input_fault(Event(EventType.ProcessingInputFault, {
+                        "generation": candidate.generation,
+                        "engine_revision": candidate.engine_revision,
+                        "acquisition_revision": candidate.acquisition_revision,
+                        "input_id": candidate.input_id,
+                        "reason": f"stress fault {fault_count}",
+                    }))
+                    fault_count += 1
+                    faulted_inputs.add(candidate.input_id)
+                else:
+                    threading.Event().wait(0.0001)
+                if time.monotonic() >= deadline:
+                    stop.set()
+        except BaseException as exc:
+            errors.append(exc)
+            stop.set()
+
+    reader = threading.Thread(target=reader_loop, daemon=True)
+    faulter = threading.Thread(target=fault_loop, daemon=True)
+    reader.start()
+    faulter.start()
+    try:
+        while not stop.is_set() and not errors:
+            service.reset()
+            service.engine.admission.clear_quarantine("processing")
+            await service.try_prepare()
+            prepare_count += 1
+            await asyncio.sleep(0)
+            if goals_met() or time.monotonic() >= deadline:
+                stop.set()
+    finally:
+        stop.set()
+        reader.join(timeout=5.0)
+        faulter.join(timeout=5.0)
+
+    assert not errors
+    assert goals_met(), (
+        f"Stress thresholds not met before deadline: reads={read_count}, "
+        f"prepares={prepare_count}, faults={fault_count}, inputs={len(faulted_inputs)}"
+    )
+
+    # Assert terminal consistency on the live post-prepare/post-fault state (no trailing reset()).
+    with service._state_lock:
+        live_receipt = service._receipt
+        live_pending = service._pending_receipt
+        live_error = service._preparation_error
+    assert live_pending is None
+    live_state = service.read()
+    assert live_state["source_error"] == live_error
+    expected_ready = (
+        live_receipt is not None
+        and live_error is None
+        and not service.engine.admission.requires_recovery("processing")
+    )
+    assert live_state["readiness"]["ready"] is expected_ready
+    assert (live_state["readiness"]["receipt"] is not None) is expected_ready
+
+
+@pytest.mark.asyncio
+async def test_attach_fence_four_quadrants_with_concurrent_acquisition_stop(signal_service):
+    import contextvars
+
+    service, _, _, calls = signal_service
+
+    # Quadrant 1: Acquisition stop begins BEFORE prepare() -> fast-check returns None cleanly.
+    stop_entered = asyncio.Event()
+    release_stop = asyncio.Event()
+
+    async def hold_acq_stop():
+        async with service.engine.admission.stop_transition("acquisition"):
+            stop_entered.set()
+            await release_stop.wait()
+
+    stop_task = asyncio.create_task(hold_acq_stop())
+    await asyncio.wait_for(stop_entered.wait(), timeout=1.0)
+    try:
+        assert await asyncio.wait_for(service.prepare(), timeout=1.0) is None
+        assert calls == []
+        assert not service.engine.admission.requires_recovery("processing")
+        assert service._preparation_error is None
+    finally:
+        release_stop.set()
+        await asyncio.wait_for(stop_task, timeout=1.0)
+
+    # Quadrant 2: Acquisition stop begins DURING PrepareSignalProcessing (before run_serialized) ->
+    # recheck inside run_serialized rejects AttachProcessingInput, exits lock, sends ResetProcessingInput,
+    # returns None cleanly without DetachProcessingInput, quarantine, or _preparation_error.
+    calls.clear()
+    original_request = service.commands.request
+    q2_stop_task = None
+    q2_release = asyncio.Event()
+    q2_entered = asyncio.Event()
+
+    async def q2_request(event, payload=None, *, timeout_s=None):
+        nonlocal q2_stop_task
+        if event is EventType.ResetProcessingInput:
+            assert not service.acquisition._lifecycle_lock.locked()
+        result = await original_request(event, payload)
+        if event is EventType.PrepareSignalProcessing:
+            async def start_stop():
+                async with service.engine.admission.stop_transition("acquisition"):
+                    q2_entered.set()
+                    await q2_release.wait()
+            q2_stop_task = asyncio.create_task(start_stop(), context=contextvars.Context())
+            await asyncio.wait_for(q2_entered.wait(), timeout=1.0)
+        return result
+
+    service.commands = SimpleNamespace(request=q2_request)
+    try:
+        assert await asyncio.wait_for(service.prepare(), timeout=1.0) is None
+    finally:
+        q2_release.set()
+        if q2_stop_task is not None:
+            await asyncio.wait_for(q2_stop_task, timeout=1.0)
+
+    assert [event for event, _ in calls] == [
+        EventType.PrepareSignalProcessing,
+        EventType.ResetProcessingInput,
+    ]
+    assert not service.engine.admission.requires_recovery("processing")
+    assert service._preparation_error is None
+    assert service._receipt is None and service._pending_receipt is None
+    assert not service.acquisition._lifecycle_lock.locked()
+
+    # Quadrant 3: Attach enters run_serialized BEFORE stop's StopAndDrain acquires _lifecycle_lock ->
+    # AttachProcessingInput completes first and real AcquisitionAppService.handle_stop_and_drain() runs
+    # strictly afterward, remaining pending until the attached consumer acknowledges drain.
+    from omnibci.application.events import AcquisitionSnapshot, CommandResult
+    from omnibci.application.services.acquisition_service import AcquisitionAppService
+
+    calls.clear()
+    order = []
+    consumer_attached = False
+    attach_entered = asyncio.Event()
+    release_attach = asyncio.Event()
+    drain_dispatched = asyncio.Event()
+    consumer_ack = asyncio.Event()
+
+    async def q3_request(event, payload=None, *, timeout_s=None):
+        nonlocal consumer_attached
+        if event is EventType.AttachProcessingInput:
+            assert real_acq._lifecycle_lock.locked()
+            order.append("attach_start")
+            attach_entered.set()
+            await release_attach.wait()
+            res = await original_request(event, payload)
+            consumer_attached = True
+            order.append("attach_done")
+            return res
+        if event is EventType.StopAndDrain:
+            assert consumer_attached is True
+            order.append("drain_waiting_consumer")
+            drain_dispatched.set()
+            await consumer_ack.wait()
+            order.append("drain_confirmed")
+            return CommandResult(
+                "drain-1", "StopAndDrain", True,
+                data=StreamDrainReceipt(
+                    "generation", "a" * 64, 5, 1, False,
+                    processing_revision="p" * 64, engine_revision="s" * 64,
+                ).to_dict(),
+            )
+        return await original_request(event, payload)
+
+    real_acq = AcquisitionAppService(
+        SimpleNamespace(request=q3_request),
+        admission=service.engine.admission,
+    )
+    real_acq.on_acquisition_state(
+        Event(EventType.AcquisitionState, AcquisitionSnapshot(True, True, "connection"))
+    )
+    real_acq.get_descriptor = service.acquisition.get_descriptor
+    saved_acq = service.acquisition
+    service.acquisition = real_acq
+    service.commands = SimpleNamespace(request=q3_request)
+    try:
+        prep_task = asyncio.create_task(service.prepare())
+        await asyncio.wait_for(attach_entered.wait(), timeout=1.0)
+
+        async def stop_and_drain_after_attach():
+            async with service.engine.admission.stop_transition("acquisition"):
+                return await real_acq.handle_stop_and_drain()
+
+        drain_task = asyncio.create_task(stop_and_drain_after_attach(), context=contextvars.Context())
+        await asyncio.sleep(0)
+        assert order == ["attach_start"]
+        release_attach.set()
+        receipt = await asyncio.wait_for(prep_task, timeout=1.0)
+        assert receipt is not None
+
+        # Drain must reach StopAndDrain only after attach completed, and wait for consumer ack.
+        await asyncio.wait_for(drain_dispatched.wait(), timeout=1.0)
+        assert not drain_task.done()
+        consumer_ack.set()
+        drain_receipt = await asyncio.wait_for(drain_task, timeout=1.0)
+        assert drain_receipt.completed_trials == 1
+        assert drain_receipt.processing_revision == "p" * 64
+        assert order == ["attach_start", "attach_done", "drain_waiting_consumer", "drain_confirmed"]
+        assert not real_acq._lifecycle_lock.locked()
+    finally:
+        service.acquisition = saved_acq
+
+    # Quadrant 4: Stop holds _lifecycle_lock during StopAndDrain BEFORE attach enters run_serialized ->
+    # attach waits behind StopAndDrain, then recheck sees stop_transition / stopped acquisition,
+    # rejects AttachProcessingInput, and sends ResetProcessingInput outside run_serialized.
+    service.reset()
+    calls.clear()
+    q4_drain_entered = asyncio.Event()
+    q4_release_drain = asyncio.Event()
+    q4_prep_reached_lock = asyncio.Event()
+    q4_release_stop_transition = asyncio.Event()
+
+    async def q4_stop_holding_lock():
+        async with service.engine.admission.stop_transition("acquisition"):
+            async with service.acquisition._lifecycle_lock:
+                q4_drain_entered.set()
+                await q4_release_drain.wait()
+            # Real stop_module("acquisition") keeps stop_transition held until worker teardown completes.
+            await q4_release_stop_transition.wait()
+            service.engine.is_module_running = lambda module: module == "processing"
+
+    q4_stop_task = None
+
+    async def q4_request(event, payload=None, *, timeout_s=None):
+        nonlocal q4_stop_task
+        if event is EventType.ResetProcessingInput:
+            assert not service.acquisition._lifecycle_lock.locked()
+        res = await original_request(event, payload)
+        if event is EventType.PrepareSignalProcessing:
+            q4_stop_task = asyncio.create_task(q4_stop_holding_lock(), context=contextvars.Context())
+            await asyncio.wait_for(q4_drain_entered.wait(), timeout=1.0)
+            q4_prep_reached_lock.set()
+        return res
+
+    service.commands = SimpleNamespace(request=q4_request)
+    q4_prep = asyncio.create_task(service.prepare())
+    await asyncio.wait_for(q4_prep_reached_lock.wait(), timeout=1.0)
+    await asyncio.sleep(0)
+    assert not q4_prep.done()
+    try:
+        q4_release_drain.set()
+        assert await asyncio.wait_for(q4_prep, timeout=1.0) is None
+    finally:
+        q4_release_stop_transition.set()
+        if q4_stop_task is not None:
+            await asyncio.wait_for(q4_stop_task, timeout=1.0)
+    assert [event for event, _ in calls] == [
+        EventType.PrepareSignalProcessing,
+        EventType.ResetProcessingInput,
+    ]
+    assert not service.engine.admission.requires_recovery("processing")
+    assert service._preparation_error is None
+    assert not service.acquisition._lifecycle_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_attach_fence_reset_cleanup_failure_quarantines_processing(signal_service):
+    import contextvars
+
+    service, _, _, calls = signal_service
+    original_request = service.commands.request
+    stop_entered = asyncio.Event()
+    release_stop = asyncio.Event()
+    stop_task = None
+
+    async def fail_reset(event, payload=None, *, timeout_s=None):
+        nonlocal stop_task
+        if event is EventType.PrepareSignalProcessing:
+            res = await original_request(event, payload)
+            async def start_stop():
+                async with service.engine.admission.stop_transition("acquisition"):
+                    stop_entered.set()
+                    await release_stop.wait()
+            stop_task = asyncio.create_task(start_stop(), context=contextvars.Context())
+            await asyncio.wait_for(stop_entered.wait(), timeout=1.0)
+            return res
+        if event is EventType.ResetProcessingInput:
+            raise RuntimeError("processor reset failed")
+        return await original_request(event, payload)
+
+    service.commands = SimpleNamespace(request=fail_reset)
+    try:
+        with pytest.raises(RuntimeError, match="processor reset failed"):
+            await asyncio.wait_for(service.prepare(), timeout=1.0)
+    finally:
+        release_stop.set()
+        if stop_task is not None:
+            await asyncio.wait_for(stop_task, timeout=1.0)
+
+    assert service.engine.admission.requires_recovery("processing")
+    assert service._preparation_error == "processor reset failed"
+    assert not any(event is EventType.AttachProcessingInput for event, _ in calls)
+    assert not any(event is EventType.DetachProcessingInput for event, _ in calls)
+    assert not service.acquisition._lifecycle_lock.locked()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("acq_stopped_during_attach", [False, True])
+async def test_dispatched_attach_failure_compensates_outside_run_serialized_without_deadlock(
+    signal_service, acq_stopped_during_attach,
+):
+    service, _, _, calls = signal_service
+    original_request = service.commands.request
+
+    async def fail_attach(event, payload=None, *, timeout_s=None):
+        if event is EventType.AttachProcessingInput:
+            assert service.acquisition._lifecycle_lock.locked()
+            if acq_stopped_during_attach:
+                service.engine.is_module_running = lambda module: module == "processing"
+            raise RuntimeError("attach failed on worker")
+        return await original_request(event, payload)
+
+    service.commands = SimpleNamespace(request=fail_attach)
+    with pytest.raises(RuntimeError, match="attach failed on worker"):
+        await asyncio.wait_for(service.prepare(), timeout=1.0)
+
+    expected_cleanup = (
+        EventType.ResetProcessingInput if acq_stopped_during_attach
+        else EventType.DetachProcessingInput
+    )
+    assert [event for event, _ in calls] == [
+        EventType.PrepareSignalProcessing,
+        expected_cleanup,
+    ]
+    assert service._receipt is None and service._pending_receipt is None
+    assert not service.acquisition._lifecycle_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_signal_setup_prepare_offloads_decoder_catalog_lookup(signal_service):
+    import threading
+
+    service, _, _, _ = signal_service
+    loop_tid = threading.get_ident()
+    entered, release = threading.Event(), threading.Event()
+    lookup_tid = None
+    orig_get = service.profiles.get_plugin_configuration
+
+    def paused_lookup(kind, selection):
+        nonlocal lookup_tid
+        lookup_tid = threading.get_ident()
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return orig_get(kind, selection)
+
+    service.profiles.get_plugin_configuration = paused_lookup
+    prep_task = asyncio.create_task(service.prepare())
+    try:
+        assert await asyncio.to_thread(entered.wait, 2.0)
+        assert lookup_tid != loop_tid
+        for _ in range(3):
+            await asyncio.sleep(0.01)
+    finally:
+        release.set()
+
+    receipt = await asyncio.wait_for(prep_task, timeout=3.0)
+    assert receipt is not None
+
+
+@pytest.mark.asyncio
+async def test_prepare_observes_acquisition_without_triggering_runtime_settings_read(signal_service):
+    from unittest.mock import Mock
+    from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
+    from omnibci.application.services.acquisition_service import AcquisitionAppService
+    from omnibci.bootstrap import _RuntimeSettings
+
+    service, _, _, _ = signal_service
+    get_calls = 0
+    stopped_view = SimpleNamespace(is_engine_ready=False, applied_snapshot=None)
+    runtime_settings = _RuntimeSettings(stopped_view, service.profiles)
+    orig_get = runtime_settings.get
+
+    def counting_get(key, default=None):
+        nonlocal get_calls
+        get_calls += 1
+        return orig_get(key, default)
+
+    runtime_settings.get = counting_get
+    service.acquisition = AcquisitionAppService(Mock(), settings=runtime_settings)
+
+    # Disconnected in-memory observation returns None cleanly without hitting _RuntimeSettings.get().
+    assert await service.prepare() is None
+    assert get_calls == 0
+
+    # Control: handle_get_status() on the same instance hits _RuntimeSettings.get().
+    service.acquisition.handle_get_status(GetAcquisitionStatusQuery())
+    assert get_calls > 0

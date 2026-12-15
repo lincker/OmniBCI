@@ -1,5 +1,6 @@
 """Schema-driven profiles; saving never silently activates changed values."""
 from dataclasses import asdict
+from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 
@@ -38,7 +39,7 @@ def list_profiles(kind: PluginKind | None = None,
 def create_profile(body: CreatePluginProfileRequest,
                    svc: ConfigurationService = Depends(get_configuration_service)):
     with configuration_errors():
-        values = {}
+        values: dict[str, Any] = {}
         try:
             selection = PluginSelection(**body.selection.model_dump())
             if body.processing_input is not None:

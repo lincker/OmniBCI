@@ -16,6 +16,7 @@ import logging
 import struct
 from dataclasses import asdict, dataclass
 from enum import IntEnum
+from typing import Any, cast
 
 import numpy as np
 
@@ -180,9 +181,9 @@ class Curry8DataReader(SignalSource):
         super().__init__(parameters=parameters, resource_root=resource_root)
         self._is_connected = False
         self._is_streaming = False
-        self.data_provider_ip = parameters.get("DATA_PROVIDER_IP", "127.0.0.1")
+        self.data_provider_ip = cast(str | None, parameters.get("DATA_PROVIDER_IP", "127.0.0.1"))
         self.data_provider_port = int(
-            parameters.get("DATA_PROVIDER_PORT", self.DEFAULT_PORT)
+            cast(Any, parameters.get("DATA_PROVIDER_PORT", self.DEFAULT_PORT))
         )
         timeout = parameters.get("timeout", 5.0)
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
@@ -246,7 +247,7 @@ class Curry8DataReader(SignalSource):
             raise RuntimeError("Stop the CURRY stream before requesting metadata")
         self._metadata = None
         await self._load_metadata()
-        metadata = self._metadata
+        metadata = cast(Curry8Metadata, self._metadata)
         signal_count = metadata.channel_count - 1
         if type(signal_count) is not int or signal_count < 1:
             raise ValueError("Source metadata requires a positive integer signal channel count")

@@ -23,7 +23,7 @@ from omnibci.application.configuration.definitions import (
 from omnibci.application.configuration.errors import ProfileRevisionConflict
 from omnibci.application.command_contracts import command_contract, command_event
 from omnibci.application.commands.acquisition_commands import StartStreamCommand
-from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
+from omnibci.application.services.acquisition_service import observe_acquisition_status
 
 from omnibci.shared.events import Event, EventType
 from omnibci.application.ports.engine_port import (
@@ -185,7 +185,7 @@ class NeuroEngineService(EnginePort):
             # the new EventBus — they were registered on the discarded one.
             snapshot: PreparedModuleConfig | RuntimeSnapshot | None = settings_snapshot
             if snapshot is None and self._snapshot_provider is not None:
-                snapshot = self._snapshot_provider()
+                snapshot = await asyncio.to_thread(self._snapshot_provider)
             if snapshot is None:
                 if self._snapshot_provider is not None:
                     raise ValueError("snapshot_provider must return a configuration dictionary")
@@ -333,7 +333,7 @@ class NeuroEngineService(EnginePort):
             if not self.is_engine_ready or self._acquisition is None:
                 raise RuntimeError("Start the engine and connect the source before reading")
             identity = self.runtime_identity or RuntimeIdentity()
-            source = self._acquisition.handle_get_status(GetAcquisitionStatusQuery())
+            source = observe_acquisition_status(self._acquisition)
             if (identity.generation != generation
                     or identity.module_revision("acquisition") != expected_revision
                     or not source.connected or source.connection_id != connection_id):
@@ -391,16 +391,23 @@ class NeuroEngineService(EnginePort):
             if not self.is_engine_ready:
                 if self._running or self._restart_blocked:
                     raise RuntimeError("Stop the unavailable engine to release its module resources")
+                if module == "acquisition" and self._acquisition is not None:
+                    self._acquisition.reset()
                 return
             boundary_error = None
+            quarantine_processing = module == "processing"
+            proc_epoch = None
             try:
                 if module == "processing" and self._signal_setup is not None:
                     await self._signal_setup.detach()
                 if module == "acquisition" and self._acquisition is not None and self.is_module_running(module):
+                    proc_epoch = self._admission.quarantine_epoch("processing")
+                    quarantine_processing = self.is_module_running("processing")
                     await self._acquisition.handle_stop_and_drain()
             except Exception as exc:
                 boundary_error = exc
-                self._admission.quarantine(str(exc), "processing")
+                if quarantine_processing:
+                    self._admission.quarantine(str(exc), "processing", expected_epoch=proc_epoch)
             try:
                 await self.stop_module_for_configuration(module)
             except Exception as exc:
@@ -426,11 +433,12 @@ class NeuroEngineService(EnginePort):
         await self._owned_lifecycle("stop", module, stop)
 
     async def start_module_for_configuration(self, module, snapshot):
+        engine = self._engine
         if (not self._admission.is_transition_owner or not self._admission.owns(module)
-                or not self.is_engine_ready):
+                or not self.is_engine_ready or engine is None):
             raise RuntimeError("A running transition must own module startup")
         config = PreparedModuleConfig.from_snapshot(snapshot)
-        await self._engine.start_module(module, config.to_dict())
+        await engine.start_module(module, config.to_dict())
         if module == "processing" and self._signal_setup is not None:
             self._signal_setup.reset()
         self._notify_state_changed(module)
@@ -438,7 +446,10 @@ class NeuroEngineService(EnginePort):
     async def stop_module_for_configuration(self, module):
         if not self._admission.is_transition_owner or not self._admission.owns(module):
             raise RuntimeError("A runtime transition must own module shutdown")
-        await self._engine.stop_module(module)
+        engine = self._engine
+        if engine is None:
+            raise RuntimeError("NeuroEngine is not initialised")
+        await engine.stop_module(module)
         self._notify_command_waiters(module)
         if module == "acquisition" and self._acquisition is not None:
             self._acquisition.reset()
@@ -468,11 +479,15 @@ class NeuroEngineService(EnginePort):
     async def _stop_engine_locked(self, cmd: StopEngineCommand) -> None:
         # Stop admission excludes new commands while the owned cleanup still
         # drains acquisition before disposing the graph.
-        if self._engine is None:
-            return
-        if not self._running and not self._restart_blocked and (
-            self._engine_thread is None or not self._engine_thread.is_alive()
+        if self._engine is None or (
+            not self._running
+            and not self._restart_blocked
+            and (self._engine_thread is None or not self._engine_thread.is_alive())
         ):
+            if self._acquisition is not None:
+                self._acquisition.reset()
+            if self._signal_setup is not None:
+                self._signal_setup.reset()
             return
         if self._acquisition is not None and self.is_module_running("acquisition"):
             try:
@@ -512,11 +527,11 @@ class NeuroEngineService(EnginePort):
             )
         self._needs_rebuild = True
         self._restart_blocked = False
-        self._admission.clear_quarantine(("acquisition", "processing"))
         if self._acquisition is not None:
             self._acquisition.reset()
         if self._signal_setup is not None:
             self._signal_setup.reset()
+        self._admission.clear_quarantine(("acquisition", "processing"))
         self._notify_state_changed(None)
         logger.info("NeuroEngine stopped")
 

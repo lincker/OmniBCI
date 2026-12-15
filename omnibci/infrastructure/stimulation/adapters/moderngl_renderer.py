@@ -15,6 +15,7 @@ Requires:
 from __future__ import annotations
 
 import sys
+from typing import Any
 
 import numpy as np
 import moderngl as mgl
@@ -88,9 +89,15 @@ class ModernGLRenderer:
         self._started = False
         self._ready = False
         self._closed = False
-        self._shutdown_error = None
-        for name in ("_ctx", "_prog_tex", "_prog_col", "_ibo", "_vbo_tex", "_vbo_col", "_vao_tex", "_vao_col"):
-            setattr(self, name, None)
+        self._shutdown_error: ExceptionGroup[Exception] | None = None
+        self._ctx: Any = None
+        self._prog_tex: Any = None
+        self._prog_col: Any = None
+        self._ibo: Any = None
+        self._vbo_tex: Any = None
+        self._vbo_col: Any = None
+        self._vao_tex: Any = None
+        self._vao_col: Any = None
 
     # ── Lifecycle ──────────────────────────────────────────────────────────
 

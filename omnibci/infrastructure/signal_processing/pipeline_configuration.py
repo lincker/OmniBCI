@@ -23,7 +23,7 @@ class ConfiguredPipeline:
 def load_filters(snapshot: dict, input_signal: SignalInfo) -> list[Filter]:
     """Each ordered filter slot owns a fresh plugin instance."""
     bindings = configured_bindings(snapshot)
-    return [load_configured_plugin(snapshot, binding.slot, "filter", Filter, input_signal=input_signal)
+    return [load_configured_plugin(snapshot, binding.slot, "filter", Filter, input_signal=input_signal)  # type: ignore[type-abstract]
             for binding in bindings if binding.kind == "filter"]
 
 
@@ -97,7 +97,7 @@ def build_pipeline_update(current: dict, candidate: dict, *, sample_rate: float 
         if binding.kind not in flexible:
             continue
         descriptor, parameters = resolve_configured_plugin(snapshot, binding.slot, binding.kind)
-        schema = descriptor.configuration_schema
+        schema = dict(descriptor.configuration_schema) if descriptor.configuration_schema is not None else None
         after = validate_parameters(schema, parameters) if schema is not None else parameters
         old = old_slots.get(binding.slot)
         if old is None or old.selection != binding.selection:
@@ -117,6 +117,6 @@ def build_pipeline_update(current: dict, candidate: dict, *, sample_rate: float 
 
     from .signal_configuration import mapped_input
     input_signal = mapped_input(signal_plan)
-    decoder = load_configured_plugin(snapshot, "processing.decoder", "decoder", Decoder, input_signal=input_signal)
+    decoder = load_configured_plugin(snapshot, "processing.decoder", "decoder", Decoder, input_signal=input_signal)  # type: ignore[type-abstract]
     filters = load_filters(snapshot, input_signal)
     return ConfiguredPipeline(decoder, tuple(filters), snapshot)

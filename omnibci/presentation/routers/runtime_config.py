@@ -52,7 +52,7 @@ def plan_configuration(body: RuntimePlanRequest, service=Depends(get_runtime_con
 @router.post("/apply", status_code=202, response_model=ApiResponse[RuntimeOperationResponse])
 async def apply_configuration(body: RuntimeApplyRequest, service=Depends(get_runtime_configuration)):
     with configuration_errors():
-        return ApiResponse(data=service.submit(body.plan_id, body.operation_id))
+        return ApiResponse(data=await service.submit_async(body.plan_id, body.operation_id))
 
 
 @router.get("/operations/{operation_id}", response_model=ApiResponse[RuntimeOperationResponse])

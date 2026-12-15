@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from omnibci.application.commands.acquisition_commands import (
-    ConnectDataProviderCommand, DisconnectDataProviderCommand, StartStreamCommand, StopStreamCommand,
+    ConnectDataProviderCommand, StartStreamCommand, StopStreamCommand,
 )
 from omnibci.application.commands.engine_commands import StartEngineCommand, StopEngineCommand
 from omnibci.application.services.command_result_service import CommandRejectedError
@@ -180,9 +180,10 @@ async def test_cnt_processing_attaches_independently_and_rejects_stale_connectio
         await container.acquisition_service.handle_stop_stream(StopStreamCommand())
 
         # Disconnect clears API readiness, and the worker rejects a receipt from that connection.
-        await container.acquisition_service.handle_disconnect(DisconnectDataProviderCommand())
+        await engine.stop_module("acquisition")
         assert signal.read()["readiness"]["ready"] is False
         assert profiles.repository.get_profile(saved_source.profile_id) == saved_source
+        await start_worker("acquisition")
         await container.acquisition_service.handle_connect(ConnectDataProviderCommand())
         reconnected = await container.acquisition_service.get_metadata()
         assert reconnected["connection_id"] != metadata["connection_id"]

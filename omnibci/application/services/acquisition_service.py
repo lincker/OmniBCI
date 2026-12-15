@@ -26,7 +26,6 @@ from omnibci.domain.signal_info import SignalInfo
 from omnibci.shared.events import EventType, Event
 from omnibci.application.commands.acquisition_commands import (
     ConnectDataProviderCommand,
-    DisconnectDataProviderCommand,
     StartStreamCommand,
     StopStreamCommand,
 )
@@ -94,6 +93,16 @@ class AcquisitionObservation:
         if _freeze_value(acquisition_binding_key(binding)) != self.descriptor_owner:
             return None
         return self.descriptor_copy()
+
+
+def observe_acquisition_status(acquisition: Any) -> AcquisitionObservation | AcquisitionStatusResult:
+    """Read in-memory acquisition state without triggering settings lookups; fall back for stubs."""
+    observe = getattr(acquisition, "observe", None)
+    if callable(observe):
+        observation = observe()
+        if isinstance(observation, AcquisitionObservation):
+            return observation
+    return acquisition.handle_get_status(GetAcquisitionStatusQuery())
 
 
 @dataclass(frozen=True)
@@ -216,23 +225,6 @@ class AcquisitionAppService:
         if prepare_processing:
             await self.prepare_processing()
         logger.info("ConnectDataProvider event dispatched")
-
-    async def handle_disconnect(self, cmd: DisconnectDataProviderCommand) -> None:
-        cleared = False
-        try:
-            if self._admission is not None:
-                async with self._admission.stop_transition("acquisition"):
-                    async with self._lifecycle_lock:
-                        cleared = self._clear_metadata(invalidate=True)
-                        await self._command_executor.request(EventType.DisconnectDataProvider, None)
-            else:
-                async with self._lifecycle_lock:
-                    cleared = self._clear_metadata(invalidate=True)
-                    await self._command_executor.request(EventType.DisconnectDataProvider, None)
-        finally:
-            if cleared:
-                self._notify_state_changed()
-        logger.info("DisconnectDataProvider event dispatched")
 
     async def handle_start_stream(self, cmd: StartStreamCommand, *, prepare_processing=True) -> None:
         await self._capture_descriptor()
@@ -583,25 +575,3 @@ class AcquisitionAppService:
                   else self._preview_provider(capture_id, sequence_id))
         self._require_preview_generation(generation)
         return deepcopy(cached)
-
-    # ------------------------------------------------------------------
-    # Internal
-    # ------------------------------------------------------------------
-
-    def _clear_metadata(self, *, invalidate: bool = False) -> bool:
-        with self._state_lock:
-            current = self._observation
-            had_metadata = (
-                current.descriptor is not None
-                or current.raw_metadata is not None
-                or current.descriptor_owner is not None
-            )
-            if had_metadata or invalidate:
-                self._observation = replace(
-                    current,
-                    descriptor=None,
-                    raw_metadata=None,
-                    descriptor_owner=None,
-                    invalidation_epoch=current.invalidation_epoch + (1 if invalidate else 0),
-                )
-            return had_metadata

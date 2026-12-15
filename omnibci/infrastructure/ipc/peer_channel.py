@@ -62,13 +62,13 @@ class PeerChannel:
         self._stale_tripped: bool = False
         self._monitor_fault: Optional[BaseException] = None
         self._monitor_task: Optional[asyncio.Task] = None
-        self._registered_outbound = set()
+        self._registered_outbound: set[EventType] = set()
         self._transport_started: bool = False
         self._started: bool = False
         self._dirty: bool = False
         self._lifecycle_lock = asyncio.Lock()
         self._channel_id = uuid4().hex
-        self._outbound = asyncio.Queue(maxsize=outbound_capacity)
+        self._outbound: asyncio.Queue[_Outbound | None] = asyncio.Queue(maxsize=outbound_capacity)
         self._sender_task: asyncio.Task | None = None
         self._in_flight: _Outbound | None = None
         self._delivery_fault: str | None = None

@@ -31,16 +31,17 @@ class StimulationAppService(OutputSession[StimulationProcess]):
         return self._process_manager.current_paradigm if self._process_manager else None
 
     def status(self, engine_ready):
+        epoch = self._admission.quarantine_epoch(self.role)
+        with self._state_lock:
+            config = self._config
+            enabled = self._enabled
         # Read process state outside _state_lock so slow child join() calls
         # cannot stall callers that only inspect in-memory session state.
         process_alive = self.process_alive
         paradigm = self.current_paradigm
-        with self._state_lock:
-            config = self._config
-            enabled = self._enabled
         managed = config is not None and config.is_auto_spawn(self.role)
         if managed and enabled and not process_alive:
-            self._observe_managed_exit(process_alive=False)
+            self._observe_managed_exit(process_alive=False, expected_epoch=epoch)
         connected = self.is_connected
         active = bool(enabled and (process_alive if managed else connected))
         return {"active": active, "connected": connected, "process_alive": process_alive,
@@ -107,6 +108,8 @@ class StimulationAppService(OutputSession[StimulationProcess]):
                         return
                     if not self._host.is_peer_ready(STIMULATION_PEER):
                         await self._host.ensure_peer_ready(STIMULATION_PEER, config.to_dict())
+                    if self._command_results is None:
+                        raise RuntimeError("No Stimulation command broker is configured")
                     await self._command_results.request(EventType.StopStimulation)
                     self._stop_confirmed = True
                 await self._host.close_peer(STIMULATION_PEER)
@@ -125,6 +128,9 @@ class StimulationAppService(OutputSession[StimulationProcess]):
         entered = False
         try:
             reservation = self._admission.reserve_command(STIMULATION_PEER)
+            command_results = self._command_results
+            if command_results is None:
+                raise RuntimeError("No Stimulation command broker is configured")
             if not self.is_active or not self.is_connected:
                 raise RuntimeError("Start stimulation before starting a trial" if event_type == EventType.StartStimTrial
                                    else "Start stimulation before sending a command")
@@ -135,7 +141,7 @@ class StimulationAppService(OutputSession[StimulationProcess]):
                 try:
                     with self._admission.command(STIMULATION_PEER, reservation=reservation):
                         try:
-                            return await self._command_results.request(event_type, payload)
+                            return await command_results.request(event_type, payload)
                         except (CommandTimeoutError, CommandDeliveryError) as exc:
                             if isinstance(exc, CommandTimeoutError) or exc.execution_unknown:
                                 self._admission.quarantine(str(exc), STIMULATION_PEER)
@@ -167,12 +173,8 @@ class StimulationAppService(OutputSession[StimulationProcess]):
     async def handle_start_trial(self, cmd: StartStimTrialCommand):
         await self.request(EventType.StartStimTrial, {"n_trials": cmd.n_trials, "trial_params": cmd.trial_params})
 
-    def _admitted_for_feedback(self):
-        try:
-            with self._admission.command(STIMULATION_PEER):
-                return True
-        except RuntimeError:
-            return False
+    def _admitted_for_feedback(self) -> bool:
+        return self._admission.can_admit_command(STIMULATION_PEER)
 
     def _forward_feedback(self, event=None):
         try:

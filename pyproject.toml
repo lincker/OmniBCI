@@ -79,16 +79,27 @@ markers = [
 ]
 
 # ============================================================================
-# mypy (D2 type gate: omnibci.domain + omnibci.sdk + omnibci.application)
+# mypy (full omnibci package type gate)
 #
 # Run locally with:
-#   mypy -p omnibci.domain -p omnibci.sdk -p omnibci.application
+#   mypy -p omnibci
 # ============================================================================
 [tool.mypy]
 python_version = "3.14"
+check_untyped_defs = true
 show_error_codes = true
 warn_unused_ignores = true
 warn_redundant_casts = true
+
+[[tool.mypy.overrides]]
+module = [
+    "OpenGL.*",
+    "glfw",
+    "mne",
+    "scipy.*",
+    "sklearn.*",
+]
+ignore_missing_imports = true
 
 # ============================================================================
 # import-linter architecture contracts

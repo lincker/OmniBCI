@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import BinaryIO, Callable, Mapping
+from typing import Callable, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -310,7 +310,7 @@ class StaticMarketRepository:
         if not (parsed.scheme == "http" and self.allow_http and loopback):
             raise MarketRepositoryError("Repository URLs require HTTPS; test HTTP is limited to literal loopback")
 
-    def _transfer(self, url: str, output: BinaryIO, maximum: int, expected_size: int | None = None) -> str:
+    def _transfer(self, url: str, output: io.Writer[bytes], maximum: int, expected_size: int | None = None) -> str:
         request = Request(url, headers={
             "Accept-Encoding": "identity", "User-Agent": "OmniBCI-Plugin-Market/1",
         })
@@ -411,13 +411,15 @@ def configured_market_repository(*, max_archive_bytes: int | None = None, enviro
     from omnibci.application.plugin_management.market import PluginMarketError
 
     environment = os.environ if environ is None else environ
-    names = ("OMNIBCI_MARKET_URL", "OMNIBCI_MARKET_REPOSITORY_ID", "OMNIBCI_MARKET_TRUSTED_KEYS")
-    values = [environment.get(name) for name in names]
-    if all(value is None for value in values):
+    url = environment.get("OMNIBCI_MARKET_URL")
+    repository_id = environment.get("OMNIBCI_MARKET_REPOSITORY_ID")
+    encoded_keys = environment.get("OMNIBCI_MARKET_TRUSTED_KEYS")
+    if url is None and repository_id is None and encoded_keys is None:
         return None
-    if any(not isinstance(value, str) or not value.strip() for value in values):
+    if (not isinstance(url, str) or not url.strip()
+            or not isinstance(repository_id, str) or not repository_id.strip()
+            or not isinstance(encoded_keys, str) or not encoded_keys.strip()):
         raise PluginMarketError("Market configuration requires URL, repository ID and trusted public keys together")
-    url, repository_id, encoded_keys = values
     if len(url) > 2048 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", repository_id):
         raise PluginMarketError("Configured market URL or repository ID is invalid")
     if len(encoded_keys) > 64 * 1024:

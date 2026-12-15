@@ -126,8 +126,10 @@ class ConfigurationTransactions:
         results = []
         target = payload["command_id"]
         if self._pending is not None and self._pending[0] == target:
-            results.append(self.cancel_pending("Cancelled before the trial boundary",
-                                               generation=generation, revision=revision, engine_revision=engine_revision))
+            cancelled = self.cancel_pending("Cancelled before the trial boundary",
+                                            generation=generation, revision=revision, engine_revision=engine_revision)
+            if cancelled is not None:
+                results.append(cancelled)
         result = self._results.get(target)
         if result is None:
             # A cancellation received before a delayed stage command is a

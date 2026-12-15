@@ -208,3 +208,31 @@ def test_load_data_source_uses_pinned_parameters_without_registry_or_global_sett
     load_entrypoint.assert_called_once_with(descriptor, SignalSource)
     assert worker.data_source._chunk_size == 37
     assert worker.data_source.file_path.endswith("selected.cnt")
+
+
+def test_shutdown_disconnect_failure_is_logged_to_worker_log_queue():
+    records = Queue()
+    commands = Queue()
+    commands.put((AcquisitionCommand.connect, CommandRequest("connect")))
+    commands.put((AcquisitionCommand.stop_acquisition, None))
+    events = MagicMock()
+    source = MagicMock(
+        spec=SignalSource, trigger_mode="events", resume_mode="restart-only", provenance="device-reported",
+    )
+    source.disconnect.side_effect = RuntimeError("device busy on close")
+    worker = AcquisitionWorker(commands, MagicMock(), events, log_queue=records, settings_snapshot={
+        "PLUGINS.bindings": [_source_binding()], "CONFIG.generation": "generation",
+    })
+    worker.data_source = source
+
+    with pytest.raises(RuntimeError, match="device busy on close"):
+        worker._run()
+
+    forwarded = []
+    while not records.empty():
+        forwarded.append(records.get_nowait())
+    errors = [rec for rec in forwarded if rec["levelno"] >= logging.ERROR]
+    assert len(errors) == 1
+    assert "source_id=test.source/default@1.0.0 generation=generation" in errors[0]["msg"]
+    assert "disconnect source during shutdown" in errors[0]["msg"]
+    assert "device busy on close" in errors[0]["msg"]

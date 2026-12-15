@@ -16,7 +16,7 @@ def mapped_input(plan):
 def load_signal_pipeline(snapshot, plan):
     from .pipeline_configuration import load_filters
     input_signal = mapped_input(plan)
-    decoder = load_configured_plugin(snapshot, "processing.decoder", "decoder", Decoder, input_signal=input_signal)
-    detector = load_configured_plugin(snapshot, "processing.epoch_detector", "epoch_detector", EpochDetector,
+    decoder = load_configured_plugin(snapshot, "processing.decoder", "decoder", Decoder, input_signal=input_signal)  # type: ignore[type-abstract]
+    detector = load_configured_plugin(snapshot, "processing.epoch_detector", "epoch_detector", EpochDetector,  # type: ignore[type-abstract]
                                       input_signal=input_signal)
     return decoder, detector, load_filters(snapshot, input_signal)

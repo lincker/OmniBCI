@@ -33,7 +33,7 @@ def signal_info(
         name = names[index] if names else None
         generated = name is None or isinstance(name, str) and not name.strip()
         channels.append(ChannelDescriptor(
-            index=index, name=f"CH{index + 1}" if generated else name,
+            index=index, name=f"CH{index + 1}" if (name is None or generated) else name,
             channel_id=None if channel_ids is None else channel_ids[index],
             name_provenance="generated" if generated else None,
             signal_type=types[index], unit=units[index],

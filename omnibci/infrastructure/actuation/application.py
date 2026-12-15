@@ -74,17 +74,17 @@ class Actuation(OutputNodeHost):
         # Pending intents are a latest-value mailbox, not a FIFO backlog.  A
         # command already executing remains serial; among commands waiting for
         # it, only the newest valid intent is retained.
-        self.command_queue = Queue(maxsize=1)
+        self.command_queue: Queue[ActuationIntent] = Queue(maxsize=1)
         self.actuator = Actuator(settings_snapshot=self._runtime_snapshot)
-        self._heartbeat_task = None
+        self._heartbeat_task: asyncio.Task[None] | None = None
         self._paused = self._external_node
-        self._execution_task = None
-        self._settlement_tasks = set()
+        self._execution_task: asyncio.Task[Any] | None = None
+        self._settlement_tasks: set[asyncio.Task[Any]] = set()
         self._settlement_lock = asyncio.Lock()
-        self._device_executor = None
+        self._device_executor: ThreadPoolExecutor | None = None
         self._device_ready = False
         self._outputs_settled = False
-        self._settlement_error = None
+        self._settlement_error: BaseException | None = None
 
     async def serve(self):
         startup_complete = False
@@ -143,7 +143,7 @@ class Actuation(OutputNodeHost):
         """Settle owned calls, confirm outputs, release the device, then close IPC."""
         self._paused = True
         self.should_stop = True
-        errors = []
+        errors: list[BaseException] = []
         pending = tuple(self._settlement_tasks)
         if pending:
             results = await asyncio.gather(*pending, return_exceptions=True)
@@ -262,7 +262,7 @@ class Actuation(OutputNodeHost):
             # await_owned has joined the device call. Caller cancellation must
             # not erase its outcome or claim an executed command was cancelled.
             task = self._execution_task
-            if task.cancelled():
+            if task is None or task.cancelled():
                 reply = self._execution_fault("COMMAND_INTERRUPTED", command, "Device execution completion is unconfirmed")
             elif (error := task.exception()) is not None:
                 reply = self._execution_fault("COMMAND_FAILED", command, str(error))

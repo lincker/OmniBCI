@@ -70,6 +70,11 @@ def file_lock(
         if os.name == "nt":
             import msvcrt
 
+            locking = getattr(msvcrt, "locking")
+            lk_lock = getattr(msvcrt, "LK_LOCK")
+            lk_nblck = getattr(msvcrt, "LK_NBLCK")
+            lk_unlck = getattr(msvcrt, "LK_UNLCK")
+
             stream.seek(0, os.SEEK_END)
             if stream.tell() == 0:
                 stream.write(b"\0")
@@ -77,21 +82,26 @@ def file_lock(
 
             def acquire(*, blocking: bool) -> None:
                 stream.seek(0)
-                mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
-                msvcrt.locking(stream.fileno(), mode, 1)
+                mode = lk_lock if blocking else lk_nblck
+                locking(stream.fileno(), mode, 1)
 
             def release() -> None:
                 stream.seek(0)
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                locking(stream.fileno(), lk_unlck, 1)
         else:
             import fcntl
 
+            flock = getattr(fcntl, "flock")
+            lock_ex = getattr(fcntl, "LOCK_EX")
+            lock_nb = getattr(fcntl, "LOCK_NB")
+            lock_un = getattr(fcntl, "LOCK_UN")
+
             def acquire(*, blocking: bool) -> None:
-                flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(stream.fileno(), flags)
+                flags = lock_ex if blocking else (lock_ex | lock_nb)
+                flock(stream.fileno(), flags)
 
             def release() -> None:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                flock(stream.fileno(), lock_un)
 
         if deadline is None and timeout_s is not None:
             deadline = time.monotonic() + timeout_s
@@ -152,11 +162,10 @@ def strict_json_loads(
     def reject_constant(value: str):
         raise error_cls(f"Non-finite JSON value is forbidden: {value}")
 
-    kwargs = {"object_pairs_hook": unique_object}
-    if reject_non_finite:
-        kwargs["parse_constant"] = reject_constant
     try:
-        return json.loads(raw, **kwargs)
+        if reject_non_finite:
+            return json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+        return json.loads(raw, object_pairs_hook=unique_object)
     except error_cls:
         raise
     except (ValueError, UnicodeError, RecursionError) as exc:

@@ -2,6 +2,7 @@
 Stimulation domain commands.
 """
 from dataclasses import dataclass
+from typing import Any
 from omnibci.application.plugin_management.schema import validate_parameters
 
 
@@ -19,7 +20,7 @@ class StopStimulationCommand:
 class StartStimTrialCommand:
     """A bounded batch of explicit, independent per-trial JSON objects."""
 
-    trial_params: list[dict[str, object]]
+    trial_params: list[dict[str, Any]]
     n_trials: int = 1
 
     def __post_init__(self) -> None:

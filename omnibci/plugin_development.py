@@ -78,7 +78,7 @@ def _prepare_run(project, configuration, contribution, companions, workspace, *,
         selected_binding = False
         for name, current in modules.items():
             candidate = profiles.propose(name, current["bindings"], settings=current["settings"])
-            profiles.validate_module(candidate, active_kinds=MODULE_KINDS[name])
+            profiles.validate_module(candidate, active_kinds=set(MODULE_KINDS[name]))
             for binding in candidate.bindings:
                 descriptor = store.catalog.resolve_selection(binding.kind, binding.selection)
                 check_engines(descriptor.package.engines, store.installer.host_version)
@@ -127,7 +127,7 @@ def _wait_host(process):
         except KeyboardInterrupt:
             if not stopping:
                 stopping = True
-                process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+                process.send_signal(getattr(signal, "CTRL_BREAK_EVENT") if os.name == "nt" else signal.SIGINT)
             print("Waiting for development host resource cleanup...", file=sys.stderr)
 
 
@@ -152,7 +152,7 @@ def develop_project(project: Path, configuration: Path, contribution: str, *, co
         process = subprocess.Popen(
             [sys.executable, "-I", "-B", "-X", "utf8", "-m", "omnibci.plugin_development", str(run), str(port)],
             cwd=workspace, env=_child_environment(run), start_new_session=os.name != "nt",
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP") if os.name == "nt" else 0,
         )
         result = _wait_host(process)
         if result != 0:
@@ -207,7 +207,7 @@ def main():
     run, port = Path(sys.argv[1]).resolve(), int(sys.argv[2])
     app = _create_app(run)
     if os.name == "nt":
-        signal.signal(signal.SIGBREAK, signal.default_int_handler)
+        signal.signal(getattr(signal, "SIGBREAK"), signal.default_int_handler)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, access_log=False))
     try:
         server.run()

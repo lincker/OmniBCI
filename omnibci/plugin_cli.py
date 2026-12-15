@@ -40,7 +40,7 @@ def main(argv=None):
         if args.command == "develop":
             from omnibci.plugin_development import develop_project
             if os.name == "nt":
-                signal.signal(signal.SIGBREAK, signal.default_int_handler)
+                signal.signal(getattr(signal, "SIGBREAK"), signal.default_int_handler)
             return develop_project(args.project, args.configuration, args.contribution,
                                    companions=args.companion, port=args.port, command_timeout=args.command_timeout)
         if args.command == "clean-legacy":

@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import time
+from typing import Any, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -102,7 +103,7 @@ def fetch_node_configuration(server_url: str, role: str, api_token: str | None =
     if (not isinstance(data, dict) or not isinstance(data.get("state"), str)
             or data["state"] not in {"selected", "running"}):
         raise ValueError("Server returned an invalid node configuration state")
-    configuration = NodeConfiguration.from_dict(data.get("configuration"))
+    configuration = NodeConfiguration.from_dict(cast(dict[Any, Any], data.get("configuration")))
     if configuration.role != role:
         raise ValueError("Server returned configuration for a different node role")
     if data["state"] == "selected":

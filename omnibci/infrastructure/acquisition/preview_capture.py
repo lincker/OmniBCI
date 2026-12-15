@@ -2,6 +2,7 @@
 import logging
 from queue import Full
 from time import monotonic
+from typing import Any
 
 import numpy as np
 
@@ -36,14 +37,14 @@ class PreviewCapture:
         self._clock = clock
         self._deadline = None
         self._selection = None
-        self._state = {
+        self._state: dict[str, Any] = {
             "capture_id": None, "generation": None, "acquisition_revision": None, "engine_revision": None,
             "source_id": None, "connection_id": None, "status": "idle", "reason": None,
             "continuous": False, "last_enqueued_sequence": None,
             "observed": 0, "enqueued": 0, "dropped": 0, "oversized": 0, "enqueued_bytes": 0,
         }
 
-    def start(self, capture_id: str, selection: PreviewSelection | None, identity: dict,
+    def start(self, capture_id: object, selection: PreviewSelection | None, identity: dict,
               *, continuous: bool = False) -> dict:
         if type(continuous) is not bool:
             raise ValueError("continuous must be a boolean")
@@ -102,9 +103,9 @@ class PreviewCapture:
         channel_count, total_samples = samples_arr.shape
         trigger_row_index = channel_count
         if self._selection is None:
-            rows = tuple(range(min(MAX_ROWS, channel_count)))
+            default_rows = tuple(range(min(MAX_ROWS, channel_count)))
             self._selection = PreviewSelection(
-                rows=rows, sample_count=min(MAX_SAMPLES, MAX_VALUES // (len(rows) + 1)),
+                rows=default_rows, sample_count=min(MAX_SAMPLES, MAX_VALUES // (len(default_rows) + 1)),
             )
         selection = self._selection
         if any(row >= channel_count for row in selection.rows):

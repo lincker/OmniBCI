@@ -153,7 +153,8 @@ def _verify_prepared_declarations(binding: ProfileBinding, record: dict, *,
     if not declared_names.issubset(record['dependencies']):
         raise ValueError('Prepared artifact environment omits declared dependencies')
     check_dependencies(requires, environment['libraries'])
-    validate_parameters(descriptor.configuration_schema, binding.parameters)
+    schema = dict(descriptor.configuration_schema) if descriptor.configuration_schema is not None else None
+    validate_parameters(schema, binding.parameters)
     # Detect edits while reading schemas/declarations, before any code import.
     if not verify_inventory_unchanged(location, files, stats):
         raise ValueError('Prepared artifact content changed while reading declarations')

@@ -106,19 +106,23 @@ class RuntimeConfigurationService:
     _PLAN_TTL_S = 300
     _MAX_PLANS = 32
 
-    def __init__(self, profiles, engine, *, executor=None, reference_guard=None, stimulation=None, actuation=None):
+    def __init__(self, profiles, engine, *, executor=None, reference_guard=None, stimulation=None, actuation=None,
+                 package_epoch=None):
         self.stimulation = stimulation
         self.actuation = actuation
         self.profiles = profiles
         self.engine = engine
         self.executor = executor
         self.reference_guard = reference_guard or nullcontext
+        self._package_epoch = package_epoch
         self._plans: OrderedDict[str, PlannedConfiguration] = OrderedDict()
         self._operations: OrderedDict[str, dict] = OrderedDict()
         self._active_operations: dict[str, str] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._pending_packages: dict[str, tuple] = {}
         self._current_requests: dict[str, tuple] = {}
+        self._revision_epochs: dict[str, int] = {section: 0 for section in SECTIONS}
+        self._active_writes: dict[str, int] = {section: 0 for section in SECTIONS}
         self._lock = RLock()
         self._state_listeners = []
 
@@ -352,25 +356,105 @@ class RuntimeConfigurationService:
         except (ValueError, AttributeError) as exc:
             raise PluginSchemaError("operation_id must be a canonical UUID") from exc
 
+    def notify_section_changed(self, section: str) -> None:
+        with self._lock:
+            if section in self._revision_epochs:
+                self._revision_epochs[section] += 1
+
+    def _begin_write_locked(self, sections) -> tuple[str, ...]:
+        tracked = tuple(section for section in sections if section in self._active_writes)
+        for section in tracked:
+            self._active_writes[section] += 1
+        return tracked
+
+    def _end_write_locked(self, sections, *, bump_epoch: bool = True) -> None:
+        for section in sections:
+            if section in self._active_writes:
+                self._active_writes[section] -= 1
+                if bump_epoch:
+                    self._revision_epochs[section] += 1
+
+    def _finish_write(self, sections) -> None:
+        if sections:
+            with self._lock:
+                self._end_write_locked(sections)
+
+    def _sections_conflicted_locked(self, expected_revisions, snapshot_epochs) -> bool:
+        return any(
+            self._active_writes.get(section, 0) > 0
+            or self._revision_epochs.get(section) != snapshot_epochs.get(section)
+            for section in expected_revisions
+        )
+
+    def _existing_operation_locked(self, plan_id: str, operation_id: str):
+        if operation_id not in self._operations:
+            return None
+        operation = self._operations[operation_id]
+        if operation["plan_id"] != plan_id:
+            raise ProfileRevisionConflict("Operation ID was already used for a different plan")
+        return deepcopy(operation)
+
+    def _recheck_plan_runtime(self, plan: ConfigurationPlan) -> None:
+        if not plan_matches(plan, self.engine, self.stimulation, self.actuation):
+            raise ProfileRevisionConflict("Runtime or module configuration changed; create a new plan")
+        if plan.module not in OUTPUT_MODULES and not plan.running and self.engine.foundation_requires_cleanup:
+            raise ProfileRevisionConflict(
+                "The previous engine still owns resources; stop it before selecting configuration"
+            )
+        if (plan.running and plan.module in ("acquisition", "processing") and plan.strategy != "no_change"
+                and self.engine.is_module_running(plan.module) == (plan.strategy == "select_on_start")):
+            raise ProfileRevisionConflict("Module state changed; create a new plan")
+
+    def _existing_current_operation_locked(self, operation_id: str, request):
+        if operation_id not in self._operations:
+            return False, None
+        if self._current_requests.get(operation_id) != request:
+            raise ProfileRevisionConflict("Operation ID was already used for a different request")
+        return True, self._tasks.get(operation_id)
+
     async def execute_current(self, module, action, *, operation_id, configuration):
         """Apply the submitted values and finish their action under one owner."""
         if module not in MODULES or action != ("connect" if module == "acquisition" else "start"):
             raise PluginSchemaError("Unsupported current configuration action")
         self._validate_operation_id(operation_id)
         request = module, action, deepcopy(configuration)
+        with self._lock:
+            already_recorded, existing_task = self._existing_current_operation_locked(operation_id, request)
+        if already_recorded:
+            if existing_task is not None:
+                await asyncio.shield(existing_task)
+            return self.operation(operation_id)
+        engine_missing = False
+        engine_epoch: int | None = None
+        module_epoch: int | None = None
+        if module not in OUTPUT_MODULES and self.engine.is_engine_ready:
+            engine_epoch = self._admission.quarantine_epoch("engine")
+            module_epoch = self._admission.quarantine_epoch(module)
+            try:
+                engine_missing = (await asyncio.to_thread(self.profiles.get_engine)) is None
+            except Exception:
+                with self._lock:
+                    already_recorded, existing_task = self._existing_current_operation_locked(operation_id, request)
+                if already_recorded:
+                    if existing_task is not None:
+                        await asyncio.shield(existing_task)
+                    return self.operation(operation_id)
+                raise
         with self.reference_guard(), self._lock:
-            if operation_id in self._operations:
-                if self._current_requests.get(operation_id) != request:
-                    raise ProfileRevisionConflict("Operation ID was already used for a different request")
-                task = self._tasks.get(operation_id)
-            else:
+            already_recorded, task = self._existing_current_operation_locked(operation_id, request)
+            if not already_recorded:
+                if (engine_epoch is not None and (
+                    not self.engine.is_engine_ready
+                    or self._admission.quarantine_epoch("engine") != engine_epoch
+                    or self._admission.quarantine_epoch(module) != module_epoch
+                )):
+                    raise ProfileRevisionConflict("Runtime state changed; retry the current action")
                 if self.executor is None:
                     raise RuntimeError("Runtime configuration executor is unavailable")
                 if self._admission.requires_recovery(module):
                     raise ProfileRevisionConflict("Resolve or stop the uncertain runtime module before starting")
                 start_foundation = module in ("acquisition", "processing") and not self.engine.is_engine_ready
-                scopes = ENGINE_MODULES if (start_foundation or module not in OUTPUT_MODULES
-                                            and self.profiles.get_engine() is None) else (module,)
+                scopes = ENGINE_MODULES if (start_foundation or engine_missing) else (module,)
                 reservation = self._admission.reserve_transition(scopes, recovery=start_foundation)
                 self._current_requests[operation_id] = request
                 self._operations[operation_id] = dict(
@@ -379,9 +463,7 @@ class RuntimeConfigurationService:
                     error=None, rolled_back=False, result=None,
                 )
                 self._active_operations[module] = operation_id
-                self._pending_packages[operation_id] = scopes, {
-                    "PLUGINS.bindings": deepcopy(configuration.get("bindings", ())),
-                }
+                self._pending_packages[operation_id] = scopes, {"PLUGINS.bindings": []}
                 try:
                     task = asyncio.create_task(self._execute_current(operation_id, module, action, request[2], scopes, reservation))
                     self._tasks[operation_id] = task
@@ -400,53 +482,75 @@ class RuntimeConfigurationService:
 
     async def _execute_current(self, operation_id, module, action, configuration, scopes, reservation):
         operation = self._operations[operation_id]
+        write_sections: tuple[str, ...] = ()
         def progress(stage):
             with self._lock:
                 operation.update(status="applying", stage=stage)
             self._notify_state_changed()
         try:
             with self._admission.transition(scopes, reservation=reservation):
-                progress("validating")
-                candidate = self.profiles.propose(module, configuration["bindings"], settings=configuration["settings"])
-                previous = self.profiles.get_module(module)
-                if (previous.revision if previous else None) != configuration["expected_revision"]:
-                    raise ProfileRevisionConflict("The module configuration changed; reload before starting")
-                kinds = MODULE_KINDS[module] if candidate.settings.get(f"{module.upper()}.auto_spawn", True) else set()
-                self.profiles.validate_module(candidate, active_kinds=kinds)
-                required = {"acquisition": {"acquisition.source"},
-                            "processing": {"processing.decoder", "processing.epoch_detector"},
-                            "stimulation": {"stimulation.paradigm"}, "actuation": {"actuation.effector"}}[module]
-                if required - {binding.slot for binding in candidate.bindings}:
-                    raise PluginSchemaError("Missing required selections: " + ", ".join(sorted(required)))
-                if module == "acquisition":
-                    status = self.executor.acquisition_status()
-                    if status.connected or status.streaming:
-                        raise ProfileRevisionConflict("Stop reading and disconnect before connecting the source")
-                    if (previous is None or previous.revision != candidate.revision) and self.engine.is_module_running(module):
-                        await self.engine.stop_module_for_configuration(module)
-                stored = self._prepare(module, candidate, configuration["expected_revision"])
-                if stored.plan.errors:
-                    raise PluginSchemaError("; ".join(stored.plan.errors))
-                if not self._admission.owns(operation_scopes(stored)):
-                    raise ProfileRevisionConflict("Runtime scope changed; retry the current action")
-                with self._lock:
-                    operation.update(plan_id=stored.plan.plan_id, target_revisions=stored.plan.target_revisions)
-                    self._pending_packages[operation_id] = scopes, {
-                        "PLUGINS.bindings": [binding.to_dict() for binding in candidate.bindings],
-                    }
-                result = await self.executor.execute(stored, progress, operation_id=operation_id)
-                with self._lock:
-                    operation["result"] = {**result, "configuration_applied": True}
-                progress(action)
-                outcome = await self.executor.execute_current_action(stored, action)
-                with self._lock:
-                    operation["result"]["action"] = outcome
+                try:
+                    progress("validating")
+
+                    def _validate_current():
+                        candidate = self.profiles.propose(module, configuration["bindings"], settings=configuration["settings"])
+                        previous = self.profiles.get_module(module)
+                        if (previous.revision if previous else None) != configuration["expected_revision"]:
+                            raise ProfileRevisionConflict("The module configuration changed; reload before starting")
+                        kinds = MODULE_KINDS[module] if candidate.settings.get(f"{module.upper()}.auto_spawn", True) else set()
+                        self.profiles.validate_module(candidate, active_kinds=kinds)
+                        required = {"acquisition": {"acquisition.source"},
+                                    "processing": {"processing.decoder", "processing.epoch_detector"},
+                                    "stimulation": {"stimulation.paradigm"}, "actuation": {"actuation.effector"}}[module]
+                        if required - {binding.slot for binding in candidate.bindings}:
+                            raise PluginSchemaError("Missing required selections: " + ", ".join(sorted(required)))
+                        return candidate, previous, kinds
+
+                    candidate, previous, kinds = await asyncio.to_thread(_validate_current)
+                    if module == "acquisition":
+                        status = self.executor.acquisition_status()
+                        if status.connected or status.streaming:
+                            raise ProfileRevisionConflict("Stop reading and disconnect before connecting the source")
+                        if (previous is None or previous.revision != candidate.revision) and self.engine.is_module_running(module):
+                            await self.engine.stop_module_for_configuration(module)
+                    stored = await asyncio.to_thread(self._prepare, module, candidate, configuration["expected_revision"])
+                    if stored.plan.errors:
+                        raise PluginSchemaError("; ".join(stored.plan.errors))
+                    if not self._admission.owns(operation_scopes(stored)):
+                        raise ProfileRevisionConflict("Runtime scope changed; retry the current action")
+
+                    planned_writes = tuple(stored.plan.target_revisions) if stored.plan.strategy != "no_change" else ()
+
+                    def _pin_candidate():
+                        nonlocal write_sections
+                        with self.reference_guard():
+                            self.profiles.validate_module(candidate, active_kinds=kinds)
+                            with self._lock:
+                                operation.update(plan_id=stored.plan.plan_id, target_revisions=stored.plan.target_revisions)
+                                self._pending_packages[operation_id] = scopes, {
+                                    "PLUGINS.bindings": [binding.to_dict() for binding in candidate.bindings],
+                                }
+                                write_sections = self._begin_write_locked(planned_writes)
+
+                    await asyncio.to_thread(_pin_candidate)
+                    try:
+                        result = await self.executor.execute(stored, progress, operation_id=operation_id)
+                    finally:
+                        self._finish_write(write_sections)
+                        write_sections = ()
+                    with self._lock:
+                        operation["result"] = {**result, "configuration_applied": True}
+                    progress(action)
+                    outcome = await self.executor.execute_current_action(stored, action)
+                    with self._lock:
+                        operation["result"]["action"] = outcome
+                except (CommandTimeoutError, CommandDeliveryError) as exc:
+                    if isinstance(exc, CommandTimeoutError) or exc.execution_unknown:
+                        self._admission.quarantine(str(exc), module)
+                    raise
             if module in ("acquisition", "processing"):
                 await self.executor.prepare_processing()
         except BaseException as exc:
-            unknown = isinstance(exc, CommandTimeoutError) or isinstance(exc, CommandDeliveryError) and exc.execution_unknown
-            if unknown:
-                self._admission.quarantine(str(exc), module)
             with self._lock:
                 operation.update(status="recovery_required" if self._admission.requires_recovery(module)
                                  or getattr(exc, "recovery_required", False) else "failed",
@@ -455,6 +559,8 @@ class RuntimeConfigurationService:
             with self._lock:
                 operation.update(status="succeeded", stage="complete")
         finally:
+            self._finish_write(write_sections)
+            write_sections = ()
             with self._lock:
                 self._tasks.pop(operation_id, None)
                 if operation["status"] != "recovery_required":
@@ -469,44 +575,102 @@ class RuntimeConfigurationService:
                 self._operations.pop(identifier)
                 self._current_requests.pop(identifier, None)
 
+    def _enqueue_plan_locked(self, plan_id: str, operation_id: str, stored: PlannedConfiguration):
+        scopes = operation_scopes(stored)
+        if self._admission.requires_recovery(scopes):
+            raise ProfileRevisionConflict("Resolve or stop the uncertain runtime modules before applying again")
+        if self.executor is None:
+            raise RuntimeError("Runtime configuration executor is unavailable")
+        reservation = self._admission.reserve_transition(scopes)
+        write_sections = self._begin_write_locked(
+            stored.plan.target_revisions if stored.plan.strategy != "no_change" else ()
+        )
+        operation = dict(operation_id=operation_id, plan_id=plan_id,
+                         module=stored.plan.module, affected_modules=list(scopes),
+                         target_revisions=stored.plan.target_revisions, status="queued", stage="queued",
+                         error=None, rolled_back=False, result=None)
+        self._operations[operation_id] = operation
+        self._active_operations[stored.plan.module] = operation_id
+        self._pending_packages[operation_id] = scopes, {
+            "PLUGINS.bindings": [binding.to_dict() for candidate in stored.candidates.values()
+                                 for binding in candidate.bindings],
+        }
+        self._trim_operations()
+        try:
+            self._tasks[operation_id] = asyncio.create_task(
+                self._execute(operation_id, stored, reservation, write_sections)
+            )
+        except BaseException:
+            self._end_write_locked(write_sections, bump_epoch=False)
+            self._admission.release_reservation(reservation)
+            self._operations.pop(operation_id)
+            self._active_operations.pop(stored.plan.module)
+            self._pending_packages.pop(operation_id)
+            raise
+        self._notify_state_changed()
+        return deepcopy(operation)
+
     def submit(self, plan_id: str, operation_id: str):
         self._validate_operation_id(operation_id)
         with self.reference_guard(), self._lock:
-            if operation_id in self._operations:
-                operation = self._operations[operation_id]
-                if operation["plan_id"] != plan_id:
-                    raise ProfileRevisionConflict("Operation ID was already used for a different plan")
-                return deepcopy(operation)
+            existing = self._existing_operation_locked(plan_id, operation_id)
+            if existing is not None:
+                return existing
             stored = self.resolve_plan(plan_id)
+            return self._enqueue_plan_locked(plan_id, operation_id, stored)
+
+    async def submit_async(self, plan_id: str, operation_id: str):
+        self._validate_operation_id(operation_id)
+        with self._lock:
+            existing = self._existing_operation_locked(plan_id, operation_id)
+            if existing is not None:
+                return existing
+            revision_epochs = dict(self._revision_epochs)
+            planned = self._plans.get(plan_id)
+            candidate_packages = (
+                tuple(dict.fromkeys(
+                    (binding.selection.package_id, binding.selection.version)
+                    for candidate in planned.candidates.values()
+                    for binding in candidate.bindings
+                ))
+                if planned is not None else ()
+            )
+        pkg_epochs = (
+            tuple(self._package_epoch(package_id, version) for package_id, version in candidate_packages)
+            if self._package_epoch is not None and candidate_packages else ()
+        )
+        try:
+            stored = await asyncio.to_thread(self.resolve_plan, plan_id)
+        except Exception:
+            with self._lock:
+                existing = self._existing_operation_locked(plan_id, operation_id)
+                if existing is not None:
+                    return existing
+            raise
+        with self.reference_guard(), self._lock:
+            existing = self._existing_operation_locked(plan_id, operation_id)
+            if existing is not None:
+                return existing
+            current_plan = self._plans.get(plan_id)
+            if (current_plan is None
+                    or monotonic() - current_plan.created_at > self._PLAN_TTL_S
+                    or self._sections_conflicted_locked(stored.plan.expected_revisions, revision_epochs)
+                    or (
+                        self._package_epoch is not None
+                        and candidate_packages
+                        and tuple(self._package_epoch(package_id, version) for package_id, version in candidate_packages)
+                        != pkg_epochs
+                    )):
+                raise ProfileRevisionConflict("Runtime or module configuration changed; create a new plan")
             scopes = operation_scopes(stored)
             if self._admission.requires_recovery(scopes):
                 raise ProfileRevisionConflict("Resolve or stop the uncertain runtime modules before applying again")
-            if self.executor is None:
-                raise RuntimeError("Runtime configuration executor is unavailable")
-            reservation = self._admission.reserve_transition(scopes)
-            operation = dict(operation_id=operation_id, plan_id=plan_id,
-                             module=stored.plan.module, affected_modules=list(scopes),
-                             target_revisions=stored.plan.target_revisions, status="queued", stage="queued",
-                             error=None, rolled_back=False, result=None)
-            self._operations[operation_id] = operation
-            self._active_operations[stored.plan.module] = operation_id
-            self._pending_packages[operation_id] = scopes, {
-                "PLUGINS.bindings": [binding.to_dict() for candidate in stored.candidates.values()
-                                     for binding in candidate.bindings],
-            }
-            self._trim_operations()
-            try:
-                self._tasks[operation_id] = asyncio.create_task(self._execute(operation_id, stored, reservation))
-            except BaseException:
-                self._admission.release_reservation(reservation)
-                self._operations.pop(operation_id)
-                self._active_operations.pop(stored.plan.module)
-                self._pending_packages.pop(operation_id)
-                raise
-            self._notify_state_changed()
-            return deepcopy(operation)
+            if self._admission.has_foreign_stop_or_transition(scopes):
+                raise ProfileRevisionConflict("Runtime transition already in progress; retry applying the plan")
+            self._recheck_plan_runtime(stored.plan)
+            return self._enqueue_plan_locked(plan_id, operation_id, stored)
 
-    async def _execute(self, operation_id, stored, reservation):
+    async def _execute(self, operation_id, stored, reservation, write_sections: tuple[str, ...] = ()):
         operation = self._operations[operation_id]
 
         def progress(stage):
@@ -517,7 +681,11 @@ class RuntimeConfigurationService:
         try:
             with self._admission.transition(operation_scopes(stored), reservation=reservation):
                 progress("validating")
-                result = await self.executor.execute(stored, progress, operation_id=operation_id)
+                try:
+                    result = await self.executor.execute(stored, progress, operation_id=operation_id)
+                finally:
+                    self._finish_write(write_sections)
+                    write_sections = ()
         except BaseException as exc:
             with self._lock:
                 operation.update(
@@ -528,6 +696,8 @@ class RuntimeConfigurationService:
             with self._lock:
                 operation.update(status="succeeded", stage="complete", result=result)
         finally:
+            self._finish_write(write_sections)
+            write_sections = ()
             with self._lock:
                 self._tasks.pop(operation_id, None)
                 if operation["status"] != "recovery_required":

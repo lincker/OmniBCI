@@ -6,6 +6,7 @@ import logging
 import math
 from queue import Empty
 from threading import Lock
+from typing import Any
 
 from omnibci.application.acquisition_preview import MAX_CACHE_BYTES, MAX_CHUNKS, MAX_FRAME_BYTES
 from omnibci.infrastructure.acquisition.preview_codec import decode_preview_values, parse_preview_frame
@@ -25,10 +26,10 @@ class PreviewCache:
     def __init__(self, queue, *, generation: str | None) -> None:
         self._queue = queue
         self._generation = generation
-        self._frames = OrderedDict()
+        self._frames: OrderedDict[tuple[str, int], tuple[bytes, dict[str, Any], dict[str, Any], int, Any]] = OrderedDict()
         self._bytes = 0
         self._lock = Lock()
-        self._task = None
+        self._task: asyncio.Task[None] | None = None
         self._stopping = False
         self._available = False
         self._errors = 0
@@ -90,7 +91,10 @@ class PreviewCache:
     def read(self, capture_id: str | None, sequence_id: int | None = None) -> dict:
         with self._lock:
             entries = [(key, value) for key, value in self._frames.items() if key[0] == capture_id]
-            selected = self._frames.get((capture_id, sequence_id)) if sequence_id is not None else None
+            selected = (
+                self._frames.get((capture_id, sequence_id))
+                if capture_id is not None and sequence_id is not None else None
+            )
             result = {
                 "available": self._available, "cache_errors": self._errors,
                 "received": len(entries), "retained_bytes": sum(len(value[0]) for _, value in entries),

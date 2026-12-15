@@ -9,7 +9,7 @@ import inspect
 import logging
 import queue
 import threading
-from typing import Optional
+from typing import Any, Optional
 from omnibci.shared.events import EventType, Event
 
 logger = logging.getLogger(__name__)
@@ -29,7 +29,7 @@ class EventBus:
     def __init__(self, event_queue=None):
         self._active = False
         self._event_handlers = {}
-        self._event_queue: Optional[asyncio.Queue] = event_queue
+        self._event_queue: Any = event_queue
         # Strong reference to the consumer task — asyncio only keeps weak
         # references to tasks, so without this the processing loop could be
         # garbage-collected mid-run (same fix as ListenTransport._serve_task).
@@ -103,6 +103,8 @@ class EventBus:
 
     def _get_blocking(self) -> "Event | None":
         """Read one event in an executor thread; return None if the window expires."""
+        if self._event_queue is None:
+            return None
         try:
             return self._event_queue.get(timeout=self._GET_TIMEOUT_S)
         except queue.Empty:
@@ -273,7 +275,7 @@ class EventBus:
                 if self._process_task is task:
                     self._process_task = None
 
-    def put_event(self, event: Event) -> None:
+    def put_event(self, event: Event | None) -> None:
         if self._event_queue is None:
             logger.warning('EventBus.put_event called before queue is set; event dropped: %s', event)
             return

@@ -4,6 +4,7 @@ from concurrent.futures import Future
 from contextlib import suppress
 from queue import Queue
 from threading import Lock, RLock, Thread
+from typing import cast
 
 from omnibci.application.command_contracts import command_contract
 from omnibci.application.configuration.definitions import MODULE_SETTING_DEFAULTS
@@ -28,8 +29,8 @@ class IpcRuntime:
         self._thread = None
         self._loop = None
         self._closing = False
-        self._started = Future()
-        self._finished = Future()
+        self._started: Future[None] = Future()
+        self._finished: Future[None] = Future()
         self._record_execution = record_execution
 
     def add_state_listener(self, callback) -> None:
@@ -210,7 +211,7 @@ class IpcRuntime:
             if set(expected_contents) != expected_slots:
                 raise ValueError("PLUGINS.expected_content_sha256 must match every selected slot for this role")
             identity = PeerIdentity(
-                role, revision, snapshot.get("CONFIG.engine_revision"),
+                role, cast(str, revision), snapshot.get("CONFIG.engine_revision"),
                 generation, operation, bindings_fingerprint(bindings, role),
                 expected_content_sha256=expected_contents,
             )

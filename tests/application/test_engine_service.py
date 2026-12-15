@@ -1528,3 +1528,240 @@ async def test_processing_stop_drains_abandoned_queue_and_blocks_dirty_restart(r
     graph.processing_queue_dirty = False
     await service.stop_module("processing")
     assert not service.admission.requires_recovery("processing")
+
+
+@pytest.mark.asyncio
+async def test_acquisition_stop_drains_then_stops_and_resets_before_clearing_quarantine(running_modules):
+    engine, graph, acquisition, _, _, calls = running_modules
+    graph.acquisition_worker.is_alive.return_value = True
+    graph.signal_processing_worker.is_alive.return_value = True
+    engine.admission.quarantine("previous source fault", "acquisition")
+
+    def on_reset():
+        assert engine.admission.is_transition_owner
+        assert engine.admission.owns("acquisition")
+        assert engine.admission.requires_recovery("acquisition")
+        calls.append("reset acquisition")
+
+    acquisition.reset.side_effect = on_reset
+    original_clear = engine.admission.clear_quarantine
+
+    def track_clear(scopes=None):
+        calls.append(f"clear:{scopes}")
+        return original_clear(scopes)
+
+    engine.admission.clear_quarantine = track_clear
+
+    await engine.stop_module("acquisition")
+
+    assert calls == ["drain", "stop acquisition", "reset acquisition", "clear:acquisition"]
+    assert not engine.admission.requires_recovery("acquisition")
+    assert not engine.admission.requires_recovery("processing")
+
+
+@pytest.mark.asyncio
+async def test_acquisition_stop_drain_failure_does_not_quarantine_stopped_processing(running_modules):
+    engine, graph, acquisition, _, _, calls = running_modules
+    graph.acquisition_worker.is_alive.return_value = True
+    graph.signal_processing_worker.is_alive.return_value = False
+    acquisition.handle_stop_and_drain.side_effect = CommandTimeoutError("drain", "StopAndDrain", 0.01)
+
+    await engine.stop_module("acquisition")
+
+    assert calls == ["stop acquisition"]
+    acquisition.reset.assert_called_once()
+    assert not engine.admission.requires_recovery("processing")
+    assert not engine.admission.requires_recovery("acquisition")
+
+
+@pytest.mark.asyncio
+async def test_acquisition_stop_when_engine_not_ready_resets_before_clearing_quarantine(running_modules):
+    engine, graph, acquisition, _, _, calls = running_modules
+    engine._running = False
+    engine._accepting_commands = False
+    engine._restart_blocked = False
+    engine.admission.quarantine("stale fault", "acquisition")
+
+    def on_reset():
+        assert engine.admission.is_transition_owner
+        assert engine.admission.owns("acquisition")
+        assert engine.admission.requires_recovery("acquisition")
+        calls.append("reset acquisition")
+
+    acquisition.reset.side_effect = on_reset
+    await engine.stop_module("acquisition")
+
+    assert calls == ["reset acquisition"]
+    graph.stop_module.assert_not_awaited()
+    assert not engine.admission.requires_recovery("acquisition")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_none", [True, False])
+async def test_engine_stop_early_return_resets_projections_before_clearing_quarantine(running_modules, engine_none):
+    engine, _, acquisition, _, signal, calls = running_modules
+    if engine_none:
+        engine._engine = None
+    else:
+        engine._running = False
+        engine._restart_blocked = False
+        engine._engine_thread = None
+    engine.admission.quarantine("stale fault", "engine")
+
+    def mark(name):
+        def _reset():
+            assert engine.admission.is_transition_owner
+            assert engine.admission.owns("engine")
+            assert engine.admission.requires_recovery("engine")
+            calls.append(name)
+        return _reset
+
+    acquisition.reset.side_effect = mark("reset acquisition")
+    signal.reset.side_effect = mark("reset signal")
+
+    await engine.handle_stop_engine(StopEngineCommand())
+
+    assert calls == ["reset acquisition", "reset signal"]
+    assert not engine.admission.requires_recovery("engine")
+
+
+@pytest.mark.asyncio
+async def test_engine_stop_normal_shutdown_resets_before_clearing_quarantine(running_modules):
+    engine, _, acquisition, _, signal, calls = running_modules
+    engine._engine_thread.join.side_effect = lambda _: setattr(engine._engine_thread.is_alive, "return_value", False)
+    engine.admission.quarantine("acq fault", "acquisition")
+    engine.admission.quarantine("proc fault", "processing")
+
+    acquisition.reset.side_effect = lambda: calls.append(
+        ("reset acquisition", engine.admission.requires_recovery("acquisition"))
+    )
+    signal.reset.side_effect = lambda: calls.append(
+        ("reset signal", engine.admission.requires_recovery("processing"))
+    )
+    original_clear = engine.admission.clear_quarantine
+
+    def track_clear(scopes=None):
+        calls.append(("clear", scopes))
+        return original_clear(scopes)
+
+    engine.admission.clear_quarantine = track_clear
+
+    await engine.handle_stop_engine(StopEngineCommand())
+
+    assert calls == [
+        ("reset acquisition", True),
+        ("reset signal", True),
+        ("clear", ("acquisition", "processing")),
+        ("clear", "engine"),
+    ]
+    assert not engine.admission.requires_recovery("acquisition")
+    assert not engine.admission.requires_recovery("processing")
+
+
+@pytest.mark.asyncio
+async def test_acquisition_stop_stale_drain_failure_after_processing_clear_does_not_requarantine(running_modules):
+    engine, graph, acquisition, _, _, _ = running_modules
+    graph.acquisition_worker.is_alive.return_value = True
+    graph.signal_processing_worker.is_alive.return_value = True
+
+    async def drain_then_clear_and_fail():
+        engine.admission.clear_quarantine("processing")
+        raise CommandTimeoutError("drain", "StopAndDrain", 0.01)
+
+    acquisition.handle_stop_and_drain.side_effect = drain_then_clear_and_fail
+
+    await engine.stop_module("acquisition")
+
+    assert not engine.is_module_running("acquisition")
+    assert not engine.admission.requires_recovery("processing")
+    assert not engine.admission.requires_recovery("acquisition")
+
+
+@pytest.mark.asyncio
+async def test_start_engine_offloads_snapshot_provider_from_event_loop():
+    import threading
+    from unittest.mock import Mock
+
+    entered, release = threading.Event(), threading.Event()
+    loop_tid = threading.get_ident()
+    provider_tid = None
+
+    def slow_snapshot():
+        nonlocal provider_tid
+        provider_tid = threading.get_ident()
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return {"PLUGINS.bindings": []}
+
+    fake_engine = Mock()
+    fake_engine.shutdown_complete = True
+    stop_evt = threading.Event()
+    fake_engine.run.side_effect = lambda: stop_evt.wait(timeout=5.0)
+    fake_engine.wait_until_started.side_effect = lambda _t: None
+    fake_engine.request_stop.side_effect = stop_evt.set
+
+    service = NeuroEngineService(lambda _cfg: fake_engine, snapshot_provider=slow_snapshot)
+    await service.startup()
+    start_task = asyncio.create_task(service.handle_start_engine(StartEngineCommand()))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2.0)
+        assert provider_tid != loop_tid
+        for _ in range(3):
+            await asyncio.sleep(0.01)
+    finally:
+        release.set()
+
+    await asyncio.wait_for(start_task, timeout=3.0)
+    assert service.is_engine_ready
+    await service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_start_reading_observes_acquisition_without_triggering_runtime_settings_read():
+    from unittest.mock import Mock
+    from omnibci.application.queries.acquisition_queries import GetAcquisitionStatusQuery
+    from omnibci.application.services.acquisition_service import (
+        AcquisitionAppService,
+        observe_acquisition_status,
+    )
+    from omnibci.bootstrap import _RuntimeSettings
+
+    get_calls = 0
+    fake_profiles = Mock(
+        selected_configuration=Mock(return_value=Mock()),
+        materialize=Mock(return_value={"PLUGINS.bindings": []}),
+    )
+    stopped_view = SimpleNamespace(is_engine_ready=False, applied_snapshot=None)
+    runtime_settings = _RuntimeSettings(stopped_view, fake_profiles)
+    orig_get = runtime_settings.get
+
+    def counting_get(key, default=None):
+        nonlocal get_calls
+        get_calls += 1
+        return orig_get(key, default)
+
+    runtime_settings.get = counting_get
+
+    acquisition = AcquisitionAppService(Mock(), settings=runtime_settings)
+    engine = NeuroEngineService(Mock())
+    engine._running = engine._accepting_commands = True
+    engine._engine = Mock()
+    engine._engine_thread = Mock(is_alive=lambda: True)
+    engine._applied_config = PreparedModuleConfig.from_snapshot(
+        {"CONFIG.generation": "gen-1", "CONFIG.module_revisions": {"acquisition": "rev-1"}}
+    )
+    engine._acquisition = acquisition
+
+    # Engine reading check observes in-memory acquisition state without calling _RuntimeSettings.get().
+    with pytest.raises(ProfileRevisionConflict, match="Source connection changed"):
+        await engine.start_reading(expected_revision="rev-1", generation="gen-1", connection_id="conn-1")
+    assert get_calls == 0
+
+    # Control: direct handle_get_status() on the same AcquisitionAppService DOES trigger _RuntimeSettings.get().
+    acquisition.handle_get_status(GetAcquisitionStatusQuery())
+    assert get_calls > 0
+
+    # Stubs without observe() (including bare Mock) fall back to handle_get_status().
+    stub = Mock(handle_get_status=Mock(return_value=SimpleNamespace(connected=True, streaming=False, connection_id="c")))
+    assert observe_acquisition_status(stub).connection_id == "c"
+    stub.handle_get_status.assert_called_once()

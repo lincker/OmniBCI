@@ -14,6 +14,7 @@ import os
 import secrets
 from uuid import uuid4
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI, WebSocket
 
@@ -38,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 # Documents the unified error envelope (ErrorResponse) on every endpoint so it
 # appears in the OpenAPI spec and the generated frontend types.
-ERROR_RESPONSES = {
+ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {"model": ErrorResponse, "description": "Bad request"},
     401: {"model": ErrorResponse, "description": "API token or browser session required or invalid"},
     403: {"model": ErrorResponse, "description": "Browser origin rejected"},

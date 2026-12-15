@@ -20,7 +20,7 @@ class AcquisitionLogForwarder(logging.Handler):
         self.generation = generation
         self.dropped_records = 0
         self._logger = logging.getLogger(LOGGER_NAME)
-        self._previous = None
+        self._previous: tuple[int, bool] | None = None
 
     def __enter__(self):
         self._previous = self._logger.level, self._logger.propagate
@@ -36,8 +36,9 @@ class AcquisitionLogForwarder(logging.Handler):
 
     def __exit__(self, *exc_info):
         self._logger.removeHandler(self)
-        self._logger.setLevel(self._previous[0])
-        self._logger.propagate = self._previous[1]
+        if self._previous is not None:
+            self._logger.setLevel(self._previous[0])
+            self._logger.propagate = self._previous[1]
         self.close()
 
     def emit(self, record):
@@ -72,7 +73,7 @@ class AcquisitionLogListener:
         self.queue = queue
         self._thread = None
         self._stopping = Event()
-        self._deadline = None
+        self._deadline: float | None = None
         self.read_errors = 0
         self.write_errors = 0
 
@@ -102,7 +103,7 @@ class AcquisitionLogListener:
 
     def _consume(self):
         while True:
-            if self._stopping.is_set() and monotonic() >= self._deadline:
+            if self._stopping.is_set() and self._deadline is not None and monotonic() >= self._deadline:
                 return
             try:
                 payload = self.queue.get(timeout=0.05)

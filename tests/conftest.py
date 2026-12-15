@@ -110,7 +110,7 @@ def command_executor(engine_service):
 @pytest.fixture()
 def acquisition_service(engine_service, command_executor):
     from omnibci.application.services.acquisition_service import AcquisitionAppService
-    return AcquisitionAppService(command_executor)
+    return AcquisitionAppService(command_executor, admission=engine_service.admission)
 
 
 def _peer_host():
@@ -196,6 +196,7 @@ def api_client(engine_service, acquisition_service, stimulation_service, actuati
         # Inject mock services before first request
         with TestClient(app, raise_server_exceptions=True) as client:
             engine_service.bind_output_peers(stimulation=stimulation_service, actuation=actuation_service)
+            engine_service._acquisition = acquisition_service
             app.state.engine_service = engine_service
             app.state.acquisition_service = acquisition_service
             app.state.stimulation_service = stimulation_service

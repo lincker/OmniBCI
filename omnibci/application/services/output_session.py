@@ -1,5 +1,6 @@
 """Session identity, external preparation and retained ownership shared by output services."""
 from abc import ABC, abstractmethod
+import asyncio
 from collections.abc import Callable
 from threading import RLock
 from typing import Any, Generic, TypeVar
@@ -58,9 +59,21 @@ class OutputSession(ABC, Generic[Process]):
             except Exception:
                 pass
 
-    def on_managed_process_exit(self) -> None:
+    def _bind_managed_exit_listener(self) -> None:
+        set_exit_listener = getattr(self._process_manager, "set_exit_listener", None)
+        if callable(set_exit_listener):
+            epoch = self._admission.quarantine_epoch(self.role)
+            set_exit_listener(
+                lambda expected_epoch=epoch: self.on_managed_process_exit(expected_epoch=expected_epoch)
+            )
+
+    def on_managed_process_exit(self, *, expected_epoch: int | None = None) -> None:
         """Handle an autonomous managed-child exit detected by the process manager."""
-        self._observe_managed_exit(process_alive=False)
+        current_epoch = self._admission.quarantine_epoch(self.role)
+        if expected_epoch is not None and current_epoch != expected_epoch:
+            return
+        epoch = current_epoch if expected_epoch is None else expected_epoch
+        self._observe_managed_exit(process_alive=False, expected_epoch=epoch)
         notify_cmd = getattr(self._command_results, "notify_state_changed", None)
         if callable(notify_cmd):
             notify_cmd(self.role)
@@ -81,31 +94,36 @@ class OutputSession(ABC, Generic[Process]):
         with self._state_lock:
             return self._config.to_runtime_snapshot() if self._config is not None else None
 
-    def _observe_managed_exit(self, *, process_alive: bool) -> bool:
+    def _observe_managed_exit(
+        self, *, process_alive: bool, expected_epoch: int | None = None,
+    ) -> bool:
         with self._state_lock:
             exited = (self._config is not None
                       and self._config.is_auto_spawn(self.role)
                       and self._enabled and not process_alive)
         if exited and not self._admission.requires_recovery(self.role):
-            self._admission.quarantine(
+            if self._admission.quarantine(
                 f"{self.role.title()} subprocess exited unexpectedly; stop {self.role} to confirm cleanup",
                 self.role,
-            )
-            self._notify_state_changed()
+                expected_epoch=expected_epoch,
+            ):
+                self._notify_state_changed()
         return exited
 
     def owner_identity(self):
+        epoch = self._admission.quarantine_epoch(self.role)
         with self._state_lock:
             config = self._config
             enabled = self._enabled
         if config is None:
             return "stopped", None, None
         if config.is_auto_spawn(self.role):
+            if not enabled:
+                return "stopped", None, None
             alive = self.process_alive
-            if enabled and alive:
+            if alive:
                 return "active", config.generation, config.module_revision(self.role)
-            if enabled and not alive:
-                self._observe_managed_exit(process_alive=False)
+            self._observe_managed_exit(process_alive=False, expected_epoch=epoch)
             return "stopped", None, None
         return ("active" if self.is_active else "prepared", config.generation,
                 config.module_revision(self.role))
@@ -121,6 +139,7 @@ class OutputSession(ABC, Generic[Process]):
 
     @property
     def is_active(self):
+        epoch = self._admission.quarantine_epoch(self.role)
         with self._state_lock:
             if not self._enabled or self._config is None:
                 return False
@@ -128,7 +147,7 @@ class OutputSession(ABC, Generic[Process]):
         if managed:
             alive = self.process_alive
             if not alive:
-                self._observe_managed_exit(process_alive=False)
+                self._observe_managed_exit(process_alive=False, expected_epoch=epoch)
             return alive
         return self.is_connected
 
@@ -163,9 +182,14 @@ class OutputSession(ABC, Generic[Process]):
             managed_exited = current.is_auto_spawn(self.role) and self._enabled and not self.process_alive
             if same_revision and not managed_exited:
                 await self._host.ensure_peer_ready(self.role, current.to_dict())
+                if current.is_auto_spawn(self.role):
+                    self._bind_managed_exit_listener()
                 return current
             await self._release_session()
-        config = self._build_prepared_config(selected)
+        if self._plugin_preparer is None and self._external_content_pinner is None:
+            config = self._build_prepared_config(selected)
+        else:
+            config = await asyncio.to_thread(self._build_prepared_config, selected)
         with self._state_lock:
             self._config = config
         try:
@@ -176,6 +200,8 @@ class OutputSession(ABC, Generic[Process]):
             except BaseException as cleanup:
                 exc.add_note(f"{self.role.title()} cleanup also failed: {cleanup}")
             raise
+        if config.is_auto_spawn(self.role):
+            self._bind_managed_exit_listener()
         self._notify_state_changed()
         return config
 
@@ -196,7 +222,11 @@ class OutputSession(ABC, Generic[Process]):
 
     async def prepare_external(self, snapshot=None):
         with self._admission.transition(self.role, recovery=True):
-            await self._prepare(self._resolve_external_config(snapshot))
+            if snapshot is None and self._snapshot_provider is not None and not self._admission.requires_recovery(self.role):
+                selected = await asyncio.to_thread(self._resolve_external_config, snapshot)
+            else:
+                selected = self._resolve_external_config(snapshot)
+            await self._prepare(selected)
 
     def node_configuration_snapshot(self, selected_snapshot):
         with self._admission.command(self.role, recovery=True):
@@ -225,11 +255,16 @@ class OutputSession(ABC, Generic[Process]):
 
     def on_peer_delivery_fault(self, event):
         fault = event.data
-        if (isinstance(fault, dict) and fault.get("peer") == self.role
-                and isinstance(fault.get("reason"), str)
-                and self._host.is_current_peer_channel(self.role, fault.get("channel_id"))):
-            self._admission.quarantine(fault["reason"], self.role)
-            self._command_results.on_peer_delivery_fault(event)
+        if not (isinstance(fault, dict) and fault.get("peer") == self.role
+                and isinstance(fault.get("reason"), str)):
+            return
+        epoch = self._admission.quarantine_epoch(self.role)
+        if not self._host.is_current_peer_channel(self.role, fault.get("channel_id")):
+            return
+        if self._admission.quarantine(fault["reason"], self.role, expected_epoch=epoch):
+            on_fault = getattr(self._command_results, "on_peer_delivery_fault", None)
+            if callable(on_fault):
+                on_fault(event)
             self._notify_state_changed()
 
     @property

@@ -5,6 +5,7 @@
 from collections.abc import Mapping
 import math
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 from numpy import typing as npt
@@ -28,15 +29,16 @@ class Classic40FBCCA(Decoder):
                               8.6, 9.6, 10.6, 11.6, 12.6, 13.6, 14.6, 15.6,
                               8.8, 9.8, 10.8, 11.8, 12.8, 13.8, 14.8, 15.8]
         self.SAMPLE_RATE = input_signal.sample_rate
-        window_duration = parameters.get('window_duration', 3.0)
-        offset_time = parameters.get('offset_time', 0.14)
+        window_duration = cast(float, parameters.get('window_duration', 3.0))
+        offset_time = cast(float, parameters.get('offset_time', 0.14))
         self.SAMPLE_COUNT = int(window_duration * self.SAMPLE_RATE)
         if self.SAMPLE_COUNT < 2:
             raise ValueError("Decode window must contain at least two samples")
         self.OFFSET_LENGTH = math.floor(offset_time * self.SAMPLE_RATE)
         self.num_harmonics = 5
         self.num_bands = 3
-        self.weights = self._filter_bank = None
+        self.weights: Any = None
+        self._filter_bank: Any = None
 
     def setup(self) -> None:
         # FBCCA weights: w_n = n^(-a) + b, with a=1.25 and b=0.25.
