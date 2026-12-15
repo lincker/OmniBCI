@@ -81,6 +81,20 @@ class RuntimeAdmission:
                 or (not recovery and self.requires_recovery(resolved))
             )
 
+    def has_foreign_stop_or_transition(self, scopes) -> bool:
+        """Return True if scopes are stopping, held by another transition, or quarantined."""
+        with self._lock:
+            resolved = self._scopes(scopes)
+            current = self._owner.get()
+            return (
+                any(resolved & held for held in self._stopping.values())
+                or any(
+                    owner is not current and kind == "transition" and bool(resolved & held)
+                    for owner, (held, kind) in self._owners.items()
+                )
+                or self.requires_recovery(resolved)
+            )
+
     def reserve_command(self, scopes=None, *, recovery=False):
         """Reserve a command scope before launching a service-owned task."""
         with self._lock:

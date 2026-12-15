@@ -319,10 +319,10 @@ class SignalSetupService:
             with self._state_lock:
                 if expected_epoch is not None and self._reset_epoch != expected_epoch:
                     return None
-                has_receipt = self._receipt is not None
+                has_input = self._receipt is not None or self._pending_receipt is not None
             config = self._active_config() or PreparedModuleConfig()
             if not self.engine.is_module_running("acquisition"):
-                if (has_receipt or force_reset) and self.engine.is_module_running("processing"):
+                if (has_input or force_reset) and self.engine.is_module_running("processing"):
                     await self.commands.request(
                         EventType.ResetProcessingInput, config.identity.wire_identity("processing"),
                     )
@@ -334,6 +334,45 @@ class SignalSetupService:
             return self._validate_detach_receipt(result.data, config)
 
         return await self.acquisition.run_serialized(detach_locked)
+
+    def _acquisition_unavailable_for_attach(
+        self, *, expected_connection_id: str | None = None,
+    ) -> bool:
+        if (
+            not self.engine.is_module_running("acquisition")
+            or (
+                self._admission is not None
+                and self._admission.has_foreign_stop_or_transition("acquisition")
+            )
+        ):
+            return True
+        if expected_connection_id is not None:
+            observe = getattr(self.acquisition, "observe", None)
+            if callable(observe):
+                observation = observe()
+                if isinstance(observation, AcquisitionObservation):
+                    return (
+                        not observation.connected
+                        or observation.connection_id != expected_connection_id
+                    )
+        return False
+
+    async def _reset_prepared_processing_input(
+        self, config: PreparedModuleConfig, quarantine_epoch: int | None,
+    ) -> None:
+        if not self.engine.is_module_running("processing"):
+            return
+        try:
+            await self.commands.request(
+                EventType.ResetProcessingInput,
+                config.identity.wire_identity("processing"),
+            )
+        except Exception as cleanup_exc:
+            if self._admission is not None:
+                self._admission.quarantine(
+                    str(cleanup_exc), "processing", expected_epoch=quarantine_epoch,
+                )
+            raise
 
     async def _compensate_detach(
         self, quarantine_epoch: int | None, *, force_reset: bool = False,
@@ -437,6 +476,8 @@ class SignalSetupService:
             if has_receipt:
                 await self._detach_and_reset_locked(expected_epoch=attempt_epoch)
             return None
+        if self._acquisition_unavailable_for_attach():
+            return None
         metadata = await self.acquisition.get_descriptor(refresh=not status.streaming)
         source_key = processing_binding_key(config)
         source_fp = source_fingerprint(metadata)
@@ -461,6 +502,8 @@ class SignalSetupService:
                 return self._receipt.to_dict()
             had_old_receipt = self._receipt is not None
         if had_old_receipt:
+            if self._acquisition_unavailable_for_attach():
+                return None
             await self._detach_input(expected_epoch=attempt_epoch)
             with self._state_lock:
                 if self._reset_epoch != attempt_epoch:
@@ -474,6 +517,8 @@ class SignalSetupService:
         with self._state_lock:
             if self._reset_epoch != attempt_epoch:
                 return None
+        if self._acquisition_unavailable_for_attach(expected_connection_id=receipt.connection_id):
+            return None
         result = await self.commands.request(
             EventType.PrepareSignalProcessing,
             {"plan": plan.to_dict(), "receipt": receipt.to_dict(),
@@ -489,38 +534,75 @@ class SignalSetupService:
                 self._preparation_error = None
                 self._pending_receipt = receipt
         if invalidated:
-            await self._compensate_detach(q_epoch, force_reset=True)
+            if self._acquisition_unavailable_for_attach(expected_connection_id=receipt.connection_id):
+                try:
+                    await self._reset_prepared_processing_input(config, q_epoch)
+                except Exception:
+                    pass
+            else:
+                await self._compensate_detach(q_epoch, force_reset=True)
             return None
+        attach_dispatched = False
+        attach_aborted_reason: str | None = None
         needs_detach = False
         fault_error = None
         try:
-            attached = (await self.commands.request(
-                EventType.AttachProcessingInput, receipt.to_dict(),
-            )).data
-            try:
-                attachment = ProcessingAttachmentReceipt.from_value(attached)
-            except ValueError as exc:
-                raise RuntimeError("Signal Processing did not acknowledge the input boundary") from exc
-            if not attachment.matches_preparation(receipt):
-                raise RuntimeError("Signal Processing did not acknowledge the input boundary")
-            bound_key_copy = deepcopy(source_key)
-            with self._state_lock:
-                if self._reset_epoch != attempt_epoch:
-                    needs_detach = True
-                    fault_error = self._preparation_error
-                else:
-                    self._receipt = receipt
-                    self._bound_key = bound_key_copy
-                    self._source_fingerprint = source_fp
-                    return receipt.to_dict()
+            async def attach_locked():
+                nonlocal attach_dispatched, attach_aborted_reason, fault_error
+                with self._state_lock:
+                    if self._reset_epoch != attempt_epoch:
+                        attach_aborted_reason = "invalidated"
+                        fault_error = self._preparation_error
+                        return None
+                if self._acquisition_unavailable_for_attach(expected_connection_id=receipt.connection_id):
+                    attach_aborted_reason = "fenced"
+                    return None
+                attach_dispatched = True
+                return (await self.commands.request(
+                    EventType.AttachProcessingInput, receipt.to_dict(),
+                )).data
+
+            attached = await self.acquisition.run_serialized(attach_locked)
+            if attach_aborted_reason is None:
+                try:
+                    attachment = ProcessingAttachmentReceipt.from_value(attached)
+                except ValueError as exc:
+                    raise RuntimeError("Signal Processing did not acknowledge the input boundary") from exc
+                if not attachment.matches_preparation(receipt):
+                    raise RuntimeError("Signal Processing did not acknowledge the input boundary")
+                bound_key_copy = deepcopy(source_key)
+                with self._state_lock:
+                    if self._reset_epoch != attempt_epoch:
+                        needs_detach = True
+                        fault_error = self._preparation_error
+                    else:
+                        self._receipt = receipt
+                        self._bound_key = bound_key_copy
+                        self._source_fingerprint = source_fp
+                        return receipt.to_dict()
         except Exception:
-            await self._compensate_detach(q_epoch, force_reset=True)
+            if attach_dispatched:
+                await self._compensate_detach(q_epoch)
             raise
         finally:
             with self._state_lock:
                 if self._pending_receipt == receipt:
                     self._pending_receipt = None
             self._notify_state_changed()
+        if attach_aborted_reason == "fenced":
+            await self._reset_prepared_processing_input(config, q_epoch)
+            return None
+        if attach_aborted_reason == "invalidated":
+            if self._acquisition_unavailable_for_attach(expected_connection_id=receipt.connection_id):
+                try:
+                    await self._reset_prepared_processing_input(config, q_epoch)
+                except Exception:
+                    pass
+            else:
+                await self._compensate_detach(q_epoch, force_reset=True)
+            if fault_error is not None:
+                raise RuntimeError(fault_error)
+            return None
         if needs_detach:
             await self._compensate_detach(q_epoch, force_reset=True)
             if fault_error is not None:

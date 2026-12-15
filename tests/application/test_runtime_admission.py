@@ -362,3 +362,93 @@ def test_clear_quarantine_unconditionally_advances_epochs_and_rejects_stale_quar
     # Multi-scope expected_epoch is rejected explicitly.
     with pytest.raises(ValueError, match="single quarantine scope"):
         gate.quarantine("ambiguous", ("stimulation", "actuation"), expected_epoch=1)
+
+
+@pytest.mark.asyncio
+async def test_has_foreign_stop_or_transition_semantics_and_read_only():
+    import asyncio
+    import contextvars
+    from unittest.mock import MagicMock
+
+    gate = RuntimeAdmission()
+
+    class TrackedOwners(dict):
+        def __init__(self):
+            super().__init__()
+            self.mutations = 0
+
+        def __setitem__(self, key, value):
+            self.mutations += 1
+            super().__setitem__(key, value)
+
+        def pop(self, *args):
+            self.mutations += 1
+            return super().pop(*args)
+
+    tracked = TrackedOwners()
+    gate._owners = tracked
+    mock_loop = MagicMock()
+    waiter = (mock_loop, asyncio.Event())
+    gate._waiters.add(waiter)
+
+    def assert_predicate(expected: bool, *, ctx=None) -> None:
+        before_mutations = tracked.mutations
+        before_wakeups = mock_loop.call_soon_threadsafe.call_count
+        actual = (
+            ctx.run(gate.has_foreign_stop_or_transition, "acquisition")
+            if ctx is not None
+            else gate.has_foreign_stop_or_transition("acquisition")
+        )
+        assert actual is expected
+        assert tracked.mutations == before_mutations
+        assert mock_loop.call_soon_threadsafe.call_count == before_wakeups
+
+    try:
+        assert_predicate(False)
+
+        # Nested inside own command("processing"): acquisition is NOT conflicted
+        # (unlike can_admit_command("acquisition"), which returns False due to nested scope rules).
+        with gate.command("processing"):
+            assert gate.can_admit_command("acquisition") is False
+            assert_predicate(False)
+
+        # Inside own transition covering acquisition: NOT foreign; foreign context sees conflict.
+        with gate.transition(("acquisition", "processing")):
+            assert_predicate(False)
+            assert_predicate(True, ctx=contextvars.Context())
+
+        # Foreign command (non-transition) on acquisition is NOT a stop or transition conflict.
+        with gate.command("acquisition"):
+            assert_predicate(False, ctx=contextvars.Context())
+
+        # Active stop_transition (both while waiting in _stopping and once acquired) conflicts.
+        cmd_res = gate.reserve_command("acquisition")
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def hold_stop():
+            async with gate.stop_transition("acquisition"):
+                entered.set()
+                await release.wait()
+
+        stop_task = asyncio.create_task(hold_stop())
+        await asyncio.sleep(0)
+        assert not entered.is_set()
+        assert_predicate(True)
+        gate.release_reservation(cmd_res)
+        await asyncio.wait_for(entered.wait(), timeout=1.0)
+        assert_predicate(True)
+        release.set()
+        await asyncio.wait_for(stop_task, timeout=1.0)
+        assert_predicate(False)
+
+        # Quarantined acquisition or engine conflicts.
+        gate.quarantine("source fault", "acquisition")
+        assert_predicate(True)
+        gate.clear_quarantine("acquisition")
+        gate.quarantine("engine fault", "engine")
+        assert_predicate(True)
+        gate.clear_quarantine("engine")
+        assert_predicate(False)
+    finally:
+        gate._waiters.discard(waiter)
