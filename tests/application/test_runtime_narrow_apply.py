@@ -47,12 +47,13 @@ class NarrowCommands(Commands):
             if self.stage_outcome == "bad_receipt":
                 data["generation"] = "stale-generation"
         elif event_type is EventType.CancelProcessingConfiguration:
-            assert payload["command_id"] == "staged-command"
+            command_id = payload["command_id"]
+            assert isinstance(command_id, str) and command_id
             if self.cancel_outcome == "unknown":
                 raise CommandTimeoutError("cancel-command", event_type.name, .01)
             data = {**identity, "status": self.cancel_outcome,
                     "applied_revision": self.processing_revision,
-                    "command_id": "staged-command"}
+                    "command_id": command_id}
             if self.cancel_outcome == "wrong_command":
                 data.update(status="applied", command_id="another-stage")
         else:
@@ -978,3 +979,159 @@ async def test_processing_module_apply_succeeds_cleanly_when_acquisition_stops_d
     assert signal_setup._receipt is None and signal_setup._pending_receipt is None
     assert signal_calls == [EventType.PrepareSignalProcessing, EventType.ResetProcessingInput]
     assert not acq_lock.locked()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", ["trial_boundary", "module"])
+@pytest.mark.parametrize("reconcile_case", [
+    "retained_old",
+    "other_revision",
+    "status_applied",
+    "cancel_timeout",
+    "wrong_command_id",
+    "cleanup_failed_error_code",
+])
+async def test_stage_rejection_reconciles_worker_revision_before_reporting_retained(
+    narrow, monkeypatch, strategy, reconcile_case,
+):
+    from omnibci.application.services.command_result_service import CommandRejectedError
+
+    h = narrow(strategy)
+    original = h.commands.request
+    error_code = (
+        "PROCESSING_CLEANUP_FAILED" if reconcile_case == "cleanup_failed_error_code"
+        else "PROCESSING_CONFIGURATION_REJECTED"
+    )
+
+    async def request(event, payload=None, **kwargs):
+        if event is EventType.StageProcessingConfiguration:
+            if reconcile_case == "other_revision":
+                h.commands.processing_revision = "drifted-revision"
+            elif reconcile_case == "status_applied":
+                h.commands.processing_revision = h.plan.target_revisions["processing"]
+                h.commands.cancel_outcome = "applied"
+            elif reconcile_case == "cancel_timeout":
+                h.commands.cancel_outcome = "unknown"
+            raise CommandRejectedError(CommandResult(
+                "reject-cmd-1", event.name, False,
+                message="Candidate rejected", error_code=error_code,
+            ))
+        if event is EventType.CancelProcessingConfiguration and reconcile_case == "wrong_command_id":
+            return CommandResult("confirmed", event.name, True, data={
+                "generation": h.engine.generation,
+                "engine_revision": h.engine.applied_revisions["engine"],
+                "status": "cancelled",
+                "applied_revision": h.commands.processing_revision,
+                "command_id": "another-stage",
+            })
+        return await original(event, payload, **kwargs)
+
+    monkeypatch.setattr(h.commands, "request", request)
+    operation = await apply(h)
+
+    assert h.profiles.repository.get_module("processing") == h.previous.modules["processing"]
+    if reconcile_case == "retained_old":
+        assert operation["status"] == "failed"
+        assert operation["rolled_back"] is (strategy == "module")
+        assert any(name == "CancelProcessingConfiguration" and payload["command_id"] == "reject-cmd-1"
+                   for name, payload in h.log)
+        if strategy == "module":
+            assert ("attach_processing", h.previous.modules["processing"].revision) in h.log
+        with h.engine.admission.command():
+            pass
+    else:
+        assert operation["status"] == "recovery_required"
+        assert not operation["rolled_back"]
+        assert_quarantined(h)
+        assert set(h.engine.admission.recovery_status) == {"processing"}
+        if reconcile_case == "cleanup_failed_error_code":
+            assert not any(name == "CancelProcessingConfiguration" for name, _ in h.log)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", ["trial_boundary", "module"])
+@pytest.mark.parametrize("failure_kind", [
+    "cleanup_failed",
+    "module_stopped",
+    "delivery_unknown",
+    "delivery_unsent",
+])
+async def test_stage_execution_or_delivery_error_requires_recovery_on_both_boundaries(
+    narrow, monkeypatch, strategy, failure_kind,
+):
+    from omnibci.application.events import CommandFailureKind
+    from omnibci.application.services.command_result_service import (
+        CommandDeliveryError,
+        CommandExecutionError,
+    )
+
+    h = narrow(strategy)
+    original = h.commands.request
+
+    async def request(event, payload=None, **kwargs):
+        if event is EventType.StageProcessingConfiguration:
+            if failure_kind == "cleanup_failed":
+                raise CommandExecutionError(CommandResult(
+                    "exec-1", event.name, False,
+                    message="candidate teardown failed",
+                    error_code="PROCESSING_CLEANUP_FAILED",
+                    failure_kind=CommandFailureKind.EXECUTION_FAILED,
+                ))
+            if failure_kind == "module_stopped":
+                raise CommandExecutionError(CommandResult(
+                    "exec-2", event.name, False,
+                    message="processing worker stopped",
+                    error_code="MODULE_STOPPED",
+                    failure_kind=CommandFailureKind.EXECUTION_FAILED,
+                ))
+            if failure_kind == "delivery_unknown":
+                raise CommandDeliveryError(
+                    "deliv-1", event.name, "pipe broken", execution_unknown=True,
+                )
+            raise CommandDeliveryError(
+                "deliv-2", event.name, "queue full", execution_unknown=False,
+            )
+        return await original(event, payload, **kwargs)
+
+    monkeypatch.setattr(h.commands, "request", request)
+    operation = await apply(h)
+
+    assert operation["status"] == "recovery_required"
+    assert not operation["rolled_back"]
+    assert_quarantined(h)
+    assert set(h.engine.admission.recovery_status) == {"processing"}
+    assert h.profiles.repository.get_module("processing") == h.previous.modules["processing"]
+
+
+@pytest.mark.asyncio
+async def test_trial_restore_pipeline_rejection_still_escalates_to_recovery_required(narrow, monkeypatch):
+    from omnibci.application.services.command_result_service import CommandRejectedError
+
+    h = narrow("trial_boundary")
+    original = h.commands.request
+    stage_count = 0
+
+    async def reject_rollback_stage(event, payload=None, **kwargs):
+        nonlocal stage_count
+        if event is EventType.StageProcessingConfiguration:
+            stage_count += 1
+            if stage_count == 2:
+                # Worker is still at target revision; rollback stage is rejected and reconciled as cancelled.
+                raise CommandRejectedError(CommandResult(
+                    "rollback-reject", event.name, False,
+                    message="Rollback candidate rejected",
+                    error_code="PROCESSING_CONFIGURATION_REJECTED",
+                ))
+        return await original(event, payload, **kwargs)
+
+    def fail_save(*args, **kwargs):
+        raise OSError("save failed")
+
+    monkeypatch.setattr(h.commands, "request", reject_rollback_stage)
+    monkeypatch.setattr(h.profiles.repository, "save_module", fail_save)
+    operation = await apply(h)
+
+    assert stage_count == 2
+    assert operation["status"] == "recovery_required"
+    assert not operation["rolled_back"]
+    assert_quarantined(h)

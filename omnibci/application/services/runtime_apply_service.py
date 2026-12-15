@@ -338,9 +338,13 @@ class RuntimeApplyCoordinator:
             await self.stage_pipeline(target, expected_revision, boundary=boundary)
         except Exception as exc:
             if boundary == "trial":
-                raise
-            if (isinstance(exc, CommandRejectedError)
-                    or isinstance(exc, RuntimeApplyFailure) and not exc.recovery_required):
+                if isinstance(exc, RuntimeApplyFailure):
+                    raise
+                raise RuntimeApplyFailure(
+                    f"Processing update outcome is unknown: {exc}",
+                    recovery_required=True,
+                ) from exc
+            if isinstance(exc, RuntimeApplyFailure) and not exc.recovery_required:
                 try:
                     await self.prepare_pipeline()
                 except Exception as recovery:
@@ -349,7 +353,7 @@ class RuntimeApplyCoordinator:
                         recovery_required=True,
                     ) from recovery
                 raise RuntimeApplyFailure(
-                    f"Processing update rejected; previous pipeline retained: {exc}",
+                    str(exc),
                     rolled_back=True,
                 ) from exc
             raise RuntimeApplyFailure(
@@ -365,19 +369,43 @@ class RuntimeApplyCoordinator:
                 "settings_snapshot": config.for_module("processing").to_dict(), "expected_revision": expected_revision,
                 "boundary": boundary, **identity,
             })
-        except CommandTimeoutError as exc:
+        except (CommandTimeoutError, CommandRejectedError) as exc:
+            if isinstance(exc, CommandRejectedError):
+                if exc.result.error_code == "PROCESSING_CLEANUP_FAILED":
+                    raise RuntimeApplyFailure(
+                        f"Signal Processing cleanup failed: {exc}",
+                        recovery_required=True,
+                    ) from exc
+                command_id = exc.result.command_id
+            else:
+                command_id = exc.command_id
+            if not isinstance(command_id, str) or not command_id:
+                raise RuntimeApplyFailure(
+                    "Signal Processing update outcome could not be reconciled",
+                    recovery_required=True,
+                ) from exc
             try:
                 data = await self._request(EventType.CancelProcessingConfiguration,
-                                           {"command_id": exc.command_id, **identity})
+                                           {"command_id": command_id, **identity})
             except Exception as reconciliation:
                 raise RuntimeApplyFailure("Signal Processing update outcome could not be reconciled",
                                           recovery_required=True) from reconciliation
-            if not isinstance(data, dict) or data.get("command_id") != exc.command_id:
+            if not isinstance(data, dict) or data.get("command_id") != command_id:
                 raise RuntimeApplyFailure("Signal Processing reconciliation command mismatch", recovery_required=True)
             if data.get("status") == "cancelled":
                 if any(data.get(k) != v for k, v in identity.items()) or data.get("applied_revision") != expected_revision:
                     raise RuntimeApplyFailure("Signal Processing cancellation identity mismatch", recovery_required=True)
-                raise RuntimeApplyFailure("Trial boundary was not reached; previous pipeline retained") from exc
+                message = (
+                    "Trial boundary was not reached; previous pipeline retained"
+                    if isinstance(exc, CommandTimeoutError)
+                    else f"Signal Processing update rejected; previous pipeline retained: {exc}"
+                )
+                raise RuntimeApplyFailure(message) from exc
+            if isinstance(exc, CommandRejectedError):
+                raise RuntimeApplyFailure(
+                    "Signal Processing rejection reconciliation did not confirm previous pipeline",
+                    recovery_required=True,
+                ) from exc
         self._pipeline_receipt(data, snapshot)
         return data
 
