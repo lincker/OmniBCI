@@ -402,3 +402,44 @@ async def test_actuation_telemetry_is_session_scoped_deduplicates_heartbeats_and
     await owner.stop()
     assert not owner._admission.requires_recovery("actuation")
     assert owner.last_fault is None
+
+
+@pytest.mark.asyncio
+async def test_actuation_deferred_eligible_rejects_once_stop_transition_begins(
+    actuation_service, actuation_host,
+):
+    import asyncio
+
+    owner = actuation_service
+    actuation_host.cancel_unaccepted_peer.return_value = False
+    actuation_host.is_peer_connected.return_value = True
+    assert await owner.start(selection()) == "started"
+
+    event = Event(EventType.TrialCompleted, TrialOutcome("graph", 1, Classification(1, 1)))
+    owner.on_trial_completed(event, lambda: True)
+    eligible = actuation_host.forward_to_peer.call_args.args[-1]
+    actuation_host.is_peer_connected.side_effect = lambda role: owner._admission.owns(role)
+    assert eligible() is True
+    actuation_host.is_peer_connected.side_effect = None
+    actuation_host.is_peer_connected.return_value = True
+
+    # Hold an active actuation command so stop_transition closes admission and waits.
+    reservation = owner._admission.reserve_command("actuation")
+    stop_entered = asyncio.Event()
+    release_stop = asyncio.Event()
+
+    async def hold_stop():
+        async with owner._admission.stop_transition("actuation"):
+            stop_entered.set()
+            await release_stop.wait()
+
+    stop_task = asyncio.create_task(hold_stop())
+    await asyncio.sleep(0)
+    assert not stop_entered.is_set()
+    assert eligible() is False
+    assert owner.status(True)["engine_linked"] is False
+
+    owner._admission.release_reservation(reservation)
+    await asyncio.wait_for(stop_entered.wait(), timeout=1.0)
+    release_stop.set()
+    await asyncio.wait_for(stop_task, timeout=1.0)

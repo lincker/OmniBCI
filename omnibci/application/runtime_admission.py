@@ -67,6 +67,19 @@ class RuntimeAdmission:
         if not recovery and self.requires_recovery(scopes):
             raise ProfileRevisionConflict("Runtime module requires recovery; stop it before resuming commands")
 
+    def can_admit_command(self, scopes=None, *, recovery: bool = False) -> bool:
+        """Check command admission without mutating owners or waking stop waiters."""
+        with self._lock:
+            resolved = self._scopes(scopes)
+            owner = self._owners.get(self._owner.get())
+            if owner is not None:
+                return resolved <= owner[0]
+            return not (
+                any(resolved & held for held in self._stopping.values())
+                or any(resolved & held and kind == "transition" for held, kind in self._owners.values())
+                or (not recovery and self.requires_recovery(resolved))
+            )
+
     def reserve_command(self, scopes=None, *, recovery=False):
         """Reserve a command scope before launching a service-owned task."""
         with self._lock:

@@ -270,3 +270,44 @@ async def test_reserved_command_handoff_and_async_lock_survive_caller_cancellati
     assert not gate._waiters
     with gate.transition("stimulation"):
         pass
+
+
+def test_can_admit_command_enforces_nested_and_ordinary_rules_without_mutating_owners():
+    import contextvars
+
+    gate = RuntimeAdmission()
+
+    class TrackedOwners(dict):
+        mutations = 0
+
+        def __setitem__(self, key, value):
+            self.mutations += 1
+            super().__setitem__(key, value)
+
+        def pop(self, *args):
+            self.mutations += 1
+            return super().pop(*args)
+
+    tracked = TrackedOwners()
+    gate._owners = tracked
+
+    with gate.transition("stimulation"):
+        assert gate.can_admit_command("stimulation") is True
+        assert gate.can_admit_command(None) is True
+        # Nested expansion must fail immediately instead of falling back to idle ordinary check.
+        assert gate.can_admit_command("actuation") is False
+        assert contextvars.Context().run(gate.can_admit_command, "stimulation") is False
+        assert contextvars.Context().run(gate.can_admit_command, "actuation") is True
+
+    gate.quarantine("Unconfirmed output", "actuation")
+    assert gate.can_admit_command("actuation") is False
+    assert gate.can_admit_command("actuation", recovery=True) is True
+    assert gate.can_admit_command("stimulation") is True
+
+    with pytest.raises(ValueError, match="Unsupported runtime scope"):
+        gate.can_admit_command("unknown")
+
+    before = tracked.mutations
+    assert gate.can_admit_command("stimulation") is True
+    assert gate.can_admit_command("actuation") is False
+    assert tracked.mutations == before

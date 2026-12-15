@@ -105,9 +105,12 @@ class ActuationAppService(OutputSession[ActuationProcess]):
         connected = self.is_connected
         active = bool(enabled and process_alive) if managed else self._accepts_intents()
         return {"active": active, "connected": connected,
-                "engine_linked": bool(engine_ready and active and self._can_forward()),
+                "engine_linked": bool(engine_ready and active and self._admitted_for_status()),
                 "process_alive": process_alive, "effector": effector,
                 "last_fault": last_fault, "last_state": last_state}
+
+    def _admitted_for_status(self) -> bool:
+        return self._admission.can_admit_command(self.role) and self._accepts_intents()
 
     def _can_forward(self):
         try:

@@ -167,12 +167,8 @@ class StimulationAppService(OutputSession[StimulationProcess]):
     async def handle_start_trial(self, cmd: StartStimTrialCommand):
         await self.request(EventType.StartStimTrial, {"n_trials": cmd.n_trials, "trial_params": cmd.trial_params})
 
-    def _admitted_for_feedback(self):
-        try:
-            with self._admission.command(STIMULATION_PEER):
-                return True
-        except RuntimeError:
-            return False
+    def _admitted_for_feedback(self) -> bool:
+        return self._admission.can_admit_command(STIMULATION_PEER)
 
     def _forward_feedback(self, event=None):
         try:

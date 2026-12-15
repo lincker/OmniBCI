@@ -680,3 +680,136 @@ def test_projection_completes_while_acquisition_worker_command_is_blocked(blocke
         cmd_thread.join(timeout=2.0)
         assert not cmd_thread.is_alive()
     assert worker_errors == []
+
+
+@pytest.mark.asyncio
+async def test_readonly_status_and_projection_do_not_mutate_owners_or_cause_spurious_409(
+    engine_service, acquisition_service, stimulation_service, stimulation_host,
+    stimulation_snapshot, actuation_service, actuation_host,
+):
+    import contextvars
+    from threading import Event as ThreadEvent, Thread
+    from omnibci.application.commands.stimulation_commands import StartStimulationCommand
+    from omnibci.application.configuration.errors import ProfileRevisionConflict
+
+    stimulation_host.is_peer_connected.return_value = True
+    actuation_host.is_peer_connected.return_value = True
+    await stimulation_service.handle_start_stimulation(
+        StartStimulationCommand(), settings_snapshot=stimulation_snapshot,
+    )
+    await actuation_service.start(
+        {"ACTUATION.auto_spawn": False, "CONFIG.module_revisions": {"actuation": "a" * 64}},
+    )
+
+    engine_service._engine = MagicMock()
+    engine_service._running = True
+    engine_service._accepting_commands = True
+    engine_service._engine_thread = MagicMock(is_alive=lambda: True)
+    engine_service._engine.is_module_running.return_value = False
+
+    projection = RuntimeStateProjection(
+        instance_id="inst-readonly",
+        engine=engine_service,
+        acquisition=acquisition_service,
+        stimulation=stimulation_service,
+        actuation=actuation_service,
+    )
+    gate = engine_service.admission
+
+    class TrackedOwners(dict):
+        mutations = 0
+
+        def __setitem__(self, key, value):
+            self.mutations += 1
+            super().__setitem__(key, value)
+
+        def pop(self, *args):
+            self.mutations += 1
+            return super().pop(*args)
+
+    tracked = TrackedOwners(gate._owners)
+    gate._owners = tracked
+
+    # Hold an acquisition command so stop_transition("engine") genuinely suspends on waiter.wait().
+    acq_reservation = gate.reserve_command("acquisition")
+    stop_entered = asyncio.Event()
+
+    async def stop_engine():
+        async with gate.stop_transition("engine"):
+            stop_entered.set()
+
+    stop_task = asyncio.create_task(stop_engine())
+    await asyncio.sleep(0)
+    assert len(gate._waiters) == 1
+    assert not stop_entered.is_set()
+
+    (_, waiter_event) = next(iter(gate._waiters))
+    wakeups = 0
+    original_set = waiter_event.set
+
+    def counted_set():
+        nonlocal wakeups
+        wakeups += 1
+        return original_set()
+
+    waiter_event.set = counted_set  # type: ignore[method-assign]
+
+    before_mutations = tracked.mutations
+    for _ in range(5):
+        stim_status = contextvars.Context().run(stimulation_service.status, True)
+        act_status = contextvars.Context().run(actuation_service.status, True)
+        snap = contextvars.Context().run(projection.snapshot)
+        assert stim_status["engine_linked"] is True
+        assert act_status["engine_linked"] is True
+        assert snap["stimulation"]["engine_linked"] is True
+        assert snap["actuation"]["engine_linked"] is True
+
+    await asyncio.sleep(0)
+    assert tracked.mutations == before_mutations
+    assert wakeups == 0
+
+    gate.release_reservation(acq_reservation)
+    await asyncio.wait_for(stop_task, timeout=1.0)
+    assert stop_entered.is_set()
+
+    # Concurrent status polling on a worker thread must cause 0 spurious 409s during 1,000 transitions.
+    stop_polling = ThreadEvent()
+    poll_started = ThreadEvent()
+    poll_count = 0
+    poll_errors: list[BaseException] = []
+
+    def poll_loop():
+        nonlocal poll_count
+        try:
+            while not stop_polling.is_set():
+                stimulation_service.status(True)
+                actuation_service.status(True)
+                poll_count += 1
+                poll_started.set()
+        except BaseException as exc:
+            poll_errors.append(exc)
+            poll_started.set()
+
+    poller = Thread(target=poll_loop, daemon=True)
+    poller.start()
+    try:
+        assert poll_started.wait(timeout=2.0)
+        conflicts = 0
+        for idx in range(1000):
+            if idx == 500:
+                poll_started.clear()
+                assert poll_started.wait(timeout=2.0)
+            for role in ("stimulation", "actuation"):
+                try:
+                    reservation = gate.reserve_transition(role)
+                except ProfileRevisionConflict:
+                    conflicts += 1
+                else:
+                    gate.release_reservation(reservation)
+        assert conflicts == 0
+        assert poll_count >= 2
+    finally:
+        stop_polling.set()
+        poller.join(timeout=2.0)
+        assert not poller.is_alive()
+    assert poll_errors == []
